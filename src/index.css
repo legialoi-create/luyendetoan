@@ -7,6 +7,11 @@
   --font-mono: "Times New Roman", "Tinos", Times, Georgia, serif;
 }
 
+.math-text-root {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
 .math-text-root .katex {
   font-size: 1.04em;
 }
@@ -15,6 +20,7 @@
   margin: 0.45em 0;
   overflow-x: auto;
   overflow-y: hidden;
+  max-width: 100%;
 }
 
 @layer base {
@@ -23,12 +29,14 @@
     font-size: 16px;
     scroll-behavior: smooth;
     -webkit-font-smoothing: antialiased;
+    overflow-x: clip;
   }
 
   body {
     font-family: var(--font-serif);
     font-size: 1rem;
     line-height: 1.65;
+    overflow-x: clip;
   }
 
   button,
@@ -36,6 +44,7 @@
   select,
   textarea {
     font-family: inherit;
+    touch-action: manipulation;
   }
 
   h1, h2, h3 {

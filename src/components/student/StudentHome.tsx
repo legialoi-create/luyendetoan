@@ -20,7 +20,7 @@ import {
   type StudentDraft,
   type StudentReceiptRecord,
 } from '../../lib/draftDb.ts';
-import mathStudyBanner from '../../assets/images/math_study_banner_1797410885657.jpg';
+import mathStudyBanner from '../../assets/images/math_geometry_notebook_study_1797510599233.jpg';
 
 interface PublicStatusResponse {
   schoolName: string;
@@ -428,7 +428,7 @@ export function StudentHome({
                           setSelectedGrade(Number(e.target.value));
                           setFormError(null);
                         }}
-                        className="w-full min-h-[44px] appearance-none pl-3.5 pr-9 py-2 rounded-xl bg-slate-50 border border-slate-300 text-[15px] sm:text-base font-bold text-slate-900 focus:outline-none focus:bg-white focus:ring-2 focus:ring-blue-700 focus:border-blue-700 cursor-pointer"
+                        className="w-full min-h-[46px] appearance-none pl-3.5 pr-9 py-2 rounded-xl bg-slate-50 border border-slate-300 text-base font-bold text-slate-900 focus:outline-none focus:bg-white focus:ring-2 focus:ring-blue-700 focus:border-blue-700 cursor-pointer"
                       >
                         {availableGrades.map((g) => {
                           const clsCnt = status.classes.filter((c) => (c.gradeLevel ?? 7) === g).length;
@@ -458,7 +458,7 @@ export function StudentHome({
                         disabled={classesInGrade.length === 0}
                         value={selectedClass}
                         onChange={(e) => setSelectedClass(e.target.value)}
-                        className="w-full min-h-[44px] appearance-none pl-3.5 pr-9 py-2 rounded-xl bg-slate-50 border border-slate-300 text-[15px] sm:text-base font-bold text-slate-900 focus:outline-none focus:bg-white focus:ring-2 focus:ring-blue-700 focus:border-blue-700 disabled:opacity-60 cursor-pointer"
+                        className="w-full min-h-[46px] appearance-none pl-3.5 pr-9 py-2 rounded-xl bg-slate-50 border border-slate-300 text-base font-bold text-slate-900 focus:outline-none focus:bg-white focus:ring-2 focus:ring-blue-700 focus:border-blue-700 disabled:opacity-60 cursor-pointer"
                       >
                         {classesInGrade.length === 0 ? (
                           <option value="">Khối {selectedGrade} chưa có lớp</option>
@@ -490,7 +490,7 @@ export function StudentHome({
                             setStudentQuery('');
                             setPickerOpen(true);
                           }}
-                          className="sm:hidden inline-flex items-center gap-1 text-xs font-bold text-blue-800 underline underline-offset-2 cursor-pointer"
+                          className="sm:hidden inline-flex items-center gap-1 min-h-[36px] px-2.5 py-1 rounded-lg bg-blue-50 text-xs font-bold text-blue-800 cursor-pointer"
                         >
                           <Search className="w-3.5 h-3.5" />
                           Tìm nhanh
@@ -509,7 +509,7 @@ export function StudentHome({
                             setSelectedStudent(found);
                             setFormError(null);
                           }}
-                          className="w-full min-h-[44px] appearance-none pl-3.5 pr-9 py-2 rounded-xl bg-slate-50 border border-slate-300 text-[15px] sm:text-base font-bold text-slate-900 focus:outline-none focus:bg-white focus:ring-2 focus:ring-blue-700 focus:border-blue-700 disabled:opacity-60 cursor-pointer truncate"
+                          className="w-full min-h-[46px] appearance-none pl-3.5 pr-9 py-2 rounded-xl bg-slate-50 border border-slate-300 text-base font-bold text-slate-900 focus:outline-none focus:bg-white focus:ring-2 focus:ring-blue-700 focus:border-blue-700 disabled:opacity-60 cursor-pointer truncate"
                         >
                           <option value="">
                             {loadingStudents
@@ -557,7 +557,7 @@ export function StudentHome({
                         disabled={examsInGrade.length === 0}
                         value={selectedExamId}
                         onChange={(e) => setSelectedExamId(e.target.value)}
-                        className="w-full min-h-[44px] appearance-none pl-3.5 pr-9 py-2 rounded-xl bg-slate-50 border border-slate-300 text-[15px] sm:text-base font-bold text-slate-900 focus:outline-none focus:bg-white focus:ring-2 focus:ring-blue-700 focus:border-blue-700 disabled:opacity-60 cursor-pointer truncate"
+                        className="w-full min-h-[46px] appearance-none pl-3.5 pr-9 py-2 rounded-xl bg-slate-50 border border-slate-300 text-base font-bold text-slate-900 focus:outline-none focus:bg-white focus:ring-2 focus:ring-blue-700 focus:border-blue-700 disabled:opacity-60 cursor-pointer truncate"
                       >
                         {examsInGrade.length === 0 ? (
                           <option value="">
@@ -623,11 +623,11 @@ export function StudentHome({
         <aside className="lg:col-span-5 space-y-5">
           {/* Study Banner */}
           <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
-            <div className="aspect-[16/10] bg-blue-50 overflow-hidden">
+            <div className="aspect-[16/9] bg-blue-50 overflow-hidden">
               {!bannerFailed ? (
                 <img
                   src={BANNER_SRC}
-                  alt="Góc học tập Toán THCS bên khung cửa sổ lớp học"
+                  alt="Vở ô li giải phương trình, đồ thị parabol và dựng hình học tam giác với compa và ê ke trên bàn học"
                   referrerPolicy="no-referrer"
                   onError={() => setBannerFailed(true)}
                   className="w-full h-full object-cover"
@@ -693,7 +693,7 @@ export function StudentHome({
 
       {/* Mobile Sticky Bottom CTA Bar (< lg, 64px height = ~8% of phone screen; hidden while picker open) */}
       {status?.isActive && !pickerOpen && (
-        <div className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 px-4 py-2.5">
+        <div className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 px-4 pt-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))]">
           <div className="flex items-center justify-between gap-3">
             <div className="min-w-0">
               <p className="text-xs font-bold text-slate-900 truncate">
@@ -711,7 +711,7 @@ export function StudentHome({
               type="button"
               onClick={() => void triggerStartExam()}
               disabled={starting}
-              className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-xl bg-blue-800 hover:bg-blue-900 active:scale-[0.99] text-white text-[15px] font-bold disabled:opacity-50 transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
+              className="min-h-[46px] inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-xl bg-blue-800 hover:bg-blue-900 active:scale-[0.99] text-white text-[15px] font-bold disabled:opacity-50 transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
             >
               {starting ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
@@ -733,7 +733,7 @@ export function StudentHome({
           onClick={() => setPickerOpen(false)}
         >
           <div
-            className="bg-white w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl max-h-[85vh] sm:max-h-[80vh] flex flex-col overflow-hidden shadow-2xl border border-slate-200"
+            className="bg-white w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl max-h-[85vh] sm:max-h-[80vh] flex flex-col overflow-hidden shadow-2xl border border-slate-200 pb-[env(safe-area-inset-bottom)]"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Mobile drag handle */}
@@ -771,7 +771,7 @@ export function StudentHome({
                   value={studentQuery}
                   onChange={(e) => setStudentQuery(e.target.value)}
                   placeholder="Gõ tên hoặc số thứ tự (có dấu hoặc không dấu)..."
-                  className="w-full min-h-[44px] pl-10 pr-9 py-2.5 rounded-xl bg-white border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                  className="w-full min-h-[44px] pl-10 pr-9 py-2.5 rounded-xl bg-white border border-slate-300 text-base text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
                 />
                 {studentQuery && (
                   <button

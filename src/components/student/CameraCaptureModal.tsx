@@ -447,12 +447,12 @@ export function CameraCaptureModal({
                 <span>Chụp ngay</span>
               </button>
 
-              <div className="hidden sm:block w-[120px] text-right">
+              <div className="min-w-[84px] sm:w-[120px] text-right shrink-0">
                 {savedCount > 0 && (
                   <button
                     type="button"
                     onClick={handleClose}
-                    className="min-h-[40px] px-3.5 py-2 rounded-xl bg-blue-700 hover:bg-blue-600 text-white text-sm font-bold cursor-pointer"
+                    className="min-h-[44px] px-3.5 py-2 rounded-xl bg-blue-700 hover:bg-blue-600 text-white text-sm font-bold cursor-pointer whitespace-nowrap"
                   >
                     Xong ({savedCount})
                   </button>

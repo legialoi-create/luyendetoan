@@ -982,7 +982,7 @@ export function ExamWorkspace({
       <article
         key={`mcq-${mcq.number}`}
         id={`mcq-card-${mcq.number}`}
-        className={`bg-white rounded-xl border p-4 sm:p-5 space-y-3 transition-colors ${
+        className={`bg-white rounded-xl border p-3.5 sm:p-5 space-y-3 transition-colors overflow-x-hidden ${
           chosen ? 'border-blue-300 bg-blue-50/15' : 'border-slate-200'
         }`}
       >
@@ -1003,14 +1003,14 @@ export function ExamWorkspace({
         </div>
 
         <div
-          className="literary-text text-slate-950 break-words"
+          className="literary-text text-slate-950 break-words overflow-x-auto max-w-full"
           style={{ fontSize: `${fontSize}px`, lineHeight: 1.6 }}
         >
           <MathText text={mcq.promptText} />
         </div>
 
         {mcq.figureRef && (
-          <div className="py-1">
+          <div className="py-1 overflow-x-auto">
             <ExamFigureIllustration figureRef={mcq.figureRef} />
           </div>
         )}
@@ -1023,14 +1023,14 @@ export function ExamWorkspace({
                 key={letter}
                 type="button"
                 onClick={() => handleSelectMcq(mcq.number, letter)}
-                className={`text-left min-h-[44px] px-3 py-2 rounded-xl border flex items-center gap-2.5 transition-all cursor-pointer ${
+                className={`text-left min-h-[48px] px-3 py-2 rounded-xl border flex items-center gap-2.5 transition-all active:scale-[0.99] cursor-pointer min-w-0 ${
                   isSelected
                     ? 'bg-blue-800 border-blue-800 text-white shadow-xs'
                     : 'bg-slate-50/70 border-slate-200 text-slate-900 hover:bg-blue-50/60 hover:border-blue-300'
                 }`}
               >
                 <span
-                  className={`w-6 h-6 rounded-md text-xs font-bold flex items-center justify-center shrink-0 ${
+                  className={`w-7 h-7 rounded-lg text-xs font-bold flex items-center justify-center shrink-0 ${
                     isSelected
                       ? 'bg-white text-blue-800'
                       : 'bg-white border border-slate-300 text-slate-700'
@@ -1039,7 +1039,7 @@ export function ExamWorkspace({
                   {letter}
                 </span>
                 <span
-                  className="leading-snug break-words min-w-0"
+                  className="leading-snug break-words min-w-0 overflow-x-auto"
                   style={{ fontSize: `${Math.max(15, fontSize - 1)}px` }}
                 >
                   <MathText text={mcq.options[letter]} />
@@ -1067,7 +1067,7 @@ export function ExamWorkspace({
       <article
         key={`essay-group-${group.groupKey}`}
         id={`essay-group-${group.groupKey}`}
-        className={`bg-white rounded-xl border p-4 sm:p-5 space-y-3.5 transition-colors ${
+        className={`bg-white rounded-xl border p-3.5 sm:p-5 space-y-3.5 transition-colors overflow-x-hidden ${
           hasAttached ? 'border-emerald-300 bg-emerald-50/10' : 'border-slate-200'
         }`}
       >
@@ -1095,7 +1095,7 @@ export function ExamWorkspace({
         {/* Shared Problem Stem (e.g., "Cho biểu thức P = ...") */}
         {group.stemText && (
           <div
-            className="p-3.5 rounded-lg bg-slate-50/80 border border-slate-200/80 text-slate-900 literary-text break-words"
+            className="p-3 sm:p-3.5 rounded-lg bg-slate-50/80 border border-slate-200/80 text-slate-900 literary-text break-words overflow-x-auto max-w-full"
             style={{ fontSize: `${fontSize}px`, lineHeight: 1.6 }}
           >
             <MathText text={group.stemText} />
@@ -1117,13 +1117,13 @@ export function ExamWorkspace({
                 {item.subLabel && (
                   <span className="font-bold text-blue-900 shrink-0">{item.subLabel}</span>
                 )}
-                <div className="min-w-0 flex-1">
+                <div className="min-w-0 flex-1 overflow-x-auto">
                   <MathText text={item.bodyText} />
                 </div>
               </div>
 
               {item.figureRef && (
-                <div>
+                <div className="overflow-x-auto">
                   <ExamFigureIllustration figureRef={item.figureRef} />
                 </div>
               )}
@@ -1146,7 +1146,7 @@ export function ExamWorkspace({
                       title: `${group.groupLabel} · Trang ${idx + 1}`,
                     })
                   }
-                  className="relative rounded-lg overflow-hidden border border-slate-200 bg-slate-100 w-14 h-16 shrink-0 cursor-pointer"
+                  className="relative rounded-lg overflow-hidden border border-slate-200 bg-slate-100 w-16 h-20 shrink-0 cursor-pointer"
                 >
                   <img
                     src={url}
@@ -1164,7 +1164,7 @@ export function ExamWorkspace({
         )}
 
         {/* Single Unified Upload Box for the Whole Essay Question */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2.5 border-t border-slate-100">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2.5 border-t border-slate-100">
           <button
             type="button"
             onClick={() => {
@@ -1173,13 +1173,13 @@ export function ExamWorkspace({
               setActiveSubItemKey(group.groupKey);
               setActiveSheetScope(getEssayGroupSlotId(group.items));
             }}
-            className={`min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer ${
+            className={`w-full sm:w-auto min-h-[48px] inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold transition-all active:scale-[0.99] cursor-pointer ${
               hasAttached
                 ? 'bg-white border border-blue-700 text-blue-800 hover:bg-blue-50'
                 : 'bg-blue-800 hover:bg-blue-900 text-white shadow-xs'
             }`}
           >
-            <Camera className="w-4 h-4" />
+            <Camera className="w-4 h-4 shrink-0" />
             <span>
               {hasAttached
                 ? `Xem / Chụp thêm ${group.groupLabel} (${groupPhotos.length} ảnh)`
@@ -1207,7 +1207,7 @@ export function ExamWorkspace({
                 void persistDraft(false);
                 onExit();
               }}
-              className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 shrink-0 cursor-pointer"
+              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 shrink-0 cursor-pointer"
             >
               <ArrowLeft className="w-4 h-4" />
             </button>
@@ -1242,7 +1242,7 @@ export function ExamWorkspace({
 
           <div className="flex items-center gap-2 shrink-0">
             <div
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border tabular-nums text-sm font-bold ${
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border tabular-nums text-xs sm:text-sm font-bold ${
                 remainingSeconds < 600
                   ? 'bg-red-50 border-red-200 text-red-700'
                   : 'bg-amber-50 border-amber-200 text-amber-900'
@@ -1258,7 +1258,7 @@ export function ExamWorkspace({
                 setSubmitError(null);
                 setShowConfirmModal(true);
               }}
-              className="min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-800 hover:bg-blue-900 active:scale-[0.99] text-white text-sm font-bold transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
+              className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-800 hover:bg-blue-900 active:scale-[0.99] text-white text-sm font-bold transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
             >
               <Send className="w-3.5 h-3.5" />
               <span>Gửi bài</span>
@@ -1312,34 +1312,34 @@ export function ExamWorkspace({
           <div className="grid grid-cols-1 lg:grid-cols-[1fr_290px] gap-4 items-start">
             {/* LEFT COLUMN: Tabbed Part I (MCQ) & Part II (Essay) */}
             <div className="space-y-3.5 min-w-0">
-              {/* Part Switcher Bar */}
+              {/* Part Switcher Bar (Responsive Single-Line Labels on Phone) */}
               <div className="bg-white border border-slate-200 rounded-xl p-1.5 flex items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => setActiveMathTab('mc')}
-                  className={`flex-1 min-h-[40px] px-3 py-2 rounded-lg text-xs sm:text-sm font-bold transition-colors whitespace-nowrap cursor-pointer ${
+                  className={`flex-1 min-h-[44px] px-2.5 sm:px-3 py-2 rounded-lg text-xs sm:text-sm font-bold transition-colors whitespace-nowrap cursor-pointer ${
                     activeMathTab === 'mc'
                       ? 'bg-blue-800 text-white shadow-xs'
                       : 'text-slate-700 hover:bg-slate-100'
                   }`}
                 >
-                  Phần I · Trắc nghiệm ({mcAnsweredCount}/{structuredExam.mcQuestions.length})
+                  Phần I<span className="hidden sm:inline"> · Trắc nghiệm</span> ({mcAnsweredCount}/{structuredExam.mcQuestions.length})
                 </button>
                 <button
                   type="button"
                   onClick={() => setActiveMathTab('essay')}
-                  className={`flex-1 min-h-[40px] px-3 py-2 rounded-lg text-xs sm:text-sm font-bold transition-colors whitespace-nowrap cursor-pointer ${
+                  className={`flex-1 min-h-[44px] px-2.5 sm:px-3 py-2 rounded-lg text-xs sm:text-sm font-bold transition-colors whitespace-nowrap cursor-pointer ${
                     activeMathTab === 'essay'
                       ? 'bg-blue-800 text-white shadow-xs'
                       : 'text-slate-700 hover:bg-slate-100'
                   }`}
                 >
-                  Phần II · Tự luận ({essayCompletedCount}/{groupedEssayProblems.length})
+                  Phần II<span className="hidden sm:inline"> · Tự luận</span> ({essayCompletedCount}/{groupedEssayProblems.length})
                 </button>
                 <button
                   type="button"
                   onClick={() => setActiveMathTab('all')}
-                  className={`min-h-[40px] px-3.5 py-2 rounded-lg text-xs sm:text-sm font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  className={`min-h-[44px] px-3 sm:px-3.5 py-2 rounded-lg text-xs sm:text-sm font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     activeMathTab === 'all'
                       ? 'bg-blue-800 text-white shadow-xs'
                       : 'text-slate-700 hover:bg-slate-100'
@@ -1347,6 +1347,66 @@ export function ExamWorkspace({
                 >
                   Cả đề
                 </button>
+              </div>
+
+              {/* Mobile Horizontal Quick-Jump Strip (< lg) */}
+              <div className="lg:hidden bg-white border border-slate-200 rounded-xl px-3 py-2.5 space-y-2">
+                <div className="flex items-center justify-between text-xs text-slate-600">
+                  <span className="font-bold text-slate-700">
+                    {activeMathTab === 'essay' ? 'Nhảy nhanh Tự luận:' : 'Phiếu chọn nhanh:'}
+                  </span>
+                  <span className="tabular-nums">
+                    TN <strong className="text-blue-800">{mcAnsweredCount}/{structuredExam.mcQuestions.length}</strong> · TL{' '}
+                    <strong className="text-emerald-700">{essayCompletedCount}/{groupedEssayProblems.length}</strong>
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                  {activeMathTab !== 'essay' &&
+                    structuredExam.mcQuestions.map((mcq) => {
+                      const pick = mcSelections[mcq.number];
+                      return (
+                        <button
+                          key={`mnav-mc-${mcq.number}`}
+                          type="button"
+                          onClick={() => {
+                            document
+                              .getElementById(`mcq-card-${mcq.number}`)
+                              ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                          }}
+                          className={`min-h-[38px] min-w-[44px] px-2 rounded-lg border text-xs font-bold tabular-nums shrink-0 cursor-pointer ${
+                            pick
+                              ? 'bg-blue-700 border-blue-700 text-white'
+                              : 'bg-slate-50 border-slate-200 text-slate-600'
+                          }`}
+                        >
+                          {mcq.number}
+                          {pick ? `·${pick}` : ''}
+                        </button>
+                      );
+                    })}
+                  {(activeMathTab === 'essay' || activeMathTab === 'all') &&
+                    groupedEssayProblems.map((group) => {
+                      const hasImg = getEssayGroupPhotos(group).length > 0;
+                      return (
+                        <button
+                          key={`mnav-essay-${group.groupKey}`}
+                          type="button"
+                          onClick={() => {
+                            document
+                              .getElementById(`essay-group-${group.groupKey}`)
+                              ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                          }}
+                          className={`min-h-[38px] px-3 rounded-lg border text-xs font-bold shrink-0 whitespace-nowrap cursor-pointer ${
+                            hasImg
+                              ? 'bg-emerald-600 border-emerald-600 text-white'
+                              : 'bg-slate-50 border-slate-200 text-slate-700'
+                          }`}
+                        >
+                          {group.groupLabel}
+                        </button>
+                      );
+                    })}
+                </div>
               </div>
 
               {(activeMathTab === 'mc' || activeMathTab === 'all') && (
@@ -1375,7 +1435,7 @@ export function ExamWorkspace({
                           setActiveMathTab('essay');
                           window.scrollTo({ top: 0, behavior: 'smooth' });
                         }}
-                        className="min-h-[46px] inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-blue-800 hover:bg-blue-900 text-white text-sm font-bold shadow-xs cursor-pointer"
+                        className="w-full sm:w-auto min-h-[48px] inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-blue-800 hover:bg-blue-900 text-white text-sm font-bold shadow-xs cursor-pointer"
                       >
                         <span>Làm tiếp Phần II · Tự luận ({groupedEssayProblems.length} câu)</span>
                       </button>
@@ -1391,7 +1451,7 @@ export function ExamWorkspace({
                       {structuredExam.writingSectionTitle}
                     </h2>
                     <span className="text-xs sm:text-sm italic text-slate-500 tabular-nums shrink-0">
-                      {groupedEssayProblems.length} bài (mỗi bài 1 ô nộp ảnh)
+                      {groupedEssayProblems.length} câu <span className="hidden sm:inline">(mỗi câu 1 ô nộp ảnh)</span>
                     </span>
                   </div>
                   <div className="space-y-3">
@@ -1843,14 +1903,14 @@ export function ExamWorkspace({
                                 {formatFileSize(img.sizeBytes)}
                               </span>
                             </p>
-                            <div className="flex items-center gap-1">
+                            <div className="flex items-center gap-1.5">
                               <button
                                 type="button"
                                 aria-label="Xem phóng to"
                                 onClick={() =>
                                   url && setLightboxImage({ url, title: `Trang ${idx + 1}` })
                                 }
-                                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg bg-white border border-slate-200 text-slate-600 hover:text-blue-700 cursor-pointer"
+                                className="min-h-[42px] min-w-[42px] flex items-center justify-center rounded-lg bg-white border border-slate-200 text-slate-600 hover:text-blue-700 cursor-pointer"
                               >
                                 <Eye className="w-4 h-4" />
                               </button>
@@ -1859,7 +1919,7 @@ export function ExamWorkspace({
                                 aria-label="Đưa lên trước"
                                 disabled={idx === 0}
                                 onClick={() => movePhotoInScope(activeSheetScope, idx, -1)}
-                                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg bg-white border border-slate-200 text-slate-600 hover:text-blue-700 disabled:opacity-35 cursor-pointer"
+                                className="min-h-[42px] min-w-[42px] flex items-center justify-center rounded-lg bg-white border border-slate-200 text-slate-600 hover:text-blue-700 disabled:opacity-35 cursor-pointer"
                               >
                                 <ArrowUp className="w-4 h-4" />
                               </button>
@@ -1868,7 +1928,7 @@ export function ExamWorkspace({
                                 aria-label="Đưa xuống sau"
                                 disabled={idx === activeSheetMeta.photos.length - 1}
                                 onClick={() => movePhotoInScope(activeSheetScope, idx, 1)}
-                                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg bg-white border border-slate-200 text-slate-600 hover:text-blue-700 disabled:opacity-35 cursor-pointer"
+                                className="min-h-[42px] min-w-[42px] flex items-center justify-center rounded-lg bg-white border border-slate-200 text-slate-600 hover:text-blue-700 disabled:opacity-35 cursor-pointer"
                               >
                                 <ArrowDown className="w-4 h-4" />
                               </button>
@@ -1876,7 +1936,7 @@ export function ExamWorkspace({
                                 type="button"
                                 aria-label="Xóa ảnh"
                                 onClick={() => removePhotoFromScope(activeSheetScope, img.id)}
-                                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg bg-white border border-slate-200 text-red-600 hover:bg-red-50 cursor-pointer"
+                                className="min-h-[42px] min-w-[42px] flex items-center justify-center rounded-lg bg-white border border-slate-200 text-red-600 hover:bg-red-50 cursor-pointer"
                               >
                                 <Trash2 className="w-4 h-4" />
                               </button>
@@ -1994,7 +2054,7 @@ export function ExamWorkspace({
                         setTypedAnswers((prev) => ({ ...prev, [qId]: e.target.value }));
                       }}
                       placeholder="Gõ nội dung bài làm cho câu này nếu em không chụp ảnh..."
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600 resize-y"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-base text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600 resize-y"
                     />
                   </section>
                 </>
@@ -2002,7 +2062,7 @@ export function ExamWorkspace({
             </div>
 
             {/* Sticky Sheet Footer */}
-            <div className="px-4 sm:px-6 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-3 shrink-0">
+            <div className="px-4 sm:px-6 pt-3 pb-[max(0.875rem,env(safe-area-inset-bottom))] border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-3 shrink-0">
               <p className="text-xs text-slate-500">
                 Bài làm của câu này tự động lưu tạm trên thiết bị.
               </p>
@@ -2012,7 +2072,7 @@ export function ExamWorkspace({
                   setActiveSheetScope(null);
                   setActiveSubItemKey(null);
                 }}
-                className="min-h-[46px] inline-flex items-center justify-center gap-2 px-6 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-bold whitespace-nowrap cursor-pointer"
+                className="min-h-[48px] inline-flex items-center justify-center gap-2 px-6 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-bold whitespace-nowrap cursor-pointer"
               >
                 <CheckCircle2 className="w-4 h-4" />
                 <span>Lưu câu này</span>
@@ -2029,7 +2089,7 @@ export function ExamWorkspace({
           onClick={() => !submitting && setShowConfirmModal(false)}
         >
           <div
-            className="bg-white w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 space-y-4 shadow-2xl border border-slate-200"
+            className="bg-white w-full sm:max-w-md max-h-[90vh] overflow-y-auto rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-4 shadow-2xl border border-slate-200"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="sm:hidden pb-1 flex justify-center">

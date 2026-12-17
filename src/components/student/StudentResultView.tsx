@@ -233,9 +233,9 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
   })();
 
   return (
-    <div className="max-w-5xl mx-auto px-4 sm:px-6 py-8 space-y-6">
+    <div className="max-w-5xl mx-auto px-3.5 sm:px-6 py-5 sm:py-8 space-y-5 sm:space-y-6">
       {/* Official Result Sheet Header (Section K) */}
-      <section className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 space-y-6">
+      <section className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-8 space-y-5 sm:space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 border-b border-slate-100 pb-5">
           <div>
             <p className="text-xs font-semibold text-blue-700 tracking-wide">
