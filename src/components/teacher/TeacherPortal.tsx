@@ -1,0 +1,2007 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  BarChart3,
+  BookOpenCheck,
+  Check,
+  CheckCircle2,
+  Clock,
+  CloudUpload,
+  Copy,
+  Database,
+  Download,
+  ExternalLink,
+  Eye,
+  FileCheck2,
+  FileSpreadsheet,
+  LayoutDashboard,
+  Loader2,
+  LogOut,
+  Plus,
+  Puzzle,
+  Search,
+  ShieldCheck,
+  Sparkles,
+  Table2,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type { AnalyticsSummary, ClassInfo, IntegrityReport, TeacherExam } from '../../types.ts';
+import { GRADE_LEVELS } from '../../types.ts';
+import { apiJson } from '../../lib/api.ts';
+import {
+  autoPurgeExpiredPendingImagesFirestore,
+  checkLocalSeedAvailable,
+  getExamImageStorageStatsFirestore,
+  purgeExamPendingImagesAdminFirestore,
+  syncLocalSqliteSeedToFirestore,
+  type ExamImageStorageSummary,
+  type LocalSeedCheckResult,
+} from '../../lib/firestoreStore.ts';
+import { formatVnDateTime, formatVnScore } from '../../lib/draftDb.ts';
+import {
+  copyTextToClipboard,
+  DEFAULT_GEMINI_GEM_URL,
+  DEFAULT_GEMINI_SKILL_COMMAND,
+  downloadChromeExtensionZip,
+  GEMINI_CUSTOM_GEM_SKILL,
+  getSavedGeminiGemUrl,
+  getSavedGeminiSkillCommand,
+  probeGeminiExtension,
+  saveGeminiGemUrl,
+  saveGeminiSkillCommand,
+} from '../../lib/geminiManualBridge.ts';
+import { TeacherDataImportTab } from './TeacherDataImportTab.tsx';
+import { TeacherGradebookTab } from './TeacherGradebookTab.tsx';
+import { TeacherSubmissionReviewModal } from './TeacherSubmissionReviewModal.tsx';
+import { normalizeClassCode } from '../../lib/classUtils.ts';
+
+interface UngradedSubmissionRow {
+  id: string;
+  student_name: string;
+  class_name: string;
+  exam_id: string;
+  exam_title: string;
+  status: string;
+  ai_score_total: number | null;
+  official_score_total: number | null;
+  submitted_at: string;
+  confirmed_at: string | null;
+  pending_image_count: number;
+  error_message: string | null;
+  has_ai_alert?: boolean;
+  integrity_alert_label?: string | null;
+}
+
+interface DashboardData {
+  integrity: IntegrityReport;
+  kpis: {
+    students7A5: number;
+    students7A6: number;
+    totalStudents: number;
+    totalSubmissions: number;
+    gradingCount: number;
+    aiGradedCount: number;
+    awaitingConfirmationCount: number;
+    confirmedCount: number;
+    ungradedCount?: number;
+  };
+  ungradedSubmissions?: UngradedSubmissionRow[];
+  recentSubmissions: Array<{
+    id: string;
+    student_name: string;
+    class_name: string;
+    exam_id: string;
+    exam_title: string;
+    status: string;
+    ai_score_total: number | null;
+    official_score_total: number | null;
+    submitted_at: string;
+    confirmed_at: string | null;
+    ai_retry_pending?: boolean;
+    ai_retry_count?: number;
+    next_ai_retry_at?: string | null;
+    pending_image_count?: number;
+    error_message?: string | null;
+    has_ai_alert?: boolean;
+    integrity_alert_label?: string | null;
+  }>;
+}
+
+interface SubmissionRow {
+  id: string;
+  student_name: string;
+  class_name: string;
+  exam_id: string;
+  exam_title: string;
+  status: string;
+  ai_score_total: number | null;
+  official_score_total: number | null;
+  submitted_at: string;
+  ai_retry_pending?: boolean;
+  ai_retry_count?: number;
+  next_ai_retry_at?: string | null;
+  last_ai_retry_at?: string | null;
+  pending_image_count?: number;
+  error_message?: string | null;
+  has_ai_alert?: boolean;
+  integrity_alert_label?: string | null;
+}
+
+interface TeacherPortalProps {
+  token: string;
+  username: string;
+  onLogout: () => void;
+}
+
+type TeacherTab =
+  | 'dashboard'
+  | 'gradebook'
+  | 'submissions'
+  | 'analytics'
+  | 'data'
+  | 'security';
+
+function statusVietnamese(status: string): string {
+  switch (status) {
+    case 'confirmed':
+      return 'Đã chấm & xác nhận';
+    case 'awaiting_confirmation':
+      return 'Đã có điểm tạm · Chờ xác nhận';
+    case 'needs_teacher_review':
+    case 'error':
+    default:
+      return 'Chưa chấm · Chờ GV chấm';
+  }
+}
+
+export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps) {
+  const [activeTab, setActiveTab] = useState<TeacherTab>('dashboard');
+  const [dashboard, setDashboard] = useState<DashboardData | null>(null);
+  const [exams, setExams] = useState<TeacherExam[]>([]);
+  const [analytics, setAnalytics] = useState<AnalyticsSummary | null>(null);
+
+  // Submissions filter state (Section L2)
+  const [subClassFilter, setSubClassFilter] = useState('');
+  const [subExamFilter, setSubExamFilter] = useState('');
+  const [subStatusFilter, setSubStatusFilter] = useState('');
+  const [subSearch, setSubSearch] = useState('');
+  const [subDate, setSubDate] = useState('');
+  const [submissions, setSubmissions] = useState<SubmissionRow[]>([]);
+
+  // Review modal state
+  const [reviewingSubmissionId, setReviewingSubmissionId] = useState<string | null>(null);
+
+  // Local SQLite -> Firestore one-click migration state
+  const [localSeedInfo, setLocalSeedInfo] = useState<LocalSeedCheckResult | null>(null);
+  const [syncingSeed, setSyncingSeed] = useState(false);
+  const [syncErr, setSyncErr] = useState<string | null>(null);
+
+  // Quick Add Class modal state (accessible from any teacher tab)
+  const [showAddClassModal, setShowAddClassModal] = useState(false);
+  const [newClassGrade, setNewClassGrade] = useState<number>(7);
+  const [newClassName, setNewClassName] = useState('');
+  const [newClassExcelFile, setNewClassExcelFile] = useState<File | null>(null);
+  const [addingClass, setAddingClass] = useState(false);
+  const [addClassErr, setAddClassErr] = useState<string | null>(null);
+  const [portalNotice, setPortalNotice] = useState<string | null>(null);
+
+  // Confirm delete class modal state
+  const [classToDelete, setClassToDelete] = useState<ClassInfo | null>(null);
+  const [deletingClass, setDeletingClass] = useState(false);
+  const [deleteClassErr, setDeleteClassErr] = useState<string | null>(null);
+  const [preferredGradebookClass, setPreferredGradebookClass] = useState<string | null>(null);
+
+  // Method 2: Skill setup modal, saved Gemini URL, Skill command & Chrome extension status
+  const [showGemSkillModal, setShowGemSkillModal] = useState(false);
+  const [gemUrlInput, setGemUrlInput] = useState(() => getSavedGeminiGemUrl());
+  const [skillCmdInput, setSkillCmdInput] = useState(() => getSavedGeminiSkillCommand());
+  const [extensionReady, setExtensionReady] = useState(false);
+  const [downloadingExtZip, setDownloadingExtZip] = useState(false);
+  const [copiedGemSkill, setCopiedGemSkill] = useState(false);
+  const [gemSetupFeedback, setGemSetupFeedback] = useState<string | null>(null);
+
+  // Per-exam image storage cleanup ("Kết thúc thi & Xóa ảnh của đề")
+  const [examImageStats, setExamImageStats] = useState<ExamImageStorageSummary[]>([]);
+  const [examToEndImages, setExamToEndImages] = useState<ExamImageStorageSummary | null>(null);
+  const [purgingExamImages, setPurgingExamImages] = useState(false);
+  const [purgeExamImagesErr, setPurgeExamImagesErr] = useState<string | null>(null);
+
+  const unmountedRef = useRef(false);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
+
+  const refreshCore = useCallback(async () => {
+    const [dashRes, examsRes] = await Promise.all([
+      apiJson<DashboardData>('/api/teacher/dashboard', {}, token),
+      apiJson<{ exams: TeacherExam[] }>('/api/teacher/exams', {}, token),
+    ]);
+    setDashboard(dashRes);
+    setExams(examsRes.exams);
+  }, [token]);
+
+  const loadSubmissions = useCallback(async () => {
+    const qs = new URLSearchParams();
+    if (subClassFilter) qs.set('className', subClassFilter);
+    if (subExamFilter) qs.set('examId', subExamFilter);
+    if (subStatusFilter) qs.set('status', subStatusFilter);
+    if (subSearch.trim()) qs.set('search', subSearch.trim());
+    if (subDate) qs.set('date', subDate);
+    const res = await apiJson<{ submissions: SubmissionRow[] }>(
+      `/api/teacher/submissions?${qs.toString()}`,
+      {},
+      token
+    );
+    setSubmissions(res.submissions);
+  }, [token, subClassFilter, subExamFilter, subStatusFilter, subSearch, subDate]);
+
+  const loadAnalytics = useCallback(async () => {
+    const res = await apiJson<{ analytics: AnalyticsSummary }>(
+      '/api/teacher/analytics',
+      {},
+      token
+    );
+    setAnalytics(res.analytics);
+  }, [token]);
+
+  const loadExamImageStats = useCallback(async () => {
+    try {
+      const stats = await getExamImageStorageStatsFirestore();
+      setExamImageStats(stats);
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshCore();
+    checkLocalSeedAvailable()
+      .then((info) => setLocalSeedInfo(info))
+      .catch(() => setLocalSeedInfo(null));
+    void probeGeminiExtension(800).then((ok) => setExtensionReady(ok));
+    void autoPurgeExpiredPendingImagesFirestore(30)
+      .then((res) => {
+        if (res.clearedImages > 0 && !unmountedRef.current) {
+          setPortalNotice(
+            `Hệ thống đã tự động dọn ${res.clearedImages} ảnh bài làm quá hạn 30 ngày (${res.clearedSubmissions} bài). Điểm số, bài gõ và nhận xét vẫn được giữ nguyên.`
+          );
+          void loadExamImageStats();
+        }
+      })
+      .catch(() => {
+        // Non-fatal
+      });
+  }, [refreshCore, loadExamImageStats]);
+
+  useEffect(() => {
+    if (activeTab === 'submissions') {
+      void loadSubmissions();
+      void loadExamImageStats();
+    } else if (activeTab === 'security') {
+      void loadExamImageStats();
+    } else if (activeTab === 'analytics') {
+      void loadAnalytics();
+    }
+  }, [activeTab, loadSubmissions, loadAnalytics, loadExamImageStats]);
+
+  const ungradedSubmissions = useMemo(
+    () =>
+      dashboard?.ungradedSubmissions ??
+      (dashboard?.recentSubmissions || []).filter((s) => s.status !== 'confirmed'),
+    [dashboard?.ungradedSubmissions, dashboard?.recentSubmissions]
+  );
+  const ungradedCount = dashboard?.kpis.ungradedCount ?? ungradedSubmissions.length;
+
+  async function handleSyncLocalSeedToFirestore() {
+    setSyncErr(null);
+    setSyncingSeed(true);
+    try {
+      const res = await syncLocalSqliteSeedToFirestore();
+      setPortalNotice(
+        `Đã đồng bộ thành công lên Firebase Firestore: ${res.classesSynced} lớp, ${res.studentsSynced} học sinh và ${res.examsSynced} đề thi kèm hướng dẫn chấm.`
+      );
+      await refreshCore();
+    } catch (err) {
+      setSyncErr(err instanceof Error ? err.message : 'Không thể đồng bộ dữ liệu lên Firestore.');
+    } finally {
+      setSyncingSeed(false);
+    }
+  }
+
+  function openAddClassModal() {
+    setNewClassGrade(7);
+    setNewClassName('');
+    setNewClassExcelFile(null);
+    setAddClassErr(null);
+    setShowAddClassModal(true);
+  }
+
+  function handleQuickClassNameChange(val: string) {
+    setNewClassName(val);
+    if (addClassErr) setAddClassErr(null);
+    const m = val.trim().match(/^(?:l[ớo]p\s*)?([6-9])/i);
+    if (m) {
+      setNewClassGrade(Number(m[1]));
+    }
+  }
+
+  async function handleQuickAddClass(e: React.FormEvent) {
+    e.preventDefault();
+    setAddClassErr(null);
+    const trimmed = newClassName.trim();
+    if (!trimmed) {
+      setAddClassErr('Vui lòng nhập tên lớp mới (ví dụ: 6A1, 7A7, 8A1, 9A1).');
+      return;
+    }
+
+    setAddingClass(true);
+    try {
+      const res = await apiJson<{ classes: ClassInfo[] }>(
+        '/api/teacher/classes',
+        { method: 'POST', body: JSON.stringify({ name: trimmed, gradeLevel: newClassGrade }) },
+        token
+      );
+      const normalizedCode = normalizeClassCode(trimmed);
+      const createdName =
+        res.classes.find((c) => c.name.toUpperCase() === normalizedCode)?.name || normalizedCode;
+
+      let noticeText = `Đã thêm lớp ${createdName} (Khối ${newClassGrade}) thành công.`;
+
+      if (newClassExcelFile) {
+        const formData = new FormData();
+        formData.append('file', newClassExcelFile);
+        const excelRes = await apiJson<{ importedCount: number }>(
+          `/api/teacher/classes/${encodeURIComponent(createdName)}/import-excel`,
+          { method: 'POST', body: formData },
+          token
+        );
+        noticeText = `Đã thêm lớp ${createdName} (Khối ${newClassGrade}) và nhập ${excelRes.importedCount} học sinh từ tệp Excel.`;
+      }
+
+      setPreferredGradebookClass(createdName);
+      await refreshCore();
+      setShowAddClassModal(false);
+      setNewClassName('');
+      setNewClassExcelFile(null);
+      setPortalNotice(noticeText);
+    } catch (err) {
+      setAddClassErr(err instanceof Error ? err.message : 'Không thể thêm lớp mới.');
+    } finally {
+      setAddingClass(false);
+    }
+  }
+
+  async function handleConfirmDeleteClass() {
+    if (!classToDelete) return;
+    setDeletingClass(true);
+    setDeleteClassErr(null);
+    try {
+      await apiJson(
+        `/api/teacher/classes/${encodeURIComponent(classToDelete.name)}`,
+        { method: 'DELETE' },
+        token
+      );
+      const removedName = classToDelete.name;
+      if (preferredGradebookClass === removedName) {
+        setPreferredGradebookClass(null);
+      }
+      setClassToDelete(null);
+      setPortalNotice(`Đã xóa lớp ${removedName}.`);
+      await refreshCore();
+    } catch (err) {
+      setDeleteClassErr(err instanceof Error ? err.message : 'Không thể xóa lớp này.');
+    } finally {
+      setDeletingClass(false);
+    }
+  }
+
+  const [activatingSystem, setActivatingSystem] = useState(false);
+
+  async function handleQuickActivateSystem() {
+    setActivatingSystem(true);
+    setSyncErr(null);
+    try {
+      await apiJson(
+        '/api/teacher/integrity/confirm',
+        { method: 'POST', body: JSON.stringify({ active: true }) },
+        token
+      );
+      setPortalNotice(
+        'Đã kích hoạt vận hành chính thức! Học sinh đã có thể chọn khối, lớp, họ tên và làm bài ngay.'
+      );
+      await refreshCore();
+    } catch (err) {
+      setSyncErr(err instanceof Error ? err.message : 'Không thể kích hoạt hệ thống.');
+    } finally {
+      setActivatingSystem(false);
+    }
+  }
+
+  const classes = dashboard?.integrity.classes || [];
+
+  return (
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
+      {/* Teacher Sub-Header & Navigation */}
+      <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div>
+          <p className="text-xs font-semibold text-blue-700">
+            Khu vực quản trị giáo viên · Tài khoản {username}
+          </p>
+          <h1 className="text-xl font-bold text-slate-900 mt-0.5">
+            Quản lý Luyện thi Toán – Trường THCS Nam Cửa Việt
+          </h1>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(
+            [
+              ['dashboard', 'Tổng quan', LayoutDashboard],
+              ['gradebook', 'Sổ điểm theo lớp', Table2],
+              ['submissions', 'Bài nộp', FileCheck2],
+              ['analytics', 'Thống kê', BarChart3],
+              ['data', 'Đề & Danh sách lớp', Database],
+              ['security', 'Tài khoản & Lưu trữ', ShieldCheck],
+            ] as const
+          ).map(([key, label, Icon]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setActiveTab(key)}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeTab === key
+                  ? 'bg-blue-700 text-white'
+                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+              }`}
+            >
+              <Icon className="w-4 h-4" />
+              <span>{label}</span>
+              {key === 'submissions' && ungradedCount > 0 && (
+                <span
+                  className={`ml-0.5 px-1.5 py-0.5 rounded-full text-[11px] font-bold tabular-nums leading-none ${
+                    activeTab === 'submissions'
+                      ? 'bg-white text-red-700'
+                      : 'bg-red-600 text-white'
+                  }`}
+                >
+                  {ungradedCount}
+                </span>
+              )}
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => {
+              setGemSetupFeedback(null);
+              setShowGemSkillModal(true);
+            }}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-900 text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Sparkles className="w-4 h-4 text-blue-700" />
+            Skill Gemini
+          </button>
+          <button
+            type="button"
+            onClick={openAddClassModal}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs sm:text-sm font-bold whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            Thêm lớp
+          </button>
+          <button
+            type="button"
+            onClick={onLogout}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <LogOut className="w-4 h-4" />
+            Đăng xuất
+          </button>
+        </div>
+      </div>
+
+      {portalNotice && (
+        <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-3 text-sm text-emerald-900">
+          <span>{portalNotice}</span>
+          <button
+            type="button"
+            aria-label="Đóng thông báo"
+            onClick={() => setPortalNotice(null)}
+            className="p-1 rounded-lg hover:bg-emerald-100 text-emerald-800 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* TAB 1: DASHBOARD (Section L1) */}
+      {activeTab === 'dashboard' && dashboard && (
+        <div className="space-y-6">
+          {localSeedInfo?.available &&
+            (dashboard.integrity.examsExtracted === 0 || dashboard.kpis.totalStudents === 0) && (
+              <div className="p-5 rounded-2xl bg-blue-50 border border-blue-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div>
+                  <p className="font-bold text-blue-950">
+                    Phát hiện dữ liệu đã nhập trước đó ({localSeedInfo.examsCount} đề,{' '}
+                    {localSeedInfo.classesCount} lớp, {localSeedInfo.studentsCount} học sinh)
+                  </p>
+                  <p className="text-sm text-blue-900 mt-0.5">
+                    Bấm một lần để đẩy toàn bộ đề thi, hướng dẫn chấm và danh sách học sinh này lên
+                    Firebase Firestore lưu trữ lâu dài (dùng chung cho cả AI Studio và Vercel).
+                  </p>
+                  {syncErr && <p className="text-xs text-red-700 mt-1">{syncErr}</p>}
+                </div>
+                <button
+                  type="button"
+                  disabled={syncingSeed}
+                  onClick={() => void handleSyncLocalSeedToFirestore()}
+                  className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-bold whitespace-nowrap shrink-0 disabled:opacity-60 cursor-pointer"
+                >
+                  {syncingSeed ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Đang đồng bộ lên Firestore...</span>
+                    </>
+                  ) : (
+                    <>
+                      <CloudUpload className="w-4 h-4" />
+                      <span>Đồng bộ lên Firebase Firestore</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+
+          {!dashboard.integrity.isConfirmedActive && (
+            <div className="p-5 rounded-2xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <p className="font-bold text-amber-950">
+                  Hệ thống chưa kích hoạt vận hành chính thức cho học sinh
+                </p>
+                <p className="text-sm text-amber-900 mt-0.5">
+                  {dashboard.integrity.isReadyForActivation
+                    ? 'Bộ đề và danh sách học sinh đã sẵn sàng. Hãy bấm nút kích hoạt bên phải để mở phần chọn khối, lớp, tên và đề cho học sinh.'
+                    : 'Hãy vào mục "Đề & Danh sách lớp" để tải tệp Word đề thi và tệp Excel danh sách học sinh trước khi kích hoạt.'}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {dashboard.integrity.isReadyForActivation && (
+                  <button
+                    type="button"
+                    disabled={activatingSystem}
+                    onClick={() => void handleQuickActivateSystem()}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                  >
+                    {activatingSystem ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="w-4 h-4" />
+                    )}
+                    <span>Xác nhận & Kích hoạt ngay</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('data')}
+                  className="px-4 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-bold whitespace-nowrap cursor-pointer"
+                >
+                  Đề & Danh sách lớp
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* KPI Grid (Section L1) */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
+            {[
+              ['Học sinh 7A5', dashboard.kpis.students7A5, false],
+              ['Học sinh 7A6', dashboard.kpis.students7A6, false],
+              ['Tổng học sinh', dashboard.kpis.totalStudents, false],
+              ['Tổng bài đã nộp', dashboard.kpis.totalSubmissions, false],
+              ['Bài chưa chấm', ungradedCount, ungradedCount > 0],
+              ['Đã chấm & xác nhận', dashboard.kpis.confirmedCount, false],
+            ].map(([label, val, highlight]) => (
+              <div
+                key={String(label)}
+                className={`rounded-2xl p-4 border ${
+                  highlight
+                    ? 'bg-red-50 border-red-300'
+                    : 'bg-white border-slate-200'
+                }`}
+              >
+                <p className={`text-xs ${highlight ? 'text-red-800 font-bold' : 'text-slate-500'}`}>
+                  {label}
+                </p>
+                <p
+                  className={`text-2xl font-bold font-mono tabular-nums mt-1.5 ${
+                    highlight ? 'text-red-700' : 'text-slate-900'
+                  }`}
+                >
+                  {val}
+                </p>
+              </div>
+            ))}
+          </div>
+
+          {/* Ungraded Submissions Alert & Pending Teacher Grading Queue */}
+          {ungradedSubmissions.length > 0 ? (
+            <div className="bg-white border-2 border-amber-300 rounded-2xl overflow-hidden shadow-sm">
+              <div className="px-5 py-4 bg-amber-50/90 border-b border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2 text-amber-950 font-bold text-base">
+                    <AlertTriangle className="w-5 h-5 text-red-600 shrink-0" />
+                    <span>
+                      Thông báo: Có {ungradedCount} bài học sinh chưa chấm (Đang chờ giáo viên chấm)
+                    </span>
+                  </div>
+                  <p className="text-xs text-amber-900 leading-relaxed">
+                    Hệ thống đã tắt tự động chấm. Mọi bài học sinh nộp đều chuyển vào danh sách chờ giáo viên chấm bằng Skill Gemini hoặc nhập điểm trực tiếp.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSubStatusFilter('ungraded');
+                      setActiveTab('submissions');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-700 hover:bg-amber-800 text-white text-xs sm:text-sm font-bold whitespace-nowrap cursor-pointer"
+                  >
+                    <BookOpenCheck className="w-4 h-4" />
+                    <span>Xem tất cả bài chưa chấm ({ungradedCount})</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm border-collapse">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 text-xs">
+                      <th className="py-2.5 px-4 text-left font-semibold">Học sinh · Lớp</th>
+                      <th className="py-2.5 px-4 text-left font-semibold">Đề</th>
+                      <th className="py-2.5 px-4 text-left font-semibold">Giờ nộp &amp; Ảnh bài làm</th>
+                      <th className="py-2.5 px-4 text-left font-semibold">Trạng thái</th>
+                      <th className="py-2.5 px-4 text-right font-semibold">Thao tác</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {ungradedSubmissions.slice(0, 15).map((item) => (
+                      <tr
+                        key={item.id}
+                        className={item.has_ai_alert ? 'bg-red-50/50 hover:bg-red-50/80' : 'hover:bg-amber-50/30'}
+                      >
+                        <td className="py-3 px-4">
+                          <p className="font-semibold text-slate-900">{item.student_name}</p>
+                          <p className="text-xs text-slate-500">Lớp {item.class_name}</p>
+                        </td>
+                        <td className="py-3 px-4 text-slate-700 text-xs sm:text-sm">
+                          {item.exam_title}
+                        </td>
+                        <td className="py-3 px-4 text-xs text-slate-600 tabular-nums">
+                          <p>{formatVnDateTime(item.submitted_at)}</p>
+                          {(item.pending_image_count ?? 0) > 0 && (
+                            <p className="text-blue-800 font-semibold mt-0.5">
+                              {item.pending_image_count} ảnh bài làm đã lưu
+                            </p>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-xs font-semibold">
+                          <span className="inline-flex items-center gap-1.5 text-amber-900">
+                            <Clock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                            <span>{statusVietnamese(item.status)}</span>
+                          </span>
+                          {item.has_ai_alert && (
+                            <span className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-100 border border-red-300 text-red-800 text-[11px] font-bold">
+                              {item.integrity_alert_label || 'Cảnh báo sử dụng AI'}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-right">
+                          <button
+                            type="button"
+                            onClick={() => setReviewingSubmissionId(item.id)}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
+                          >
+                            <BookOpenCheck className="w-3.5 h-3.5" />
+                            <span>Chấm bài ngay</span>
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {ungradedSubmissions.length > 15 && (
+                <div className="px-5 py-2.5 bg-slate-50 border-t border-slate-200 text-xs text-slate-600 flex items-center justify-between">
+                  <span>Đang hiện 15/{ungradedSubmissions.length} bài chưa chấm mới nhất.</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSubStatusFilter('ungraded');
+                      setActiveTab('submissions');
+                    }}
+                    className="font-bold text-blue-700 hover:underline cursor-pointer"
+                  >
+                    Xem đủ {ungradedSubmissions.length} bài →
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : dashboard.kpis.totalSubmissions > 0 ? (
+            <div className="px-5 py-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center gap-2.5 text-sm text-emerald-900 font-semibold">
+              <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0" />
+              <span>Tất cả bài nộp ({dashboard.kpis.totalSubmissions} bài) đều đã được giáo viên chấm và xác nhận điểm.</span>
+            </div>
+          ) : null}
+
+          {/* All Classes Overview */}
+          <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-base font-bold text-slate-900">Các lớp đang quản lý</h2>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={openAddClassModal}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs sm:text-sm font-bold cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  Thêm lớp
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('data')}
+                  className="px-3 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs sm:text-sm font-semibold text-slate-700 cursor-pointer"
+                >
+                  Nhập Excel danh sách
+                </button>
+              </div>
+            </div>
+            {classes.length === 0 ? (
+              <div className="p-5 rounded-xl border border-dashed border-slate-300 bg-slate-50 text-center text-sm text-slate-600">
+                Chưa có lớp học nào. Cô/thầy bấm nút <strong>Thêm lớp</strong> ở góc phải để thêm lớp mới.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                {classes.map((c) => (
+                  <div
+                    key={c.name}
+                    className="p-3.5 rounded-xl border border-slate-200 hover:border-blue-400 hover:bg-blue-50/20 transition-colors flex flex-col justify-between gap-2.5 bg-white"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPreferredGradebookClass(c.name);
+                        setActiveTab('gradebook');
+                      }}
+                      className="text-left w-full cursor-pointer"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-sm font-bold text-slate-900">Lớp {c.name}</p>
+                        <span className="text-xs font-bold text-blue-800">Khối {c.gradeLevel}</span>
+                      </div>
+                      <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                        {c.studentCount} học sinh
+                      </p>
+                    </button>
+
+                    <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPreferredGradebookClass(c.name);
+                          setActiveTab('gradebook');
+                        }}
+                        className="text-xs font-semibold text-blue-800 hover:underline cursor-pointer"
+                      >
+                        Xem sổ điểm
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Xóa lớp ${c.name}`}
+                        onClick={() => {
+                          setDeleteClassErr(null);
+                          setClassToDelete(c);
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 text-xs font-semibold transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Xóa lớp</span>
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Recent Submissions */}
+          <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+              <h2 className="text-base font-bold text-slate-900">Bài nộp mới nhất</h2>
+              <button
+                type="button"
+                onClick={() => setActiveTab('submissions')}
+                className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
+              >
+                Xem tất cả bài nộp
+              </button>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm border-collapse">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                    <th className="py-2.5 px-4 text-left font-semibold">Học sinh</th>
+                    <th className="py-2.5 px-4 text-left font-semibold">Lớp</th>
+                    <th className="py-2.5 px-4 text-left font-semibold">Đề</th>
+                    <th className="py-2.5 px-4 text-right font-semibold">Điểm AI</th>
+                    <th className="py-2.5 px-4 text-right font-semibold">Điểm chính thức</th>
+                    <th className="py-2.5 px-4 text-left font-semibold">Trạng thái</th>
+                    <th className="py-2.5 px-4 text-right font-semibold">Kiểm tra</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {dashboard.recentSubmissions.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-8 text-center text-slate-500">
+                        Chưa có học sinh nào nộp bài.
+                      </td>
+                    </tr>
+                  ) : (
+                    dashboard.recentSubmissions.map((s) => {
+                      const isUngraded = s.status !== 'confirmed';
+                      return (
+                        <tr
+                          key={s.id}
+                          className={
+                            s.has_ai_alert
+                              ? 'bg-red-50/50 hover:bg-red-50/80'
+                              : isUngraded
+                                ? 'bg-amber-50/30 hover:bg-amber-50/60'
+                                : 'hover:bg-slate-50/70'
+                          }
+                        >
+                          <td className="py-2.5 px-4 font-medium text-slate-900">{s.student_name}</td>
+                          <td className="py-2.5 px-4 text-slate-700">{s.class_name}</td>
+                          <td className="py-2.5 px-4 text-slate-700">{s.exam_title}</td>
+                          <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600">
+                            {s.ai_score_total !== null ? formatVnScore(s.ai_score_total) : '—'}
+                          </td>
+                          <td className="py-2.5 px-4 text-right font-mono tabular-nums font-bold text-blue-900">
+                            {s.official_score_total !== null
+                              ? formatVnScore(s.official_score_total)
+                              : '—'}
+                          </td>
+                          <td className="py-2.5 px-4 text-xs font-semibold text-slate-700">
+                            <span className={isUngraded ? 'text-red-700 font-bold' : 'text-emerald-700'}>
+                              {statusVietnamese(s.status)}
+                            </span>
+                            {s.has_ai_alert && (
+                              <span className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-100 border border-red-300 text-red-800 text-[11px] font-bold">
+                                {s.integrity_alert_label || 'Cảnh báo sử dụng AI'}
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-4 text-right">
+                            <button
+                              type="button"
+                              onClick={() => setReviewingSubmissionId(s.id)}
+                              className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                                isUngraded
+                                  ? 'bg-red-600 hover:bg-red-700 text-white font-bold'
+                                  : 'bg-blue-50 hover:bg-blue-100 text-blue-800'
+                              }`}
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              {isUngraded ? 'Chấm bài' : 'Mở bài'}
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 2: GRADEBOOKS (Sections P2-P7) */}
+      {activeTab === 'gradebook' && (
+        <TeacherGradebookTab
+          token={token}
+          classes={classes}
+          exams={exams}
+          preferredClass={preferredGradebookClass}
+          onOpenSubmission={(id) => setReviewingSubmissionId(id)}
+          onAddClass={openAddClassModal}
+          onDeleteClass={(cls) => {
+            setDeleteClassErr(null);
+            setClassToDelete(cls);
+          }}
+        />
+      )}
+
+      {/* TAB 3: FILTERED SUBMISSIONS LIST (Section L2) */}
+      {activeTab === 'submissions' && (
+        <div className="space-y-4">
+          {ungradedCount > 0 && (
+            <div className="p-4 rounded-2xl bg-red-50 border-2 border-red-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 text-sm text-red-950">
+                <AlertTriangle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold">
+                    Thông báo: Hiện có {ungradedCount} bài nộp chưa chấm điểm
+                  </p>
+                  <p className="text-xs text-red-900 mt-0.5">
+                    Hệ thống đã tắt tự động chấm. Bấm &ldquo;Chấm bài&rdquo; ở từng dòng để chấm bằng Skill Gemini hoặc nhập điểm trực tiếp.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSubStatusFilter((prev) => (prev === 'ungraded' ? '' : 'ungraded'))
+                  }
+                  className={`px-3.5 py-2 rounded-xl border text-xs font-bold whitespace-nowrap cursor-pointer ${
+                    subStatusFilter === 'ungraded'
+                      ? 'bg-red-600 border-red-700 text-white'
+                      : 'bg-white border-red-300 text-red-800 hover:bg-red-100'
+                  }`}
+                >
+                  {subStatusFilter === 'ungraded' ? 'Hiện tất cả bài nộp' : `Chỉ xem bài chưa chấm (${ungradedCount})`}
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="bg-white border border-slate-200 rounded-2xl p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+            <select
+              value={subClassFilter}
+              onChange={(e) => setSubClassFilter(e.target.value)}
+              className="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
+            >
+              <option value="">Tất cả các lớp</option>
+              {classes.map((c) => (
+                <option key={c.name} value={c.name}>
+                  Lớp {c.name} (Khối {c.gradeLevel})
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={subExamFilter}
+              onChange={(e) => setSubExamFilter(e.target.value)}
+              className="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
+            >
+              <option value="">Tất cả các đề</option>
+              {exams.map((ex) => (
+                <option key={ex.id} value={ex.id}>
+                  Khối {ex.gradeLevel} · Đề {String(ex.examNumber).padStart(2, '0')} – {ex.title}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={subStatusFilter}
+              onChange={(e) => setSubStatusFilter(e.target.value)}
+              className="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
+            >
+              <option value="">Tất cả trạng thái</option>
+              <option value="ungraded">Chưa chấm (Chờ GV chấm)</option>
+              <option value="needs_teacher_review">Mới nộp · Chờ GV chấm</option>
+              <option value="awaiting_confirmation">Đã có điểm tạm · Chờ xác nhận</option>
+              <option value="confirmed">Đã chấm &amp; xác nhận</option>
+            </select>
+
+            <input
+              type="date"
+              value={subDate}
+              onChange={(e) => setSubDate(e.target.value)}
+              className="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
+            />
+
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                placeholder="Tên học sinh..."
+                value={subSearch}
+                onChange={(e) => setSubSearch(e.target.value)}
+                className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-300 text-sm"
+              />
+            </div>
+          </div>
+
+          {examImageStats.length > 0 && (
+            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 flex flex-col gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-sm font-bold text-slate-900">
+                    Kết thúc kỳ thi &amp; Dọn ảnh bài làm theo từng đề
+                  </p>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    Ảnh bài làm được giữ nguyên sau khi xác nhận để tránh mất ảnh nếu chấm lại, và sẽ <strong>tự động xóa sau 30 ngày</strong> nếu giáo viên quên dọn. Khi đã hoàn tất cả đề, có thể bấm xóa ngay bên dưới (điểm, bài gõ và nhận xét vẫn giữ nguyên).
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {examImageStats
+                  .filter((st) => !subExamFilter || st.examId === subExamFilter)
+                  .map((st) => (
+                    <div
+                      key={st.examId}
+                      className="flex flex-wrap items-center gap-2.5 px-3 py-2 rounded-xl bg-white border border-slate-200 text-xs"
+                    >
+                      <span className="font-bold text-slate-900">{st.examTitle}</span>
+                      <span className="text-slate-600 tabular-nums">
+                        {st.totalImages} ảnh ({st.submissionCount} bài
+                        {st.unconfirmedCount > 0 ? ` · ${st.unconfirmedCount} bài chưa chốt` : ''})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPurgeExamImagesErr(null);
+                          setExamToEndImages(st);
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 font-bold whitespace-nowrap cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Kết thúc thi &amp; Dọn ảnh đề này</span>
+                      </button>
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
+
+          <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm border-collapse">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                    <th className="py-3 px-4 text-center w-14 font-semibold">STT</th>
+                    <th className="py-3 px-4 text-left font-semibold">Họ tên</th>
+                    <th className="py-3 px-4 text-left font-semibold">Lớp</th>
+                    <th className="py-3 px-4 text-left font-semibold">Đề</th>
+                    <th className="py-3 px-4 text-left font-semibold">Thời gian nộp</th>
+                    <th className="py-3 px-4 text-right font-semibold">Điểm AI</th>
+                    <th className="py-3 px-4 text-left font-semibold">Trạng thái</th>
+                    <th className="py-3 px-4 text-right font-semibold">Chi tiết</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {submissions.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="py-10 text-center text-slate-500">
+                        Không có bài nộp nào khớp bộ lọc.
+                      </td>
+                    </tr>
+                  ) : (
+                    submissions.map((s, idx) => {
+                      const isUngraded = s.status !== 'confirmed';
+                      return (
+                        <tr
+                          key={s.id}
+                          className={
+                            s.has_ai_alert
+                              ? 'bg-red-50/50 hover:bg-red-50/80'
+                              : isUngraded
+                                ? 'bg-amber-50/35 hover:bg-amber-50/70'
+                                : 'hover:bg-slate-50/70'
+                          }
+                        >
+                          <td className="py-3 px-4 text-center font-mono tabular-nums text-slate-500">
+                            {idx + 1}
+                          </td>
+                          <td className="py-3 px-4 font-medium text-slate-900">{s.student_name}</td>
+                          <td className="py-3 px-4 text-slate-700">{s.class_name}</td>
+                          <td className="py-3 px-4 text-slate-700">{s.exam_title}</td>
+                          <td className="py-3 px-4 text-xs text-slate-500 tabular-nums">
+                            {formatVnDateTime(s.submitted_at)}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-slate-800">
+                            {s.ai_score_total !== null ? formatVnScore(s.ai_score_total) : '—'}
+                          </td>
+                          <td className="py-3 px-4 text-xs font-semibold text-slate-700">
+                            <p className={isUngraded ? 'text-red-700 font-bold' : 'text-emerald-700'}>
+                              {statusVietnamese(s.status)}
+                            </p>
+                            {s.has_ai_alert && (
+                              <span className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-100 border border-red-300 text-red-800 text-[11px] font-bold">
+                                {s.integrity_alert_label || 'Cảnh báo sử dụng AI'}
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-right">
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setReviewingSubmissionId(s.id)}
+                                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap cursor-pointer ${
+                                  isUngraded
+                                    ? 'bg-red-600 hover:bg-red-700 text-white font-bold'
+                                    : 'bg-blue-50 hover:bg-blue-100 text-blue-800'
+                                }`}
+                              >
+                                <BookOpenCheck className="w-3.5 h-3.5" />
+                                {isUngraded ? 'Chấm bài' : 'Xem lại'}
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 4: ANALYTICS (Section L4) */}
+      {activeTab === 'analytics' && analytics && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="bg-white border border-slate-200 rounded-2xl p-5">
+              <p className="text-xs text-slate-500">Điểm TB Phần I – Trắc nghiệm / Cơ bản (tối đa 4,0)</p>
+              <p className="text-2xl font-bold font-mono tabular-nums text-blue-900 mt-1">
+                {analytics.bySection.readingAvg !== null
+                  ? formatVnScore(analytics.bySection.readingAvg)
+                  : '—'}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-2xl p-5">
+              <p className="text-xs text-slate-500">Điểm TB Phần II – Tự luận 1 (tối đa 2,0)</p>
+              <p className="text-2xl font-bold font-mono tabular-nums text-blue-900 mt-1">
+                {analytics.bySection.paragraphAvg !== null
+                  ? formatVnScore(analytics.bySection.paragraphAvg)
+                  : '—'}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-2xl p-5">
+              <p className="text-xs text-slate-500">Điểm TB Phần II – Tự luận 2 (tối đa 4,0)</p>
+              <p className="text-2xl font-bold font-mono tabular-nums text-blue-900 mt-1">
+                {analytics.bySection.essayAvg !== null
+                  ? formatVnScore(analytics.bySection.essayAvg)
+                  : '—'}
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3">
+              <h3 className="text-base font-bold text-slate-900">Thống kê theo lớp</h3>
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-500 text-xs">
+                    <th className="py-2 text-left">Lớp</th>
+                    <th className="py-2 text-right">Sĩ số</th>
+                    <th className="py-2 text-right">Bài nộp</th>
+                    <th className="py-2 text-right">Đã xác nhận</th>
+                    <th className="py-2 text-right">Điểm TB chính thức</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {analytics.byClass.map((c) => (
+                    <tr key={c.className}>
+                      <td className="py-2.5 font-semibold text-slate-900">{c.className}</td>
+                      <td className="py-2.5 text-right font-mono tabular-nums">{c.totalStudents}</td>
+                      <td className="py-2.5 text-right font-mono tabular-nums">{c.submittedCount}</td>
+                      <td className="py-2.5 text-right font-mono tabular-nums">{c.confirmedCount}</td>
+                      <td className="py-2.5 text-right font-mono tabular-nums font-bold text-blue-900">
+                        {c.averageOfficialScore !== null
+                          ? formatVnScore(c.averageOfficialScore)
+                          : '—'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3">
+              <h3 className="text-base font-bold text-slate-900">Điểm trung bình theo đề</h3>
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-500 text-xs">
+                    <th className="py-2 text-left">Đề ôn luyện</th>
+                    <th className="py-2 text-right">Bài nộp</th>
+                    <th className="py-2 text-right">Đã xác nhận</th>
+                    <th className="py-2 text-right">TB chính thức</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {analytics.byExam.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="py-6 text-center text-slate-500 text-xs">
+                        Chưa có dữ liệu đề ôn luyện.
+                      </td>
+                    </tr>
+                  ) : (
+                    analytics.byExam.map((ex) => (
+                      <tr key={ex.examId}>
+                        <td className="py-2.5 font-medium text-slate-900">{ex.examTitle}</td>
+                        <td className="py-2.5 text-right font-mono tabular-nums">
+                          {ex.submittedCount}
+                        </td>
+                        <td className="py-2.5 text-right font-mono tabular-nums">
+                          {ex.confirmedCount}
+                        </td>
+                        <td className="py-2.5 text-right font-mono tabular-nums font-bold text-blue-900">
+                          {ex.averageOfficialScore !== null
+                            ? formatVnScore(ex.averageOfficialScore)
+                            : '—'}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Weak Questions & Knowledge Gaps */}
+          <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+            <h3 className="text-base font-bold text-slate-900">
+              Những câu học sinh thường mắc lỗi & Kiến thức cần ôn tập thêm
+            </h3>
+            <div className="space-y-3">
+              {analytics.commonWeakQuestions.map((q) => (
+                <div
+                  key={q.questionId}
+                  className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-sm font-bold text-slate-900">{q.label}</p>
+                    <span className="text-xs font-mono tabular-nums text-slate-700">
+                      {q.sampleCount > 0
+                        ? `TB ${formatVnScore(q.averageScore)} / ${formatVnScore(q.maxScore)} (${q.averageRatio}%) · ${q.sampleCount} bài`
+                        : 'Chưa có bài chấm'}
+                    </span>
+                  </div>
+                  {q.frequentIssues.length > 0 && (
+                    <ul className="text-xs text-slate-600 space-y-1">
+                      {q.frequentIssues.map((iss, idx) => (
+                        <li key={idx}>• {iss}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 5: DATA IMPORT, EXAMS & DYNAMIC CLASSES */}
+      {activeTab === 'data' && (
+        <TeacherDataImportTab
+          token={token}
+          report={dashboard?.integrity || null}
+          exams={exams}
+          onRefreshAll={refreshCore}
+          onRequestDeleteClass={(cls) => {
+            setDeleteClassErr(null);
+            setClassToDelete(cls);
+          }}
+        />
+      )}
+
+      {/* TAB 6: ACCOUNT & FIRESTORE STORAGE */}
+      {activeTab === 'security' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+          <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
+            <div className="space-y-1">
+              <h2 className="text-lg font-bold text-slate-900">
+                Tài khoản quản trị & Lưu trữ Firebase Firestore
+              </h2>
+              <p className="text-sm text-slate-600">
+                Tài khoản Google đang đăng nhập: <strong>{username}</strong>.
+              </p>
+            </div>
+
+            <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-sm text-emerald-900 space-y-1">
+              <p className="font-bold">Lưu trữ đám mây lâu dài đã kích hoạt</p>
+              <p>
+                Toàn bộ đề thi, hướng dẫn chấm (bảo mật riêng cho giáo viên), lớp học, danh sách học
+                sinh, bài làm và điểm số đều được lưu trực tiếp trên Firebase Firestore, đồng bộ giữa
+                mọi thiết bị và bản triển khai Vercel. Ảnh nén bài làm được giữ nguyên ngay cả sau
+                khi xác nhận điểm (tránh mất ảnh nếu lỡ bấm chấm lại), chỉ xóa khi giáo viên bấm{' '}
+                <strong>Kết thúc thi &amp; Dọn ảnh đề này</strong> hoặc{' '}
+                <strong>tự động dọn sau 30 ngày</strong> kể từ lúc nộp bài khi giáo viên mở cổng quản trị.
+              </p>
+            </div>
+
+            {examImageStats.length > 0 && (
+              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                <p className="text-sm font-bold text-slate-900">
+                  Dung lượng ảnh đang lưu theo từng đề ({examImageStats.reduce((s, x) => s + x.totalImages, 0)} ảnh)
+                </p>
+                <div className="space-y-2">
+                  {examImageStats.map((st) => (
+                    <div
+                      key={st.examId}
+                      className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-white border border-slate-200 text-xs"
+                    >
+                      <div>
+                        <p className="font-bold text-slate-900">{st.examTitle}</p>
+                        <p className="text-slate-600 tabular-nums mt-0.5">
+                          {st.totalImages} ảnh · {st.submissionCount} bài (Đã chốt: {st.confirmedCount}, Chưa chốt: {st.unconfirmedCount})
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPurgeExamImagesErr(null);
+                          setExamToEndImages(st);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 font-bold whitespace-nowrap cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Kết thúc thi &amp; Dọn ảnh</span>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {localSeedInfo?.available && (
+              <div className="p-4 rounded-xl bg-blue-50 border border-blue-200 space-y-3">
+                <div className="text-sm text-blue-950">
+                  <p className="font-bold">Đồng bộ dữ liệu cục bộ sẵn có lên Firestore</p>
+                  <p className="text-blue-900 mt-0.5">
+                    Có sẵn {localSeedInfo.classesCount} lớp, {localSeedInfo.studentsCount} học sinh và{' '}
+                    {localSeedInfo.examsCount} đề thi cục bộ. Bạn có thể đẩy toàn bộ lên Firestore bất
+                    cứ lúc nào.
+                  </p>
+                </div>
+                {syncErr && <p className="text-xs text-red-700">{syncErr}</p>}
+                <button
+                  type="button"
+                  disabled={syncingSeed}
+                  onClick={() => void handleSyncLocalSeedToFirestore()}
+                  className="min-h-[42px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-bold disabled:opacity-60 cursor-pointer"
+                >
+                  {syncingSeed ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Đang đồng bộ...</span>
+                    </>
+                  ) : (
+                    <>
+                      <CloudUpload className="w-4 h-4" />
+                      <span>Đồng bộ dữ liệu lên Firebase Firestore</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+
+            <div className="pt-1">
+              <button
+                type="button"
+                onClick={onLogout}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-sm font-semibold cursor-pointer"
+              >
+                <LogOut className="w-4 h-4" />
+                Đăng xuất tài khoản Google
+              </button>
+            </div>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+            <div className="space-y-1">
+              <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
+                <Sparkles className="w-5 h-5 text-blue-700" />
+                Chấm bài bằng Skill trên Google Gemini
+              </h2>
+              <p className="text-sm text-slate-600 leading-relaxed">
+                Mọi bài học sinh nộp đều chờ giáo viên chấm. Khi mở từng bài, bấm nút <strong>AI chấm</strong> để hệ thống đóng gói 1 tệp PDF trọn bộ (Đề + Đáp án + Bảng 16 câu Trắc nghiệm + Ảnh viết tay đã xoay thẳng &amp; cắt lề trống), Tiện ích Chrome bản 2.0.1 tự mở Gemini, tải thẳng PDF lên, gọi <strong>{skillCmdInput}</strong> và kéo kết quả JSON về cho giáo viên duyệt.
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <label className="block text-xs font-bold text-slate-700">
+                Lệnh gọi Skill trong khung chat Gemini
+              </label>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="text"
+                  value={skillCmdInput}
+                  onChange={(e) => setSkillCmdInput(e.target.value)}
+                  placeholder={DEFAULT_GEMINI_SKILL_COMMAND}
+                  className="flex-1 px-3 py-2 rounded-xl border border-slate-300 font-mono text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const saved = saveGeminiSkillCommand(skillCmdInput);
+                    setSkillCmdInput(saved);
+                    setPortalNotice(`Đã lưu lệnh gọi Skill: ${saved}`);
+                  }}
+                  className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-bold whitespace-nowrap cursor-pointer"
+                >
+                  Lưu lệnh
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={downloadingExtZip}
+                onClick={() => {
+                  setDownloadingExtZip(true);
+                  void downloadChromeExtensionZip()
+                    .then(() =>
+                      setPortalNotice(
+                        'Đã tải gói toan_thcs_gemini_skill_extension_v2_0_1.zip (bản 2.0.1). Vào chrome://extensions xóa bản cũ (nếu có), giải nén vào thư mục cố định (VD: D:\\ToanTHCSExtension) rồi Load unpacked và bấm F5.'
+                      )
+                    )
+                    .finally(() => setDownloadingExtZip(false));
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs sm:text-sm font-bold disabled:opacity-50 cursor-pointer"
+              >
+                {downloadingExtZip ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Puzzle className="w-4 h-4" />
+                )}
+                <span>Tải Tiện ích Chrome v2.0.1 (.zip)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setGemSetupFeedback(null);
+                  setShowGemSkillModal(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs sm:text-sm font-semibold cursor-pointer"
+              >
+                <Copy className="w-4 h-4" />
+                Cấu hình &amp; hướng dẫn cài
+              </button>
+              <a
+                href={DEFAULT_GEMINI_GEM_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-900 text-xs sm:text-sm font-semibold"
+              >
+                <span>Mở Google Gemini</span>
+                <ExternalLink className="w-4 h-4" />
+              </a>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Quick Add Class Modal */}
+      {showAddClassModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-end sm:items-center justify-center sm:p-4"
+          onClick={() => !addingClass && setShowAddClassModal(false)}
+        >
+          <div
+            className="bg-white w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 space-y-4 shadow-2xl border border-slate-200"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
+              <h3 className="text-lg font-bold text-slate-900">Thêm lớp mới</h3>
+              <button
+                type="button"
+                disabled={addingClass}
+                aria-label="Đóng"
+                onClick={() => setShowAddClassModal(false)}
+                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleQuickAddClass} className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                <div className="sm:col-span-5">
+                  <label
+                    htmlFor="quick-new-class-grade"
+                    className="block text-sm font-bold text-slate-800 mb-1.5"
+                  >
+                    Chọn khối
+                  </label>
+                  <select
+                    id="quick-new-class-grade"
+                    value={newClassGrade}
+                    onChange={(e) => setNewClassGrade(Number(e.target.value))}
+                    className="w-full min-h-[44px] px-3 py-2.5 rounded-xl border border-slate-300 bg-white text-base font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700 cursor-pointer"
+                  >
+                    {GRADE_LEVELS.map((g) => (
+                      <option key={g} value={g}>
+                        Khối {g}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="sm:col-span-7">
+                  <label
+                    htmlFor="quick-new-class-name"
+                    className="block text-sm font-bold text-slate-800 mb-1.5"
+                  >
+                    Tên lớp mới
+                  </label>
+                  <input
+                    id="quick-new-class-name"
+                    type="text"
+                    autoFocus
+                    required
+                    placeholder={`Ví dụ: ${newClassGrade}A1, ${newClassGrade}A2...`}
+                    value={newClassName}
+                    onChange={(e) => handleQuickClassNameChange(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-300 text-base text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-sm font-bold text-slate-800 mb-1.5">
+                  Danh sách học sinh Excel (không bắt buộc)
+                </label>
+                <label className="w-full min-h-[48px] px-3.5 py-2.5 rounded-xl border border-dashed border-slate-300 bg-slate-50 hover:bg-blue-50/40 hover:border-blue-400 flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer transition-colors">
+                  <FileSpreadsheet className="w-5 h-5 text-emerald-700 shrink-0" />
+                  <span className="truncate">
+                    {newClassExcelFile
+                      ? newClassExcelFile.name
+                      : 'Chọn tệp Excel (.xls / .xlsx) để nhập luôn danh sách lớp'}
+                  </span>
+                  <input
+                    type="file"
+                    accept=".xls,.xlsx"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0] || null;
+                      setNewClassExcelFile(f);
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+              </div>
+
+              {addClassErr && (
+                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-sm text-red-700">
+                  {addClassErr}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={addingClass}
+                  onClick={() => setShowAddClassModal(false)}
+                  className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-sm font-semibold hover:bg-slate-50 cursor-pointer"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  disabled={addingClass}
+                  className="min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-bold disabled:opacity-50 cursor-pointer"
+                >
+                  {addingClass ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Đang lưu...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Plus className="w-4 h-4" />
+                      <span>Thêm lớp</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Delete Class Modal */}
+      {classToDelete && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-end sm:items-center justify-center sm:p-4"
+          onClick={() => !deletingClass && setClassToDelete(null)}
+        >
+          <div
+            className="bg-white w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 space-y-4 shadow-2xl border border-slate-200"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
+              <h3 className="text-lg font-bold text-slate-900">Xác nhận xóa lớp</h3>
+              <button
+                type="button"
+                disabled={deletingClass}
+                aria-label="Đóng"
+                onClick={() => setClassToDelete(null)}
+                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <p className="text-sm text-slate-700 leading-relaxed">
+              Cô/thầy có chắc chắn muốn xóa{' '}
+              <strong>
+                Lớp {classToDelete.name} (Khối {classToDelete.gradeLevel})
+              </strong>{' '}
+              gồm <strong className="tabular-nums">{classToDelete.studentCount} học sinh</strong>{' '}
+              không? Danh sách học sinh và bài nộp thuộc lớp này cũng sẽ bị xóa khỏi hệ thống.
+            </p>
+
+            {deleteClassErr && (
+              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-sm text-red-700">
+                {deleteClassErr}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={deletingClass}
+                onClick={() => setClassToDelete(null)}
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-sm font-semibold hover:bg-slate-50 cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={deletingClass}
+                onClick={() => void handleConfirmDeleteClass()}
+                className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-sm font-bold disabled:opacity-50 cursor-pointer"
+              >
+                {deletingClass ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Đang xóa...</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="w-4 h-4" />
+                    <span>Xóa lớp</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Method 2: Skill Setup Modal */}
+      {showGemSkillModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-end sm:items-center justify-center sm:p-4"
+          onClick={() => setShowGemSkillModal(false)}
+        >
+          <div
+            className="bg-white w-full sm:max-w-3xl max-h-[90vh] flex flex-col rounded-t-3xl sm:rounded-2xl overflow-hidden shadow-2xl border border-slate-200"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-5 h-5 text-blue-700 shrink-0" />
+                <div>
+                  <h3 className="text-base sm:text-lg font-bold text-slate-900">
+                    Thiết lập Skill chấm Toán THCS &amp; Tiện ích Chrome v2.0.1
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Đóng gói 1 tệp PDF trọn bộ (16 Trắc nghiệm + 4–5 Tự luận), tự tải thẳng sang Gemini và kéo điểm JSON về sổ điểm.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Đóng"
+                onClick={() => setShowGemSkillModal(false)}
+                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-200 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-4">
+              <div className="p-4 rounded-xl bg-blue-50 border border-blue-200 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-bold text-blue-950 flex items-center gap-1.5">
+                      <Puzzle className="w-4 h-4 text-blue-700" />
+                      <span>Tiện ích Google Chrome bản 2.0.1 (Hỗ trợ gửi thẳng PDF)</span>
+                    </p>
+                    <p className="text-xs text-blue-900 mt-0.5">
+                      {extensionReady
+                        ? `Trạng thái: Đã phát hiện tiện ích! Khi chấm bài sẽ tự mở Gemini, tải thẳng PDF trọn bộ, gọi ${skillCmdInput} và kéo điểm về.`
+                        : 'Trạng thái: Chưa phát hiện tiện ích trên trình duyệt này. Tải về bản 2.0.1 để bấm AI chấm gửi thẳng PDF sang Gemini.'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={downloadingExtZip}
+                    onClick={() => {
+                      setDownloadingExtZip(true);
+                      setGemSetupFeedback(null);
+                      void downloadChromeExtensionZip()
+                        .then(() =>
+                          setGemSetupFeedback(
+                            'Đã tải toan_thcs_gemini_skill_extension_v2_0_1.zip! Làm theo 4 bước bên dưới (lưu ý giải nén vào thư mục cố định để Chrome không làm mất vào hôm sau).'
+                          )
+                        )
+                        .catch((err) =>
+                          setGemSetupFeedback(
+                            err instanceof Error ? err.message : 'Không thể tải gói tiện ích.'
+                          )
+                        )
+                        .finally(() => setDownloadingExtZip(false));
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                  >
+                    {downloadingExtZip ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    <span>Tải Tiện ích Chrome v2.0.1 (.zip)</span>
+                  </button>
+                </div>
+
+                <ol className="text-xs text-blue-950 space-y-1 list-decimal list-inside">
+                  <li>
+                    Nếu đã cài bản cũ trong <code className="px-1 py-0.5 bg-white rounded border border-blue-200">chrome://extensions</code>, bấm <strong>Xóa (Remove)</strong> bản cũ trước.
+                  </li>
+                  <li>
+                    Giải nén tệp <strong>toan_thcs_gemini_skill_extension_v2_0_1.zip</strong> vào một <strong>thư mục cố định</strong> (ví dụ: <code className="px-1 py-0.5 bg-white rounded border border-blue-200">D:\ToanTHCSExtension</code> hoặc <code className="px-1 py-0.5 bg-white rounded border border-blue-200">Documents\ToanTHCSExtension</code>) và <strong>không xóa thư mục này</strong>.
+                  </li>
+                  <li>
+                    Mở <code className="px-1 py-0.5 bg-white rounded border border-blue-200">chrome://extensions</code>, bật <strong>Chế độ dành cho nhà phát triển (Developer mode)</strong> ở góc phải.
+                  </li>
+                  <li>
+                    Bấm <strong>Tải tiện ích đã giải nén (Load unpacked)</strong> chọn đúng thư mục cố định vừa giải nén, rồi bấm <strong>F5</strong> tải lại trang quản trị này.
+                  </li>
+                </ol>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-bold text-slate-700">
+                    Lệnh gọi Skill trong chat Gemini
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={skillCmdInput}
+                      onChange={(e) => setSkillCmdInput(e.target.value)}
+                      placeholder={DEFAULT_GEMINI_SKILL_COMMAND}
+                      className="flex-1 px-3 py-2 rounded-xl border border-slate-300 font-mono text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const saved = saveGeminiSkillCommand(skillCmdInput);
+                        setSkillCmdInput(saved);
+                        setGemSetupFeedback(`Đã lưu lệnh gọi Skill: ${saved}`);
+                      }}
+                      className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
+                    >
+                      Lưu lệnh
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-bold text-slate-700">
+                    Link Google Gemini (mặc định https://gemini.google.com/app)
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="url"
+                      value={gemUrlInput}
+                      onChange={(e) => setGemUrlInput(e.target.value)}
+                      placeholder={DEFAULT_GEMINI_GEM_URL}
+                      className="flex-1 px-3 py-2 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const saved = saveGeminiGemUrl(gemUrlInput);
+                        setGemUrlInput(saved);
+                        setGemSetupFeedback(`Đã lưu link Google Gemini: ${saved}`);
+                      }}
+                      className="px-3.5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
+                    >
+                      Lưu link
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {gemSetupFeedback && (
+                <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
+                  {gemSetupFeedback}
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-slate-800">
+                    Nội dung Skill chấm Toán THCS (tự động bám theo thang điểm &amp; biểu điểm của từng đề trong ảnh)
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void copyTextToClipboard(GEMINI_CUSTOM_GEM_SKILL)
+                          .then(() => {
+                            setCopiedGemSkill(true);
+                            setGemSetupFeedback('Đã sao chép toàn bộ nội dung Skill.');
+                            setTimeout(() => setCopiedGemSkill(false), 2500);
+                          })
+                          .catch((err) =>
+                            setGemSetupFeedback(
+                              err instanceof Error ? err.message : 'Không thể sao chép Skill.'
+                            )
+                          );
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
+                    >
+                      {copiedGemSkill ? (
+                        <Check className="w-3.5 h-3.5" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      <span>{copiedGemSkill ? 'Đã sao chép Skill' : 'Sao chép Skill'}</span>
+                    </button>
+                    <a
+                      href={DEFAULT_GEMINI_GEM_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-semibold whitespace-nowrap"
+                    >
+                      <span>Mở Google Gemini</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  </div>
+                </div>
+
+                <textarea
+                  readOnly
+                  rows={11}
+                  value={GEMINI_CUSTOM_GEM_SKILL}
+                  className="w-full p-3 rounded-xl border border-slate-300 bg-slate-50 text-xs font-mono text-slate-800 leading-relaxed focus:outline-none"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm End Exam & Purge Photos Modal */}
+      {examToEndImages && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-end sm:items-center justify-center sm:p-4"
+          onClick={() => !purgingExamImages && setExamToEndImages(null)}
+        >
+          <div
+            className="bg-white w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 space-y-4 shadow-2xl border border-slate-200"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
+              <h3 className="text-lg font-bold text-slate-900">
+                Kết thúc thi &amp; Xóa ảnh bài làm
+              </h3>
+              <button
+                type="button"
+                disabled={purgingExamImages}
+                onClick={() => setExamToEndImages(null)}
+                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-2.5 text-sm text-slate-700 leading-relaxed">
+              <p>
+                Xác nhận kết thúc kỳ thi cho đề{' '}
+                <strong className="text-slate-900">{examToEndImages.examTitle}</strong> và xóa sạch{' '}
+                <strong className="text-red-700 tabular-nums">
+                  {examToEndImages.totalImages} ảnh chữ viết tay ({examToEndImages.submissionCount} bài nộp)
+                </strong>
+                ?
+              </p>
+              {examToEndImages.unconfirmedCount > 0 && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950">
+                  <strong>Lưu ý:</strong> Đề này vẫn còn{' '}
+                  <strong className="tabular-nums">{examToEndImages.unconfirmedCount} bài chưa xác nhận điểm chính thức</strong>. Nên chấm xong hết trước khi xóa ảnh.
+                </div>
+              )}
+              <p className="text-xs text-slate-600">
+                Điểm số, phần bài làm gõ chữ, văn bản OCR và toàn bộ nhận xét của giáo viên/AI vẫn được giữ nguyên lâu dài; chỉ xóa tệp ảnh để giải phóng dung lượng Firebase.
+              </p>
+            </div>
+
+            {purgeExamImagesErr && (
+              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-sm text-red-700">
+                {purgeExamImagesErr}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={purgingExamImages}
+                onClick={() => setExamToEndImages(null)}
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-sm font-semibold hover:bg-slate-50 cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={purgingExamImages}
+                onClick={() => {
+                  const target = examToEndImages;
+                  setPurgingExamImages(true);
+                  setPurgeExamImagesErr(null);
+                  void purgeExamPendingImagesAdminFirestore(target.examId)
+                    .then(async (res) => {
+                      setExamToEndImages(null);
+                      setPortalNotice(
+                        `Đã kết thúc thi & dọn sạch ${res.clearedImages} ảnh (${res.clearedSubmissions} bài) của đề "${target.examTitle}". Điểm số, bài gõ và nhận xét vẫn giữ nguyên.`
+                      );
+                      await Promise.all([
+                        loadExamImageStats(),
+                        activeTab === 'submissions' ? loadSubmissions() : Promise.resolve(),
+                      ]);
+                    })
+                    .catch((err) => {
+                      setPurgeExamImagesErr(
+                        err instanceof Error ? err.message : 'Không thể dọn ảnh của đề thi.'
+                      );
+                    })
+                    .finally(() => setPurgingExamImages(false));
+                }}
+                className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-sm font-bold disabled:opacity-50 cursor-pointer"
+              >
+                {purgingExamImages ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Đang dọn ảnh...</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="w-4 h-4" />
+                    <span>Kết thúc thi &amp; Xóa ảnh</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Submission Review Modal */}
+      {reviewingSubmissionId && (
+        <TeacherSubmissionReviewModal
+          submissionId={reviewingSubmissionId}
+          token={token}
+          onClose={() => setReviewingSubmissionId(null)}
+          onUpdated={() => {
+            void refreshCore();
+            void loadExamImageStats();
+            if (activeTab === 'submissions') void loadSubmissions();
+          }}
+        />
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,780 @@
+{
+  "entities": {
+    "PublicSettings": {
+      "title": "PublicSettings",
+      "description": "System-wide school metadata and activation state.",
+      "type": "object",
+      "properties": {
+        "schoolName": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Official school name."
+        },
+        "schoolYear": {
+          "type": "string",
+          "maxLength": 50,
+          "description": "Current academic year."
+        },
+        "isActive": {
+          "type": "boolean",
+          "description": "Whether student exam practice is currently open."
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Marker allowing public read of the public settings document."
+        },
+        "confirmedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp when teacher confirmed data integrity."
+        },
+        "confirmedBy": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Teacher display name or email who confirmed activation."
+        },
+        "wordFilename": {
+          "type": "string",
+          "maxLength": 255,
+          "description": "Filename of last uploaded Word exam package."
+        },
+        "declaredExamCountInTitle": {
+          "type": "integer",
+          "description": "Optional count of exams declared in the Word header."
+        },
+        "importWarnings": {
+          "type": "array",
+          "description": "Bounded list of non-fatal import warnings."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "schoolName",
+        "schoolYear",
+        "isActive",
+        "isPublic",
+        "updatedAt"
+      ]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized teacher administrator account mapped by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "maxLength": 254,
+          "description": "Verified Google email of the teacher."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Display name of the teacher."
+        },
+        "addedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "UID or email of the administrator who granted access."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin access was granted."
+        }
+      },
+      "required": [
+        "email",
+        "displayName",
+        "addedBy",
+        "createdAt"
+      ]
+    },
+    "SchoolClass": {
+      "title": "SchoolClass",
+      "description": "A school class belonging to THCS grade 6, 7, 8, or 9.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_\\-]+$",
+          "description": "Uppercase class code such as 7A5 or 9A1."
+        },
+        "gradeLevel": {
+          "type": "integer",
+          "enum": [6, 7, 8, 9],
+          "description": "Grade level (6, 7, 8, or 9)."
+        },
+        "sortOrder": {
+          "type": "integer",
+          "description": "Display sort order within the grade."
+        },
+        "sourceFilename": {
+          "type": "string",
+          "maxLength": 255,
+          "description": "Original Excel filename used to import this class roster."
+        },
+        "studentCount": {
+          "type": "integer",
+          "description": "Cached number of students in this class."
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Allows students to select this class on the home page."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "name",
+        "gradeLevel",
+        "sortOrder",
+        "studentCount",
+        "isPublic",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Student": {
+      "title": "Student",
+      "description": "Student roster entry linked to a SchoolClass.",
+      "type": "object",
+      "properties": {
+        "numericId": {
+          "type": "integer",
+          "description": "Stable numeric student identifier used by gradebook tables."
+        },
+        "className": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_\\-]+$",
+          "description": "Parent class ID."
+        },
+        "gradeLevel": {
+          "type": "integer",
+          "enum": [6, 7, 8, 9],
+          "description": "Grade level matching the parent class."
+        },
+        "orderIndex": {
+          "type": "integer",
+          "description": "Student ordinal number (STT) in the class roster."
+        },
+        "fullName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Student full name."
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Allows students to pick their name in the class dropdown."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "numericId",
+        "className",
+        "gradeLevel",
+        "orderIndex",
+        "fullName",
+        "isPublic",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Exam": {
+      "title": "Exam",
+      "description": "Public Literature practice exam scoped to a specific grade level (no plaintext rubric).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique exam document ID such as de-01 or k9-de-01."
+        },
+        "gradeLevel": {
+          "type": "integer",
+          "enum": [6, 7, 8, 9],
+          "description": "Grade level allowed to access this exam."
+        },
+        "examNumber": {
+          "type": "integer",
+          "description": "Exam sequence number within the grade."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "description": "Official exam title."
+        },
+        "fullText": {
+          "type": "string",
+          "maxLength": 50000,
+          "description": "Complete formatted exam text."
+        },
+        "readingPassage": {
+          "type": "string",
+          "maxLength": 35000,
+          "description": "Reading comprehension passage."
+        },
+        "questions": {
+          "type": "array",
+          "description": "Bounded list (max 10) of structured exam questions."
+        },
+        "isValid": {
+          "type": "boolean",
+          "description": "Whether the exam structure is complete."
+        },
+        "hasRubric": {
+          "type": "boolean",
+          "description": "Whether an official grading rubric is attached."
+        },
+        "encryptedRubric": {
+          "type": "string",
+          "maxLength": 90000,
+          "description": "AES-256-GCM encrypted rubric ciphertext readable only by the grading server."
+        },
+        "sourceFilename": {
+          "type": "string",
+          "maxLength": 255,
+          "description": "Source Word filename."
+        },
+        "isPublished": {
+          "type": "boolean",
+          "description": "Whether this exam is visible to students of its grade."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "id",
+        "gradeLevel",
+        "examNumber",
+        "title",
+        "fullText",
+        "readingPassage",
+        "questions",
+        "isValid",
+        "hasRubric",
+        "encryptedRubric",
+        "sourceFilename",
+        "isPublished",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ExamRubric": {
+      "title": "ExamRubric",
+      "description": "Teacher-only plaintext grading rubric isolated from public exam documents.",
+      "type": "object",
+      "properties": {
+        "examId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent Exam ID."
+        },
+        "gradeLevel": {
+          "type": "integer",
+          "enum": [6, 7, 8, 9],
+          "description": "Grade level matching the parent exam."
+        },
+        "examNumber": {
+          "type": "integer",
+          "description": "Exam number matching the parent exam."
+        },
+        "rubricText": {
+          "type": "string",
+          "maxLength": 60000,
+          "description": "Official teacher grading guide (Hướng dẫn chấm)."
+        },
+        "sourceFilename": {
+          "type": "string",
+          "maxLength": 255,
+          "description": "Source Word filename."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "examId",
+        "gradeLevel",
+        "examNumber",
+        "rubricText",
+        "sourceFilename",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Submission": {
+      "title": "Submission",
+      "description": "Student exam submission containing typed answers, OCR extraction, AI grading, and teacher official scores.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unguessable high-entropy submission ID."
+        },
+        "studentDocId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Referenced Student document ID."
+        },
+        "studentId": {
+          "type": "integer",
+          "description": "Numeric student ID."
+        },
+        "gradeLevel": {
+          "type": "integer",
+          "enum": [6, 7, 8, 9],
+          "description": "Grade level matching both class and exam."
+        },
+        "className": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_\\-]+$",
+          "description": "Class code."
+        },
+        "studentName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Student full name."
+        },
+        "examId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Referenced Exam ID."
+        },
+        "examTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "description": "Exam title snapshot."
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "awaiting_confirmation",
+            "needs_teacher_review",
+            "confirmed",
+            "error"
+          ],
+          "description": "Grading lifecycle status."
+        },
+        "progressStep": {
+          "type": "integer",
+          "description": "Pipeline completion step (0-5)."
+        },
+        "progressMessage": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Status message."
+        },
+        "submittedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp of submission."
+        },
+        "durationUsedSec": {
+          "type": "integer",
+          "description": "Elapsed exam duration in seconds."
+        },
+        "typedAnswers": {
+          "type": "object",
+          "description": "Map of 6 question IDs to typed text answers."
+        },
+        "images": {
+          "type": "array",
+          "description": "Bounded metadata array (max 20) of uploaded files (no binary data)."
+        },
+        "ocrResult": {
+          "type": "object",
+          "description": "Structured OCR extraction output."
+        },
+        "aiResult": {
+          "type": "object",
+          "description": "Structured AI grading result."
+        },
+        "teacherAdjustedResult": {
+          "type": "object",
+          "description": "Optional teacher-adjusted grading result."
+        },
+        "aiScores": {
+          "type": "object",
+          "description": "AI section and total scores."
+        },
+        "officialScores": {
+          "type": "object",
+          "description": "Teacher-confirmed official scores."
+        },
+        "confirmedBy": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Teacher who confirmed the score."
+        },
+        "confirmedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp of score confirmation."
+        },
+        "adjustmentReason": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Reason for teacher score adjustment."
+        },
+        "errorMessage": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Optional error message if grading failed."
+        },
+        "aiRetryPending": {
+          "type": "boolean",
+          "description": "True when the submission is queued for automatic AI retry after congestion."
+        },
+        "aiRetryCount": {
+          "type": "integer",
+          "description": "Number of automatic AI retry attempts performed (0-5)."
+        },
+        "nextAiRetryAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp of the next scheduled automatic AI retry (+60 minutes)."
+        },
+        "lastAiRetryAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp of the most recent AI retry attempt."
+        },
+        "pendingImageCount": {
+          "type": "integer",
+          "description": "Count of temporary compressed photos waiting in pendingImages for AI grading (0-20)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "id",
+        "studentDocId",
+        "studentId",
+        "gradeLevel",
+        "className",
+        "studentName",
+        "examId",
+        "examTitle",
+        "status",
+        "progressStep",
+        "progressMessage",
+        "submittedAt",
+        "durationUsedSec",
+        "typedAnswers",
+        "images",
+        "aiScores",
+        "officialScores",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SubmissionPrivateNote": {
+      "title": "SubmissionPrivateNote",
+      "description": "Teacher-only private notes for a submission, isolated in a subcollection.",
+      "type": "object",
+      "properties": {
+        "teacherPrivateNote": {
+          "type": "string",
+          "maxLength": 4000,
+          "description": "Private teacher remarks never visible to students."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of update."
+        }
+      },
+      "required": [
+        "teacherPrivateNote",
+        "updatedAt"
+      ]
+    },
+    "SubmissionPendingImage": {
+      "title": "SubmissionPendingImage",
+      "description": "Temporary compressed student handwriting image kept while a submission is unconfirmed (for AI retry or teacher review/Gemini export) and deleted automatically upon teacher score confirmation.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique image document ID."
+        },
+        "questionId": {
+          "type": "string",
+          "enum": [
+            "reading_1",
+            "reading_2",
+            "reading_3",
+            "reading_4",
+            "writing_paragraph",
+            "writing_essay",
+            "full_submission"
+          ],
+          "description": "Target question or whole-paper scope."
+        },
+        "pageOrder": {
+          "type": "integer",
+          "description": "1-based page ordering."
+        },
+        "mimeType": {
+          "type": "string",
+          "enum": ["image/jpeg", "image/png", "image/webp"],
+          "description": "Image MIME type."
+        },
+        "originalName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180,
+          "description": "Original filename."
+        },
+        "base64Data": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 650000,
+          "description": "Compressed base64 image payload strictly bounded below Firestore 1MB limit."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        }
+      },
+      "required": [
+        "id",
+        "questionId",
+        "pageOrder",
+        "mimeType",
+        "originalName",
+        "base64Data",
+        "createdAt"
+      ]
+    },
+    "GradeHistoryEntry": {
+      "title": "GradeHistoryEntry",
+      "description": "Immutable teacher audit trail of score confirmations and adjustments.",
+      "type": "object",
+      "properties": {
+        "numericId": {
+          "type": "integer",
+          "description": "Monotonic numeric ID."
+        },
+        "submissionId": {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent submission ID."
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Action code."
+        },
+        "aiTotal": {
+          "type": "number",
+          "description": "AI total score snapshot."
+        },
+        "previousOfficialTotal": {
+          "type": "number",
+          "description": "Previous official score."
+        },
+        "newOfficialTotal": {
+          "type": "number",
+          "description": "New official score."
+        },
+        "actor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Teacher who performed the change."
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Reason for adjustment."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        }
+      },
+      "required": [
+        "numericId",
+        "submissionId",
+        "action",
+        "actor",
+        "createdAt"
+      ]
+    },
+    "AuditLogEntry": {
+      "title": "AuditLogEntry",
+      "description": "Immutable system audit log accessible only to teachers.",
+      "type": "object",
+      "properties": {
+        "numericId": {
+          "type": "integer",
+          "description": "Monotonic numeric ID."
+        },
+        "actorType": {
+          "type": "string",
+          "enum": ["teacher", "student", "system"],
+          "description": "Actor category."
+        },
+        "actorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Actor display name."
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Audit event action name."
+        },
+        "targetType": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Entity type affected."
+        },
+        "targetId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Entity ID affected."
+        },
+        "details": {
+          "type": "string",
+          "maxLength": 2000,
+          "description": "Human-readable details."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        }
+      },
+      "required": [
+        "numericId",
+        "actorType",
+        "actorName",
+        "action",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/PublicSettings" },
+      "description": "System-wide configuration (document ID 'public')."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Authorized teacher administrator accounts."
+    },
+    "/classes/{classId}": {
+      "schema": { "$ref": "#/entities/SchoolClass" },
+      "description": "School classes organized by grade level (6, 7, 8, 9)."
+    },
+    "/students/{studentId}": {
+      "schema": { "$ref": "#/entities/Student" },
+      "description": "Class rosters of students."
+    },
+    "/exams/{examId}": {
+      "schema": { "$ref": "#/entities/Exam" },
+      "description": "Public grade-scoped practice exams (with encrypted rubric only)."
+    },
+    "/examRubrics/{examId}": {
+      "schema": { "$ref": "#/entities/ExamRubric" },
+      "description": "Teacher-only official grading rubrics."
+    },
+    "/submissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/Submission" },
+      "description": "Student exam submissions, OCR transcripts, AI grading, and official scores."
+    },
+    "/submissions/{submissionId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/SubmissionPrivateNote" },
+      "description": "Teacher-only private notes for a submission."
+    },
+    "/submissions/{submissionId}/pendingImages/{imageId}": {
+      "schema": { "$ref": "#/entities/SubmissionPendingImage" },
+      "description": "Temporary compressed photos for congested submissions pending AI retry; teacher-read/delete only."
+    },
+    "/gradeHistory/{entryId}": {
+      "schema": { "$ref": "#/entities/GradeHistoryEntry" },
+      "description": "Immutable grade confirmation and adjustment history."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLogEntry" },
+      "description": "Immutable teacher and system audit log."
+    }
+  }
+}

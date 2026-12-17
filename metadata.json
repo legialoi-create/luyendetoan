@@ -1,0 +1,10 @@
+{
+  "name": "Luyệnthi Toán – AI Chấm bài",
+  "description": "Hệ thống luyện thi giữa kỳ, cuối kỳ Toán có AI nhận diện chữ viết tay và chấm bài tự động – Trường THCS Nam Cửa Việt, năm học 2026–2027.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

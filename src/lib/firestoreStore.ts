@@ -1,0 +1,3119 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+  type Timestamp,
+} from 'firebase/firestore';
+import type {
+  AnalyticsSummary,
+  AuditLogEntry,
+  ClassExamStats,
+  ClassInfo,
+  ExamQuestion,
+  GradebookRow,
+  GradeHistoryEntry,
+  GradingResult,
+  IntegrityIssue,
+  IntegrityReport,
+  OcrResult,
+  PublicExam,
+  QuestionId,
+  StudentRecord,
+  SubmissionAttachmentScope,
+  SubmissionDetail,
+  SubmissionImageMeta,
+  SubmissionStatus,
+  SummaryGradebookRow,
+  TeacherExam,
+} from '../types.ts';
+import { QUESTION_DEFINITIONS } from '../types.ts';
+import { auth, db, handleFirestoreError, OperationType } from './firebase.ts';
+import { parseExamsFromDocxClient } from './docxClientParser.ts';
+import { extractIntegrityAlert } from './geminiManualBridge.ts';
+import { inferGradeLevelFromClassName, normalizeClassCode } from './classUtils.ts';
+
+export { inferGradeLevelFromClassName, normalizeClassCode };
+
+const SCHOOL_NAME = 'Trường THCS Nam Cửa Việt';
+const SCHOOL_YEAR = '2026–2027';
+
+// ============================================================================
+// Helpers & Blueprint Constraint Sanitizers
+// ============================================================================
+
+const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+function truncateUtf8Bytes(input: string, maxBytes: number): string {
+  if (!input || maxBytes <= 0) return '';
+  if (!utf8Encoder) return input.slice(0, Math.floor(maxBytes / 3) || maxBytes);
+  if (utf8Encoder.encode(input).length <= maxBytes) return input;
+  let lo = 0;
+  let hi = input.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (utf8Encoder.encode(input.slice(0, mid)).length <= maxBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return input.slice(0, lo);
+}
+
+function clampStr(val: unknown, maxBytes: number): string {
+  return truncateUtf8Bytes(String(val ?? ''), maxBytes);
+}
+
+function clampOptStr(val: unknown, maxBytes: number): string | null {
+  if (val === null || val === undefined) return null;
+  const s = String(val).trim();
+  return s ? truncateUtf8Bytes(s, maxBytes) : null;
+}
+
+function normalizeGradeLevel(raw: unknown, fallback = 7): number {
+  const n = Number(raw);
+  return [6, 7, 8, 9].includes(n) ? n : fallback;
+}
+
+function generateRandomHex(bytes: number): string {
+  const arr = new Uint8Array(bytes);
+  crypto.getRandomValues(arr);
+  return Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function timestampToIso(val: unknown): string {
+  if (!val) return new Date().toISOString();
+  if (typeof val === 'string') return val;
+  if (typeof val === 'object' && val !== null && 'toDate' in val && typeof (val as Timestamp).toDate === 'function') {
+    return (val as Timestamp).toDate().toISOString();
+  }
+  return new Date().toISOString();
+}
+
+function getCurrentTeacherLabel(): string {
+  return (
+    auth.currentUser?.displayName ||
+    auth.currentUser?.email ||
+    'Giáo viên'
+  ).slice(0, 120);
+}
+
+function sanitizeTypedAnswers(raw: unknown): Record<QuestionId, string> {
+  const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  return {
+    reading_1: clampStr(src.reading_1 ?? '', 8000),
+    reading_2: clampStr(src.reading_2 ?? '', 8000),
+    reading_3: clampStr(src.reading_3 ?? '', 8000),
+    reading_4: clampStr(src.reading_4 ?? '', 8000),
+    writing_paragraph: clampStr(src.writing_paragraph ?? '', 15000),
+    writing_essay: clampStr(src.writing_essay ?? '', 30000),
+  };
+}
+
+function sanitizeQuestions(raw: unknown): ExamQuestion[] {
+  const arr = Array.isArray(raw) ? (raw as ExamQuestion[]) : [];
+  if (arr.length > 0) {
+    return arr.slice(0, 10).map((q, idx) => {
+      const id = q.id || QUESTION_DEFINITIONS[idx]?.id || 'reading_1';
+      const canonicalDef = QUESTION_DEFINITIONS.find((d) => d.id === id) || QUESTION_DEFINITIONS[idx];
+      const explicitMax = Number(q.maxScore);
+      const safeMaxScore =
+        Number.isFinite(explicitMax) && explicitMax > 0 && explicitMax <= 10
+          ? Math.round(explicitMax * 100) / 100
+          : canonicalDef?.defaultMaxScore ?? 1;
+      return {
+        id,
+        section: q.section === 'writing' ? 'writing' : 'reading',
+        label: clampStr(q.label || canonicalDef?.label || `Câu ${idx + 1}`, 200),
+        promptText: clampStr(q.promptText || '', 8000),
+        maxScore: safeMaxScore,
+      };
+    });
+  }
+  return QUESTION_DEFINITIONS.map((def) => ({
+    id: def.id,
+    section: def.section,
+    label: def.label,
+    promptText: '',
+    maxScore: def.defaultMaxScore,
+  }));
+}
+
+function sanitizeScoreSummary(raw: unknown): {
+  reading: number | null;
+  paragraph: number | null;
+  essay: number | null;
+  total: number | null;
+} {
+  const s = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const toOptNum = (v: unknown): number | null => {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.min(10, Math.max(0, Math.round(n * 100) / 100)) : null;
+  };
+  return {
+    reading: toOptNum(s.reading),
+    paragraph: toOptNum(s.paragraph),
+    essay: toOptNum(s.essay),
+    total: toOptNum(s.total),
+  };
+}
+
+export interface DocSplitterAiStatus {
+  quotaExhausted: boolean;
+  isAuthOrKeyError: boolean;
+  httpStatus?: number;
+  retryAtIso: string | null;
+  retryAtDisplay: string | null;
+  retryAfterText: string | null;
+  reason: string;
+}
+
+export class ServerJsonError extends Error {
+  readonly status: number;
+  readonly aiStatus?: DocSplitterAiStatus | null;
+  constructor(message: string, status: number, aiStatus?: DocSplitterAiStatus | null) {
+    super(message);
+    this.name = 'ServerJsonError';
+    this.status = status;
+    this.aiStatus = aiStatus;
+  }
+}
+
+export class NonJsonApiError extends Error {
+  readonly status: number;
+  readonly contentType: string;
+  constructor(url: string, status: number, contentType: string) {
+    super(
+      `Máy chủ API (${url}) không trả về dữ liệu JSON (HTTP ${status}, định dạng ${contentType || 'không xác định'}).`
+    );
+    this.name = 'NonJsonApiError';
+    this.status = status;
+    this.contentType = contentType;
+  }
+}
+
+async function rawServerJson<T>(
+  url: string,
+  options: RequestInit & { timeoutMs?: number } = {}
+): Promise<T> {
+  const { timeoutMs, ...fetchOptions } = options;
+  const headers = new Headers(fetchOptions.headers || {});
+  if (fetchOptions.body && !(fetchOptions.body instanceof FormData) && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const controller = timeoutMs && typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      ...fetchOptions,
+      headers,
+      signal: controller ? controller.signal : fetchOptions.signal,
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.includes('application/json')) {
+    if (!response.ok) {
+      throw new ServerJsonError(`Yêu cầu thất bại (mã ${response.status}).`, response.status, null);
+    }
+    throw new NonJsonApiError(url, response.status, contentType);
+  }
+  let data: unknown = null;
+  try {
+    data = await response.json();
+  } catch {
+    throw new NonJsonApiError(url, response.status, contentType);
+  }
+  if (!response.ok) {
+    const obj = data && typeof data === 'object' ? (data as Record<string, unknown>) : null;
+    const errMsg =
+      (obj && typeof obj.error === 'string' && obj.error) ||
+      `Yêu cầu thất bại (mã ${response.status}).`;
+    const aiStatus =
+      obj && typeof obj.aiStatus === 'object' && obj.aiStatus
+        ? (obj.aiStatus as DocSplitterAiStatus)
+        : null;
+    throw new ServerJsonError(errMsg, response.status, aiStatus);
+  }
+  if (data === null || data === undefined) {
+    throw new NonJsonApiError(url, response.status, contentType);
+  }
+  return data as T;
+}
+
+export async function getDocSplitterAiStatusFirestore(): Promise<DocSplitterAiStatus | null> {
+  try {
+    const res = await rawServerJson<{ cooldown: DocSplitterAiStatus | null }>(
+      '/api/ai/parse-exams/status',
+      { method: 'GET', timeoutMs: 8000 }
+    );
+    return res.cooldown || null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeAuditLog(
+  actorType: 'teacher' | 'student' | 'system',
+  actorName: string,
+  action: string,
+  targetType?: string | null,
+  targetId?: string | null,
+  details?: Record<string, unknown> | string | null
+): Promise<void> {
+  if (!auth.currentUser) return;
+  const logId = `log_${Date.now()}_${generateRandomHex(4)}`;
+  const detailsStr =
+    details === null || details === undefined
+      ? null
+      : typeof details === 'string'
+        ? details.slice(0, 2000)
+        : JSON.stringify(details).slice(0, 2000);
+  try {
+    await setDoc(doc(db, 'auditLogs', logId), {
+      numericId: Date.now(),
+      actorType,
+      actorName: clampStr(actorName || 'Giáo viên', 120),
+      action: clampStr(action, 80),
+      targetType: clampOptStr(targetType ?? null, 64),
+      targetId: clampOptStr(targetId ?? null, 128),
+      details: detailsStr,
+      createdAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-fatal audit log failure
+  }
+}
+
+interface FirestoreSettingsDoc {
+  schoolName: string;
+  schoolYear: string;
+  isActive: boolean;
+  isPublic: boolean;
+  confirmedAt?: string | null;
+  confirmedBy?: string | null;
+  wordFilename?: string | null;
+  declaredExamCountInTitle?: number | null;
+  importWarnings?: string[];
+  updatedAt?: unknown;
+}
+
+interface FirestoreClassDoc {
+  name: string;
+  gradeLevel: number;
+  sortOrder: number;
+  sourceFilename?: string | null;
+  studentCount: number;
+  isPublic: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+interface FirestoreStudentDoc {
+  numericId: number;
+  className: string;
+  gradeLevel: number;
+  orderIndex: number;
+  fullName: string;
+  isPublic: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+interface FirestoreExamDoc {
+  id: string;
+  gradeLevel: number;
+  examNumber: number;
+  title: string;
+  fullText: string;
+  readingPassage: string;
+  questions: ExamQuestion[];
+  isValid: boolean;
+  hasRubric: boolean;
+  encryptedRubric: string;
+  sourceFilename: string;
+  isPublished: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+interface FirestoreRubricDoc {
+  examId: string;
+  gradeLevel: number;
+  examNumber: number;
+  rubricText: string;
+  sourceFilename: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+interface FirestoreSubmissionDoc {
+  id: string;
+  studentDocId: string;
+  studentId: number;
+  gradeLevel: number;
+  className: string;
+  studentName: string;
+  examId: string;
+  examTitle: string;
+  status: SubmissionStatus;
+  progressStep: number;
+  progressMessage: string;
+  submittedAt: string;
+  durationUsedSec: number;
+  typedAnswers: Record<QuestionId, string>;
+  images: SubmissionImageMeta[];
+  ocrResult?: OcrResult | null;
+  aiResult?: GradingResult | null;
+  teacherAdjustedResult?: GradingResult | null;
+  aiScores: {
+    reading: number | null;
+    paragraph: number | null;
+    essay: number | null;
+    total: number | null;
+  };
+  officialScores: {
+    reading: number | null;
+    paragraph: number | null;
+    essay: number | null;
+    total: number | null;
+  };
+  confirmedBy?: string | null;
+  confirmedAt?: string | null;
+  adjustmentReason?: string | null;
+  errorMessage?: string | null;
+  aiRetryPending?: boolean;
+  aiRetryCount?: number;
+  nextAiRetryAt?: string | null;
+  lastAiRetryAt?: string | null;
+  pendingImageCount?: number;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export const AI_RETRY_INTERVAL_MS = 60 * 60 * 1000; // 60 phút
+export const MAX_AUTO_AI_RETRIES = 3;
+
+interface PendingImageDoc {
+  id: string;
+  questionId: SubmissionAttachmentScope;
+  pageOrder: number;
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+  originalName: string;
+  base64Data: string;
+  createdAt?: unknown;
+}
+
+const VALID_ATTACHMENT_SCOPES = new Set<SubmissionAttachmentScope>([
+  'reading_1',
+  'reading_2',
+  'reading_3',
+  'reading_4',
+  'writing_paragraph',
+  'writing_essay',
+  'full_submission',
+]);
+
+async function compressImageBlobForPendingQueue(
+  blob: Blob
+): Promise<{ base64Data: string; mimeType: 'image/jpeg' } | null> {
+  if (!blob.type || !blob.type.startsWith('image/')) return null;
+  if (typeof document === 'undefined' || typeof URL === 'undefined') return null;
+
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('image_load_failed'));
+      el.src = objectUrl;
+    });
+
+    // Keep native photo resolution up to 2560px so AI can read small math exponents, indices, and fractions cleanly
+    const maxDim = 2560;
+    let width = img.naturalWidth || img.width || 1000;
+    let height = img.naturalHeight || img.height || 1000;
+    if (width > maxDim || height > maxDim) {
+      const ratio = Math.min(maxDim / width, maxDim / height);
+      width = Math.max(1, Math.round(width * ratio));
+      height = Math.max(1, Math.round(height * ratio));
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(img, 0, 0, width, height);
+
+    // Stay safely below firestore.rules 750,000-byte limit while preserving maximum sharpness
+    for (const quality of [0.92, 0.85, 0.78, 0.7, 0.6, 0.5]) {
+      const dataUrl = canvas.toDataURL('image/jpeg', quality);
+      const commaIdx = dataUrl.indexOf(',');
+      const b64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
+      if (b64.length >= 10 && b64.length <= 710000) {
+        return { base64Data: b64, mimeType: 'image/jpeg' };
+      }
+    }
+
+    // Gentle downscale fallback only if an extraordinarily dense photo still exceeds 710KB at q=0.50
+    for (const scale of [0.82, 0.66]) {
+      canvas.width = Math.max(1, Math.round(width * scale));
+      canvas.height = Math.max(1, Math.round(height * scale));
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const fallbackUrl = canvas.toDataURL('image/jpeg', 0.72);
+      const fallbackB64 = fallbackUrl.slice(fallbackUrl.indexOf(',') + 1);
+      if (fallbackB64.length >= 10 && fallbackB64.length <= 710000) {
+        return { base64Data: fallbackB64, mimeType: 'image/jpeg' };
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+async function getSettingsDoc(): Promise<FirestoreSettingsDoc> {
+  try {
+    const snap = await getDoc(doc(db, 'settings', 'public'));
+    if (snap.exists()) {
+      return snap.data() as FirestoreSettingsDoc;
+    }
+    return {
+      schoolName: SCHOOL_NAME,
+      schoolYear: SCHOOL_YEAR,
+      isActive: false,
+      isPublic: true,
+      confirmedAt: null,
+      confirmedBy: null,
+      wordFilename: null,
+      declaredExamCountInTitle: null,
+      importWarnings: [],
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, 'settings/public');
+  }
+}
+
+async function upsertSettingsDoc(patch: Partial<FirestoreSettingsDoc>): Promise<void> {
+  const existing = await getSettingsDoc();
+  const warnings = Array.isArray(patch.importWarnings ?? existing.importWarnings)
+    ? (patch.importWarnings ?? existing.importWarnings ?? []).slice(0, 20).map((w) => clampStr(w, 500))
+    : [];
+  const payload = {
+    schoolName: clampStr(patch.schoolName ?? existing.schoolName ?? SCHOOL_NAME, 200),
+    schoolYear: clampStr(patch.schoolYear ?? existing.schoolYear ?? SCHOOL_YEAR, 50),
+    isActive: Boolean(patch.isActive ?? existing.isActive),
+    isPublic: true,
+    confirmedAt: clampOptStr(
+      patch.confirmedAt !== undefined ? patch.confirmedAt : existing.confirmedAt ?? null,
+      64
+    ),
+    confirmedBy: clampOptStr(
+      patch.confirmedBy !== undefined ? patch.confirmedBy : existing.confirmedBy ?? null,
+      120
+    ),
+    wordFilename: clampOptStr(
+      patch.wordFilename !== undefined ? patch.wordFilename : existing.wordFilename ?? null,
+      255
+    ),
+    declaredExamCountInTitle:
+      patch.declaredExamCountInTitle !== undefined
+        ? patch.declaredExamCountInTitle
+        : existing.declaredExamCountInTitle ?? null,
+    importWarnings: warnings,
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    await setDoc(doc(db, 'settings', 'public'), payload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'settings/public');
+  }
+}
+
+function mapClassDoc(d: FirestoreClassDoc): ClassInfo {
+  return {
+    name: d.name,
+    gradeLevel: normalizeGradeLevel(d.gradeLevel, inferGradeLevelFromClassName(d.name)),
+    sortOrder: Number(d.sortOrder) || 1,
+    sourceFilename: d.sourceFilename || null,
+    studentCount: Number(d.studentCount) || 0,
+  };
+}
+
+function mapPublicExamDoc(d: FirestoreExamDoc): PublicExam {
+  return {
+    id: d.id,
+    gradeLevel: normalizeGradeLevel(d.gradeLevel, 7),
+    examNumber: Number(d.examNumber) || 1,
+    title: d.title,
+    fullText: d.fullText,
+    readingPassage: d.readingPassage,
+    questions: sanitizeQuestions(d.questions),
+    isValid: Boolean(d.isValid),
+    hasRubric: Boolean(d.hasRubric),
+  };
+}
+
+function mapSubmissionDetail(
+  d: FirestoreSubmissionDoc,
+  options?: {
+    teacherPrivateNote?: string;
+    rubricText?: string;
+    examFullText?: string;
+    hydratedImages?: SubmissionImageMeta[];
+  }
+): SubmissionDetail {
+  return {
+    id: d.id,
+    studentId: Number(d.studentId) || 1,
+    className: d.className,
+    studentName: d.studentName,
+    examId: d.examId,
+    examTitle: d.examTitle,
+    status: d.status,
+    progressStep: Number(d.progressStep) || 5,
+    progressMessage: d.progressMessage || 'Hoàn thành.',
+    submittedAt: d.submittedAt,
+    durationUsedSec: Number(d.durationUsedSec) || 0,
+    typedAnswers: sanitizeTypedAnswers(d.typedAnswers),
+    images: options?.hydratedImages
+      ? options.hydratedImages
+      : Array.isArray(d.images)
+        ? d.images
+        : [],
+    ocrResult: d.ocrResult ?? null,
+    aiResult: d.aiResult ?? null,
+    teacherAdjustedResult: d.teacherAdjustedResult ?? null,
+    aiScores: sanitizeScoreSummary(d.aiScores),
+    officialScores: sanitizeScoreSummary(d.officialScores),
+    teacherPrivateNote: options?.teacherPrivateNote,
+    confirmedBy: d.confirmedBy ?? null,
+    confirmedAt: d.confirmedAt ?? null,
+    adjustmentReason: d.adjustmentReason ?? null,
+    errorMessage: d.errorMessage ?? null,
+    aiRetryPending: Boolean(d.aiRetryPending),
+    aiRetryCount: Number(d.aiRetryCount) || 0,
+    nextAiRetryAt: d.nextAiRetryAt ?? null,
+    lastAiRetryAt: d.lastAiRetryAt ?? null,
+    pendingImageCount: Number(d.pendingImageCount) || 0,
+    rubricText: options?.rubricText,
+    examFullText: options?.examFullText,
+  };
+}
+
+// ============================================================================
+// 1. PUBLIC / STUDENT OPERATIONS
+// ============================================================================
+
+export async function getPublicStatusFirestore(): Promise<{
+  schoolName: string;
+  schoolYear: string;
+  isActive: boolean;
+  classes: ClassInfo[];
+  exams: Array<{ id: string; gradeLevel: number; examNumber: number; title: string }>;
+}> {
+  const settings = await getSettingsDoc();
+
+  let classes: ClassInfo[] = [];
+  try {
+    const classSnap = await getDocs(
+      query(collection(db, 'classes'), where('isPublic', '==', true), limit(100))
+    );
+    classes = classSnap.docs
+      .map((s) => mapClassDoc(s.data() as FirestoreClassDoc))
+      .sort((a, b) => a.gradeLevel - b.gradeLevel || a.sortOrder - b.sortOrder || a.name.localeCompare(b.name));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'classes');
+  }
+
+  let exams: Array<{ id: string; gradeLevel: number; examNumber: number; title: string }> = [];
+  try {
+    const examSnap = await getDocs(
+      query(collection(db, 'exams'), where('isPublished', '==', true), limit(200))
+    );
+    exams = examSnap.docs
+      .map((s) => s.data() as FirestoreExamDoc)
+      .filter(
+        (e) =>
+          Boolean(e.isValid) ||
+          (e.fullText || '').trim().length >= 50 ||
+          (Array.isArray(e.questions) && e.questions.some((q) => (q.promptText || '').trim().length > 0))
+      )
+      .sort((a, b) => a.gradeLevel - b.gradeLevel || a.examNumber - b.examNumber)
+      .map((e) => ({
+        id: e.id,
+        gradeLevel: normalizeGradeLevel(e.gradeLevel, 7),
+        examNumber: Number(e.examNumber) || 1,
+        title: e.title,
+      }));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'exams');
+  }
+
+  return {
+    schoolName: settings.schoolName || SCHOOL_NAME,
+    schoolYear: settings.schoolYear || SCHOOL_YEAR,
+    isActive: Boolean(settings.isActive),
+    classes,
+    exams,
+  };
+}
+
+export async function getPublicStudentsByClassFirestore(
+  className: string
+): Promise<{ students: StudentRecord[] }> {
+  const cleanClass = normalizeClassCode(className);
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, 'students'),
+        where('className', '==', cleanClass),
+        where('isPublic', '==', true),
+        limit(200)
+      )
+    );
+    const students: StudentRecord[] = snap.docs
+      .map((s) => {
+        const d = s.data() as FirestoreStudentDoc;
+        return {
+          id: Number(d.numericId) || 1,
+          className: d.className,
+          orderIndex: Number(d.orderIndex) || 1,
+          fullName: d.fullName,
+        };
+      })
+      .sort((a, b) => a.orderIndex - b.orderIndex || a.fullName.localeCompare(b.fullName, 'vi'));
+    return { students };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'students');
+  }
+}
+
+export async function getPublicExamDetailFirestore(
+  examId: string
+): Promise<{ exam: PublicExam }> {
+  try {
+    const snap = await getDoc(doc(db, 'exams', examId));
+    if (!snap.exists()) {
+      throw new Error('Không tìm thấy đề ôn luyện này.');
+    }
+    return { exam: mapPublicExamDoc(snap.data() as FirestoreExamDoc) };
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('Không tìm thấy')) throw err;
+    handleFirestoreError(err, OperationType.GET, `exams/${examId}`);
+  }
+}
+
+export async function submitStudentExamFirestore(
+  formData: FormData
+): Promise<{ submissionId: string; accessToken: string }> {
+  const className = normalizeClassCode(String(formData.get('className') || ''));
+  const studentNumericId = Number(formData.get('studentId') || 0);
+  const examId = String(formData.get('examId') || '').trim();
+  const rawDuration = Number(formData.get('durationUsedSec') || 0);
+  const durationUsedSec = Number.isFinite(rawDuration)
+    ? Math.max(0, Math.min(86400, Math.round(rawDuration)))
+    : 0;
+  const typedAnswersRaw = String(formData.get('typedAnswers') || '{}');
+  const manifestRaw = String(formData.get('imageManifest') || '[]');
+
+  let typedAnswers: Record<QuestionId, string>;
+  let manifest: Array<{ questionId: SubmissionAttachmentScope; pageOrder: number }> = [];
+  try {
+    typedAnswers = sanitizeTypedAnswers(JSON.parse(typedAnswersRaw));
+  } catch {
+    typedAnswers = sanitizeTypedAnswers({});
+  }
+  try {
+    manifest = JSON.parse(manifestRaw);
+  } catch {
+    manifest = [];
+  }
+
+  // 1. Validate class, student, and exam exist in Firestore + enforce grade isolation
+  const [settings, classSnap, examSnap, studentSnaps] = await Promise.all([
+    getSettingsDoc(),
+    getDoc(doc(db, 'classes', className)),
+    getDoc(doc(db, 'exams', examId)),
+    getDocs(
+      query(
+        collection(db, 'students'),
+        where('className', '==', className),
+        where('isPublic', '==', true),
+        limit(200)
+      )
+    ),
+  ]);
+
+  if (!settings.isActive) {
+    throw new Error('Hệ thống hiện chưa được giáo viên mở cho học sinh nộp bài.');
+  }
+  if (!classSnap.exists()) {
+    throw new Error(`Không tìm thấy lớp ${className}.`);
+  }
+  if (!examSnap.exists()) {
+    throw new Error('Không tìm thấy đề ôn luyện đã chọn.');
+  }
+
+  const classData = classSnap.data() as FirestoreClassDoc;
+  const examData = examSnap.data() as FirestoreExamDoc;
+  if (Number(classData.gradeLevel) !== Number(examData.gradeLevel)) {
+    throw new Error(
+      `Lớp ${className} (Khối ${classData.gradeLevel}) không được phép nộp bài cho đề của Khối ${examData.gradeLevel}.`
+    );
+  }
+
+  const matchedStudentDoc = studentSnaps.docs.find(
+    (s) => Number((s.data() as FirestoreStudentDoc).numericId) === studentNumericId
+  );
+  if (!matchedStudentDoc) {
+    throw new Error('Không tìm thấy thông tin học sinh trong danh sách lớp.');
+  }
+  const studentData = matchedStudentDoc.data() as FirestoreStudentDoc;
+
+  // 2. Preserve full image resolution for Firestore pendingImages storage (no pre-downscale to 1152px).
+  //    Every student submission goes directly to "needs_teacher_review" (no automatic AI grading).
+  const uploadedFiles = formData
+    .getAll('images')
+    .filter((f): f is File => typeof f !== 'string' && f instanceof Blob)
+    .slice(0, 20);
+  const uploadedFileBlobs: Array<{ blob: Blob; name: string; scope: SubmissionAttachmentScope; pageOrder: number }> = [];
+  let fileIndex = 0;
+  for (const fileEntry of uploadedFiles) {
+    const rawName =
+      'name' in fileEntry && typeof fileEntry.name === 'string' && fileEntry.name.trim()
+        ? fileEntry.name.trim()
+        : `bai_lam_${fileIndex + 1}.jpg`;
+    const meta = manifest[fileIndex] || {
+      questionId: 'full_submission' as SubmissionAttachmentScope,
+      pageOrder: fileIndex + 1,
+    };
+    const safeScope: SubmissionAttachmentScope = VALID_ATTACHMENT_SCOPES.has(meta.questionId)
+      ? meta.questionId
+      : 'full_submission';
+    const isImageFile = (fileEntry.type || '').startsWith('image/');
+    const safeName =
+      isImageFile && !/\.jpe?g$/i.test(rawName)
+        ? rawName.replace(/\.[^.]+$/, '') + '.jpg'
+        : rawName;
+    uploadedFileBlobs.push({
+      blob: fileEntry,
+      name: safeName,
+      scope: safeScope,
+      pageOrder: Math.max(1, Math.min(30, Number(meta.pageOrder) || fileIndex + 1)),
+    });
+    fileIndex++;
+  }
+
+  const imagesMeta: SubmissionImageMeta[] = uploadedFileBlobs.slice(0, 20).map((f, idx) => ({
+    id: `img_${idx + 1}`,
+    questionId: f.scope,
+    pageOrder: f.pageOrder,
+    mimeType: f.blob.type || 'image/jpeg',
+    sizeBytes: f.blob.size,
+    originalName: f.name,
+    url: '',
+  }));
+
+  // 3. Persist submission permanently to Firebase Firestore awaiting teacher grading
+  const submissionId = `sub_${generateRandomHex(12)}`; // 28 chars >= 20
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  // Compress & store photos in pendingImages so teachers can view and grade them
+  const pendingImagesToSave: Array<{
+    id: string;
+    questionId: SubmissionAttachmentScope;
+    pageOrder: number;
+    mimeType: 'image/jpeg';
+    originalName: string;
+    base64Data: string;
+  }> = [];
+
+  if (uploadedFileBlobs.length > 0) {
+    for (let idx = 0; idx < Math.min(20, uploadedFileBlobs.length); idx++) {
+      const entry = uploadedFileBlobs[idx];
+      const compressed = await compressImageBlobForPendingQueue(entry.blob);
+      if (compressed) {
+        pendingImagesToSave.push({
+          id: `pimg_${String(idx + 1).padStart(2, '0')}_${generateRandomHex(4)}`,
+          questionId: entry.scope,
+          pageOrder: entry.pageOrder,
+          mimeType: compressed.mimeType,
+          originalName: clampStr(entry.name || `trang_${idx + 1}.jpg`, 180),
+          base64Data: compressed.base64Data,
+        });
+      }
+    }
+  }
+
+  const safeStudentNumericId = Number.isFinite(Number(studentData.numericId))
+    ? Math.max(1, Math.round(Number(studentData.numericId)))
+    : 1;
+
+  const docPayload = {
+    id: submissionId,
+    studentDocId: matchedStudentDoc.id,
+    studentId: safeStudentNumericId,
+    gradeLevel: normalizeGradeLevel(classData.gradeLevel, 7),
+    className,
+    studentName: clampStr(studentData.fullName, 170),
+    examId: examSnap.id,
+    examTitle: clampStr(examData.title, 380),
+    status: 'needs_teacher_review' as const,
+    progressStep: 5,
+    progressMessage: 'Đã nộp bài thành công, đang chờ giáo viên chấm điểm.',
+    submittedAt: nowIso,
+    durationUsedSec,
+    typedAnswers,
+    images: imagesMeta,
+    ocrResult: null,
+    aiResult: null,
+    teacherAdjustedResult: null,
+    aiScores: { reading: null, paragraph: null, essay: null, total: null },
+    officialScores: { reading: null, paragraph: null, essay: null, total: null },
+    confirmedBy: null,
+    confirmedAt: null,
+    adjustmentReason: null,
+    errorMessage: null,
+    aiRetryPending: false,
+    aiRetryCount: 0,
+    nextAiRetryAt: null,
+    lastAiRetryAt: null,
+    pendingImageCount: pendingImagesToSave.length,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  // Save the main submission document first so pendingImages writes can never hit batch limits
+  // or roll back a student's valid submission.
+  try {
+    await setDoc(doc(db, 'submissions', submissionId), docPayload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `submissions/${submissionId}`);
+  }
+
+  // Save temporary compressed photos sequentially until teacher confirms official scores
+  if (pendingImagesToSave.length > 0) {
+    for (const pImg of pendingImagesToSave) {
+      try {
+        await setDoc(doc(db, 'submissions', submissionId, 'pendingImages', pImg.id), {
+          id: pImg.id,
+          questionId: pImg.questionId,
+          pageOrder: pImg.pageOrder,
+          mimeType: pImg.mimeType,
+          originalName: clampStr(pImg.originalName || 'trang.jpg', 280),
+          base64Data: pImg.base64Data,
+          createdAt: serverTimestamp(),
+        });
+      } catch (imgErr) {
+        console.warn('Could not save pending image for auto-retry:', pImg.id, imgErr);
+      }
+    }
+  }
+
+  return { submissionId, accessToken: submissionId };
+}
+
+export async function getPublicSubmissionFirestore(
+  submissionId: string
+): Promise<{ submission: SubmissionDetail }> {
+  try {
+    const snap = await getDoc(doc(db, 'submissions', submissionId));
+    if (!snap.exists()) {
+      throw new Error('Không tìm thấy bài nộp này.');
+    }
+    const subData = snap.data() as FirestoreSubmissionDoc;
+    let examFullText: string | undefined;
+    if (subData.examId) {
+      try {
+        const examSnap = await getDoc(doc(db, 'exams', subData.examId));
+        if (examSnap.exists()) {
+          examFullText = (examSnap.data() as FirestoreExamDoc).fullText || undefined;
+        }
+      } catch {
+        // Non-fatal: student result view falls back to typedAnswers question numbering
+      }
+    }
+    return { submission: mapSubmissionDetail(subData, { examFullText }) };
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('Không tìm thấy')) throw err;
+    handleFirestoreError(err, OperationType.GET, `submissions/${submissionId}`);
+  }
+}
+
+// ============================================================================
+// 2. TEACHER / ADMIN OPERATIONS (Requires Firebase Google Auth)
+// ============================================================================
+
+async function fetchAllAdminClasses(): Promise<ClassInfo[]> {
+  try {
+    const snap = await getDocs(query(collection(db, 'classes'), limit(150)));
+    return snap.docs
+      .map((s) => mapClassDoc(s.data() as FirestoreClassDoc))
+      .sort((a, b) => a.gradeLevel - b.gradeLevel || a.sortOrder - b.sortOrder || a.name.localeCompare(b.name));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'classes');
+  }
+}
+
+async function fetchAllAdminExams(): Promise<TeacherExam[]> {
+  let examDocs: FirestoreExamDoc[] = [];
+  let rubricMap = new Map<string, FirestoreRubricDoc>();
+
+  try {
+    const [examSnap, rubricSnap] = await Promise.all([
+      getDocs(query(collection(db, 'exams'), limit(200))),
+      getDocs(query(collection(db, 'examRubrics'), limit(200))),
+    ]);
+    examDocs = examSnap.docs.map((s) => s.data() as FirestoreExamDoc);
+    for (const r of rubricSnap.docs) {
+      const data = r.data() as FirestoreRubricDoc;
+      rubricMap.set(data.examId || r.id, data);
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'exams');
+  }
+
+  return examDocs
+    .sort((a, b) => a.gradeLevel - b.gradeLevel || a.examNumber - b.examNumber)
+    .map((e) => {
+      const rub = rubricMap.get(e.id);
+      return {
+        ...mapPublicExamDoc(e),
+        rubricText: rub?.rubricText || '',
+        sourceFilename: e.sourceFilename || '',
+        updatedAt: timestampToIso(e.updatedAt),
+      };
+    });
+}
+
+async function fetchAllAdminSubmissions(): Promise<FirestoreSubmissionDoc[]> {
+  try {
+    const snap = await getDocs(query(collection(db, 'submissions'), limit(500)));
+    return snap.docs
+      .map((s) => s.data() as FirestoreSubmissionDoc)
+      .sort((a, b) => (b.submittedAt || '').localeCompare(a.submittedAt || ''));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'submissions');
+  }
+}
+
+async function buildIntegrityReportFirestore(): Promise<IntegrityReport> {
+  const [settings, classes, exams] = await Promise.all([
+    getSettingsDoc(),
+    fetchAllAdminClasses(),
+    fetchAllAdminExams(),
+  ]);
+
+  const isExamValidWithContent = (e: TeacherExam) =>
+    Boolean(e.isValid) ||
+    (e.fullText || '').trim().length >= 50 ||
+    e.questions.some((q) => (q.promptText || '').trim().length > 0);
+  const validExamsCount = exams.filter(isExamValidWithContent).length;
+  const rubricsExtracted = exams.filter((e) => e.hasRubric || e.rubricText.trim().length > 0).length;
+  const c7A5 = classes.find((c) => c.name === '7A5');
+  const c7A6 = classes.find((c) => c.name === '7A6');
+  const totalStudents = classes.reduce((sum, c) => sum + c.studentCount, 0);
+
+  const issues: IntegrityIssue[] = [];
+  if (validExamsCount === 0) {
+    issues.push({
+      severity: 'error',
+      code: 'NO_VALID_EXAMS',
+      message: 'Chưa có đề ôn luyện nào hợp lệ trong Firebase Firestore. Vui lòng tải tệp Word đề hoặc thêm đề thủ công.',
+    });
+  }
+  if (totalStudents === 0) {
+    issues.push({
+      severity: 'warning',
+      code: 'NO_STUDENTS',
+      message: 'Chưa có danh sách học sinh trong các lớp. Vẫn có thể kích hoạt để xem và làm thử đề, nhưng cô/thầy cần tải tệp Excel danh sách lớp để thu bài nộp chính thức.',
+    });
+  }
+  if (validExamsCount > 0 && rubricsExtracted < validExamsCount) {
+    issues.push({
+      severity: 'warning',
+      code: 'MISSING_SOME_RUBRICS',
+      message: `Có ${validExamsCount - rubricsExtracted} đề chưa có hướng dẫn chấm kèm theo.`,
+    });
+  }
+  for (const w of settings.importWarnings || []) {
+    issues.push({ severity: 'warning', code: 'IMPORT_WARNING', message: w });
+  }
+
+  const isReadyForActivation = validExamsCount > 0;
+
+  return {
+    examsExtracted: exams.length,
+    validExamsCount,
+    rubricsExtracted,
+    declaredExamCountInTitle: settings.declaredExamCountInTitle ?? null,
+    students7A5: c7A5?.studentCount || 0,
+    students7A6: c7A6?.studentCount || 0,
+    classes,
+    wordFilename: settings.wordFilename || null,
+    excel7A5Filename: c7A5?.sourceFilename || null,
+    excel7A6Filename: c7A6?.sourceFilename || null,
+    isReadyForActivation,
+    isConfirmedActive: Boolean(settings.isActive),
+    confirmedAt: settings.confirmedAt || null,
+    confirmedBy: settings.confirmedBy || null,
+    issues,
+  };
+}
+
+export async function getTeacherDashboardFirestore() {
+  const [integrity, submissions] = await Promise.all([
+    buildIntegrityReportFirestore(),
+    fetchAllAdminSubmissions(),
+  ]);
+
+  const totalStudents = integrity.classes.reduce((sum, c) => sum + c.studentCount, 0);
+  const confirmedCount = submissions.filter((s) => s.status === 'confirmed').length;
+  const ungradedList = submissions.filter((s) => s.status !== 'confirmed');
+  const awaitingConfirmationCount = ungradedList.length;
+  const aiGradedCount = submissions.filter(
+    (s) => s.aiScores?.total !== null && s.aiScores?.total !== undefined
+  ).length;
+
+  return {
+    integrity,
+    kpis: {
+      students7A5: integrity.students7A5,
+      students7A6: integrity.students7A6,
+      totalStudents,
+      totalSubmissions: submissions.length,
+      gradingCount: 0,
+      aiGradedCount,
+      awaitingConfirmationCount,
+      confirmedCount,
+      ungradedCount: ungradedList.length,
+    },
+    congestedSubmissions: [],
+    ungradedSubmissions: ungradedList.map((s) => {
+      const activeRes = s.teacherAdjustedResult || s.aiResult;
+      const alertInfo = extractIntegrityAlert({
+        ocrWarnings: [
+          ...(s.ocrResult?.warnings || []),
+          ...(activeRes?.ocr?.warnings || []),
+        ],
+        mistakes: activeRes?.summary?.mistakes,
+        questionImprovements: activeRes?.questions?.map((q) => q.improvements),
+      });
+      return {
+        id: s.id,
+        student_name: s.studentName,
+        class_name: s.className,
+        exam_id: s.examId,
+        exam_title: s.examTitle,
+        status: s.status,
+        ai_score_total: s.aiScores?.total ?? null,
+        official_score_total: s.officialScores?.total ?? null,
+        submitted_at: s.submittedAt,
+        confirmed_at: s.confirmedAt ?? null,
+        pending_image_count: Number(s.pendingImageCount) || 0,
+        error_message: s.errorMessage ?? null,
+        has_ai_alert: alertInfo.hasAlert,
+        integrity_alert_label: alertInfo.hasAlert ? alertInfo.shortLabel : null,
+      };
+    }),
+    recentSubmissions: submissions.slice(0, 20).map((s) => {
+      const activeRes = s.teacherAdjustedResult || s.aiResult;
+      const alertInfo = extractIntegrityAlert({
+        ocrWarnings: [
+          ...(s.ocrResult?.warnings || []),
+          ...(activeRes?.ocr?.warnings || []),
+        ],
+        mistakes: activeRes?.summary?.mistakes,
+        questionImprovements: activeRes?.questions?.map((q) => q.improvements),
+      });
+      return {
+        id: s.id,
+        student_name: s.studentName,
+        class_name: s.className,
+        exam_id: s.examId,
+        exam_title: s.examTitle,
+        status: s.status,
+        ai_score_total: s.aiScores?.total ?? null,
+        official_score_total: s.officialScores?.total ?? null,
+        submitted_at: s.submittedAt,
+        confirmed_at: s.confirmedAt ?? null,
+        ai_retry_pending: false,
+        ai_retry_count: 0,
+        next_ai_retry_at: null,
+        pending_image_count: Number(s.pendingImageCount) || 0,
+        error_message: s.errorMessage ?? null,
+        has_ai_alert: alertInfo.hasAlert,
+        integrity_alert_label: alertInfo.hasAlert ? alertInfo.shortLabel : null,
+      };
+    }),
+  };
+}
+
+export async function listTeacherExamsFirestore(): Promise<{ exams: TeacherExam[] }> {
+  const exams = await fetchAllAdminExams();
+  return { exams };
+}
+
+export async function createClassFirestore(
+  rawName: string,
+  rawGradeLevel?: number
+): Promise<{ classes: ClassInfo[] }> {
+  const name = normalizeClassCode(rawName);
+  if (name.length < 2) {
+    throw new Error('Tên lớp phải gồm ít nhất 2 ký tự (ví dụ: 6A1, 7A5, 8A2, 9A1).');
+  }
+  const gradeLevel = normalizeGradeLevel(rawGradeLevel, inferGradeLevelFromClassName(name));
+  const existingClasses = await fetchAllAdminClasses();
+  const already = existingClasses.find((c) => c.name === name);
+
+  try {
+    if (already) {
+      await updateDoc(doc(db, 'classes', name), {
+        gradeLevel,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const nextSort =
+        existingClasses.reduce((max, c) => Math.max(max, c.sortOrder || 0), 0) + 1;
+      await setDoc(doc(db, 'classes', name), {
+        name,
+        gradeLevel,
+        sortOrder: nextSort,
+        sourceFilename: null,
+        studentCount: 0,
+        isPublic: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `classes/${name}`);
+  }
+
+  await writeAuditLog('teacher', getCurrentTeacherLabel(), 'class_created', 'class', name, {
+    gradeLevel,
+  });
+
+  const classes = await fetchAllAdminClasses();
+  return { classes };
+}
+
+export async function deleteClassFirestore(className: string): Promise<{ ok: boolean }> {
+  const cleanClass = normalizeClassCode(className);
+  try {
+    // 1. Delete all students belonging to this class (bounded paginated chunks)
+    while (true) {
+      const stuSnap = await getDocs(
+        query(collection(db, 'students'), where('className', '==', cleanClass), limit(300))
+      );
+      if (stuSnap.empty) break;
+      const batch = writeBatch(db);
+      for (const s of stuSnap.docs) {
+        batch.delete(s.ref);
+      }
+      await batch.commit();
+      if (stuSnap.docs.length < 300) break;
+    }
+
+    // 2. Delete submissions (and subcollections) belonging to this class
+    while (true) {
+      const subSnap = await getDocs(
+        query(collection(db, 'submissions'), where('className', '==', cleanClass), limit(100))
+      );
+      if (subSnap.empty) break;
+      for (const subDoc of subSnap.docs) {
+        const [imgSnap, privSnap] = await Promise.all([
+          getDocs(query(collection(db, 'submissions', subDoc.id, 'pendingImages'), limit(100))),
+          getDocs(query(collection(db, 'submissions', subDoc.id, 'private'), limit(20))),
+        ]);
+        const subBatch = writeBatch(db);
+        for (const img of imgSnap.docs) subBatch.delete(img.ref);
+        for (const priv of privSnap.docs) subBatch.delete(priv.ref);
+        subBatch.delete(subDoc.ref);
+        await subBatch.commit();
+      }
+      if (subSnap.docs.length < 100) break;
+    }
+
+    // 3. Delete the class document itself
+    await deleteDoc(doc(db, 'classes', cleanClass));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `classes/${cleanClass}`);
+  }
+
+  await writeAuditLog('teacher', getCurrentTeacherLabel(), 'class_deleted', 'class', cleanClass);
+  return { ok: true };
+}
+
+export async function listClassStudentsAdminFirestore(
+  className: string
+): Promise<{ students: StudentRecord[] }> {
+  return getPublicStudentsByClassFirestore(className);
+}
+
+export async function importStudentsExcelFirestore(
+  className: string,
+  formData: FormData
+): Promise<{ importedCount: number; warnings: string[] }> {
+  const cleanClass = normalizeClassCode(className);
+  formData.set('className', cleanClass);
+
+  const parsed = await rawServerJson<{
+    students: Array<{ orderIndex: number; fullName: string }>;
+    warnings: string[];
+    sourceFilename: string;
+  }>('/api/ai/parse-students', {
+    method: 'POST',
+    body: formData,
+  });
+
+  const classRef = doc(db, 'classes', cleanClass);
+  const classSnap = await getDoc(classRef);
+  const gradeLevel = classSnap.exists()
+    ? normalizeGradeLevel((classSnap.data() as FirestoreClassDoc).gradeLevel, inferGradeLevelFromClassName(cleanClass))
+    : inferGradeLevelFromClassName(cleanClass);
+
+  // Delete old students of this class first in its own batch (so Firestore rules evaluate
+  // new student writes as CREATE rather than UPDATE against old immutable fields), then
+  // upsert the class document and insert the fresh student list in a second batch.
+  try {
+    const oldSnap = await getDocs(
+      query(collection(db, 'students'), where('className', '==', cleanClass), limit(250))
+    );
+    if (!oldSnap.empty) {
+      const deleteBatch = writeBatch(db);
+      for (const oldDoc of oldSnap.docs) {
+        deleteBatch.delete(oldDoc.ref);
+      }
+      await deleteBatch.commit();
+    }
+
+    const writeStudentsBatch = writeBatch(db);
+    if (classSnap.exists()) {
+      writeStudentsBatch.update(classRef, {
+        studentCount: Math.min(200, parsed.students.length),
+        sourceFilename: clampOptStr(parsed.sourceFilename, 255),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      writeStudentsBatch.set(classRef, {
+        name: cleanClass,
+        gradeLevel,
+        sortOrder: 10,
+        sourceFilename: clampOptStr(parsed.sourceFilename, 255),
+        studentCount: Math.min(200, parsed.students.length),
+        isPublic: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const batchStamp = Date.now();
+    const baseId = Math.floor(batchStamp / 1000) * 1000;
+    const limitedStudents = parsed.students.slice(0, 200);
+    limitedStudents.forEach((stu, idx) => {
+      const orderIdx = Math.max(1, Math.min(200, Number(stu.orderIndex) || idx + 1));
+      const numericId = ((baseId + idx + 1) % 900000000) + 1000;
+      const stuDocId = `${cleanClass}_${batchStamp}_${idx + 1}`;
+      writeStudentsBatch.set(doc(db, 'students', stuDocId), {
+        numericId,
+        className: cleanClass,
+        gradeLevel,
+        orderIndex: orderIdx,
+        fullName: clampStr(stu.fullName.trim() || `Học sinh ${orderIdx}`, 120),
+        isPublic: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    });
+
+    await writeStudentsBatch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `classes/${cleanClass}`);
+  }
+
+  await writeAuditLog('teacher', getCurrentTeacherLabel(), 'students_imported_excel', 'class', cleanClass, {
+    importedCount: parsed.students.length,
+    filename: parsed.sourceFilename,
+  });
+
+  return {
+    importedCount: parsed.students.length,
+    warnings: parsed.warnings || [],
+  };
+}
+
+export async function addStudentFirestore(
+  className: string,
+  body: { fullName: string; orderIndex?: number }
+): Promise<{ student: StudentRecord }> {
+  const cleanClass = normalizeClassCode(className);
+  const fullName = clampStr((body.fullName || '').trim(), 120);
+  if (!fullName) throw new Error('Vui lòng nhập họ và tên học sinh.');
+
+  const classSnap = await getDoc(doc(db, 'classes', cleanClass));
+  if (!classSnap.exists()) throw new Error(`Lớp ${cleanClass} chưa tồn tại.`);
+  const classData = classSnap.data() as FirestoreClassDoc;
+
+  const existing = await getPublicStudentsByClassFirestore(cleanClass);
+  const orderIndex = Math.max(
+    1,
+    Math.min(
+      200,
+      Number(body.orderIndex) ||
+        existing.students.reduce((m, s) => Math.max(m, s.orderIndex), 0) + 1
+    )
+  );
+  const numericId = (Math.floor(Date.now() / 10) % 800000000) + 1000;
+  const stuDocId = `${cleanClass}_${numericId}`;
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'students', stuDocId), {
+      numericId,
+      className: cleanClass,
+      gradeLevel: normalizeGradeLevel(classData.gradeLevel, inferGradeLevelFromClassName(cleanClass)),
+      orderIndex,
+      fullName,
+      isPublic: true,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    batch.update(doc(db, 'classes', cleanClass), {
+      studentCount: Math.min(200, existing.students.length + 1),
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `students/${stuDocId}`);
+  }
+
+  return {
+    student: {
+      id: numericId,
+      className: cleanClass,
+      orderIndex,
+      fullName,
+    },
+  };
+}
+
+export async function updateStudentFirestore(
+  studentNumericId: number,
+  body: { fullName?: string; orderIndex?: number; className?: string }
+): Promise<{ ok: boolean }> {
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'students'), where('numericId', '==', Number(studentNumericId)), limit(1))
+    );
+    if (snap.empty) throw new Error('Không tìm thấy học sinh.');
+    const docSnap = snap.docs[0];
+    const current = docSnap.data() as FirestoreStudentDoc;
+    await updateDoc(docSnap.ref, {
+      fullName: clampStr((body.fullName ?? current.fullName).trim(), 120),
+      orderIndex: Math.max(1, Math.min(200, Number(body.orderIndex ?? current.orderIndex) || 1)),
+      updatedAt: serverTimestamp(),
+    });
+    return { ok: true };
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('Không tìm thấy')) throw err;
+    handleFirestoreError(err, OperationType.UPDATE, `students/${studentNumericId}`);
+  }
+}
+
+export async function deleteStudentFirestore(studentNumericId: number): Promise<{ ok: boolean }> {
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'students'), where('numericId', '==', Number(studentNumericId)), limit(1))
+    );
+    if (snap.empty) return { ok: true };
+    const docSnap = snap.docs[0];
+    const current = docSnap.data() as FirestoreStudentDoc;
+    const classRef = doc(db, 'classes', current.className);
+    const classSnap = await getDoc(classRef);
+
+    const batch = writeBatch(db);
+    batch.delete(docSnap.ref);
+    if (classSnap.exists()) {
+      const cnt = Math.max(0, Number((classSnap.data() as FirestoreClassDoc).studentCount || 1) - 1);
+      batch.update(classRef, {
+        studentCount: cnt,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+    return { ok: true };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `students/${studentNumericId}`);
+  }
+}
+
+type ParsedExamsApiPayload = {
+  exams: Array<{
+    id: string;
+    gradeLevel: number;
+    examNumber: number;
+    title: string;
+    fullText: string;
+    readingPassage: string;
+    questions: ExamQuestion[];
+    isValid: boolean;
+    hasRubric: boolean;
+    rubricText: string;
+    encryptedRubric: string;
+    sourceFilename: string;
+  }>;
+  declaredExamCountInTitle: number | null;
+  warnings: string[];
+  wordFilename: string;
+  analysisMode?: 'ai' | 'fallback';
+  aiSummary?: string;
+};
+
+export async function importExamsDocxFirestore(formData: FormData): Promise<{
+  gradeLevel: number;
+  extractedCount: number;
+  rubricsCount: number;
+  analysisMode: 'ai' | 'fallback';
+  aiSummary: string;
+  warnings: string[];
+}> {
+  const gradeLevel = normalizeGradeLevel(formData.get('gradeLevel'), 7);
+  const uploadedFile = formData.get('file');
+  const uploadedFilename =
+    uploadedFile && typeof uploadedFile === 'object' && 'name' in uploadedFile
+      ? String((uploadedFile as File).name || 'de-toan.docx')
+      : 'de-toan.docx';
+  const isDocxFile = /\.docx$/i.test(uploadedFilename);
+  const isPdfFile = /\.pdf$/i.test(uploadedFilename);
+
+  let parsed: ParsedExamsApiPayload;
+  try {
+    parsed = await rawServerJson<ParsedExamsApiPayload>('/api/ai/parse-exams', {
+      method: 'POST',
+      body: formData,
+    });
+  } catch (err) {
+    const canFallbackToBrowserDocx =
+      err instanceof NonJsonApiError ||
+      (err instanceof ServerJsonError &&
+        !err.aiStatus &&
+        (err.status === 404 || err.status === 405 || err.status >= 500)) ||
+      (err instanceof TypeError && !('status' in err));
+
+    if (canFallbackToBrowserDocx) {
+      if (isDocxFile && uploadedFile instanceof Blob) {
+        parsed = await parseExamsFromDocxClient(uploadedFile, uploadedFilename, gradeLevel);
+      } else if (isPdfFile) {
+        throw new Error(
+          'Trích xuất PDF cần máy chủ AI (/api/ai/parse-exams). Trên bản xem trước tĩnh hoặc khi máy chủ AI tạm gián đoạn, cô/thầy vui lòng tải tệp Word (.docx) để hệ thống đọc trực tiếp công thức OMML và tách đề ngay.'
+        );
+      } else {
+        throw err;
+      }
+    } else {
+      throw err;
+    }
+  }
+
+  if (!parsed || !Array.isArray(parsed.exams) || parsed.exams.length === 0) {
+    throw new Error(
+      parsed?.warnings?.[0] || 'Không trích xuất được đề nào từ tệp đã tải lên.'
+    );
+  }
+
+  // Save each exam + its isolated teacher-only rubric atomically in Firestore (chunked <= 200 exams per batch)
+  let rubricsCount = 0;
+  try {
+    const CHUNK_SIZE = 200;
+    for (let offset = 0; offset < parsed.exams.length; offset += CHUNK_SIZE) {
+      const slice = parsed.exams.slice(offset, offset + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      for (const exam of slice) {
+        const examRef = doc(db, 'exams', exam.id);
+        const existingExam = await getDoc(examRef);
+        const rubricRef = doc(db, 'examRubrics', exam.id);
+        const existingRubric = await getDoc(rubricRef);
+
+        const safeQuestions = sanitizeQuestions(exam.questions);
+        const cleanRubric = clampStr(exam.rubricText || '', 60000);
+        if (cleanRubric.trim().length > 0) rubricsCount++;
+
+        const examPayload = {
+          id: exam.id,
+          gradeLevel,
+          examNumber: Math.max(1, Math.min(50, Number(exam.examNumber) || 1)),
+          title: clampStr(exam.title || `Đề ôn luyện số ${exam.examNumber}`, 300),
+          fullText: clampStr(exam.fullText || '', 50000),
+          readingPassage: clampStr(exam.readingPassage || '', 35000),
+          questions: safeQuestions,
+          isValid: Boolean(exam.isValid),
+          hasRubric: cleanRubric.trim().length > 0,
+          encryptedRubric: clampStr(exam.encryptedRubric || '', 90000),
+          sourceFilename: clampStr(exam.sourceFilename || parsed.wordFilename || uploadedFilename, 255),
+          isPublished: true,
+          updatedAt: serverTimestamp(),
+        };
+
+        if (existingExam.exists()) {
+          batch.update(examRef, {
+            gradeLevel: examPayload.gradeLevel,
+            examNumber: examPayload.examNumber,
+            title: examPayload.title,
+            fullText: examPayload.fullText,
+            readingPassage: examPayload.readingPassage,
+            questions: examPayload.questions,
+            isValid: examPayload.isValid,
+            hasRubric: examPayload.hasRubric,
+            encryptedRubric: examPayload.encryptedRubric,
+            sourceFilename: examPayload.sourceFilename,
+            isPublished: examPayload.isPublished,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.set(examRef, {
+            ...examPayload,
+            createdAt: serverTimestamp(),
+          });
+        }
+
+        if (existingRubric.exists()) {
+          batch.update(rubricRef, {
+            gradeLevel,
+            examNumber: examPayload.examNumber,
+            rubricText: cleanRubric,
+            sourceFilename: examPayload.sourceFilename,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.set(rubricRef, {
+            examId: exam.id,
+            gradeLevel,
+            examNumber: examPayload.examNumber,
+            rubricText: cleanRubric,
+            sourceFilename: examPayload.sourceFilename,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+      await batch.commit();
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'exams');
+  }
+
+  await upsertSettingsDoc({
+    wordFilename: parsed.wordFilename || uploadedFilename,
+    declaredExamCountInTitle: parsed.declaredExamCountInTitle ?? null,
+    importWarnings: parsed.warnings || [],
+  });
+
+  await writeAuditLog('teacher', getCurrentTeacherLabel(), 'exams_imported_docx', 'grade', String(gradeLevel), {
+    extractedCount: parsed.exams.length,
+    rubricsCount,
+    wordFilename: parsed.wordFilename || uploadedFilename,
+  });
+
+  return {
+    gradeLevel,
+    extractedCount: parsed.exams.length,
+    rubricsCount,
+    analysisMode: parsed.analysisMode || 'ai',
+    aiSummary:
+      parsed.aiSummary ||
+      `Đã lưu ${parsed.exams.length} đề và ${rubricsCount} hướng dẫn chấm của Khối ${gradeLevel} lên Firebase Firestore.`,
+    warnings: parsed.warnings || [],
+  };
+}
+
+export async function saveManualExamFirestore(body: {
+  id?: string | null;
+  examId?: string | null;
+  gradeLevel?: number;
+  examNumber: number;
+  title: string;
+  readingPassage?: string;
+  fullText?: string;
+  questions?: ExamQuestion[];
+  rubricText?: string;
+}): Promise<{ examId: string }> {
+  const gradeLevel = normalizeGradeLevel(body.gradeLevel, 7);
+  const examNumber = Math.max(1, Math.min(50, Number(body.examNumber) || 1));
+  const numStr = String(examNumber).padStart(2, '0');
+  const providedId = body.examId || body.id || '';
+  const examId =
+    providedId && /^[a-zA-Z0-9_-]{2,64}$/.test(providedId)
+      ? providedId
+      : gradeLevel === 7
+        ? `de-${numStr}`
+        : `k${gradeLevel}-de-${numStr}`;
+
+  const rubricText = clampStr((body.rubricText || '').trim(), 60000);
+  let encryptedRubric = '';
+  try {
+    const encRes = await rawServerJson<{ encryptedRubric: string }>(
+      '/api/ai/encrypt-rubric',
+      {
+        method: 'POST',
+        body: JSON.stringify({ rubricText }),
+      }
+    );
+    encryptedRubric = encRes?.encryptedRubric || '';
+  } catch {
+    encryptedRubric = '';
+  }
+
+  const safeQuestions = sanitizeQuestions(body.questions);
+  const readingPassage = clampStr(body.readingPassage || '', 35000);
+  const fullText = clampStr(
+    body.fullText ||
+      [
+        body.title,
+        readingPassage ? `PHẦN I. ĐỌC HIỂU\n${readingPassage}` : '',
+        safeQuestions.map((q) => `${q.label}: ${q.promptText}`).join('\n'),
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
+    50000
+  );
+
+  const examRef = doc(db, 'exams', examId);
+  const rubricRef = doc(db, 'examRubrics', examId);
+
+  try {
+    const [existingExam, existingRubric] = await Promise.all([
+      getDoc(examRef),
+      getDoc(rubricRef),
+    ]);
+    const batch = writeBatch(db);
+
+    const commonExam = {
+      gradeLevel,
+      examNumber,
+      title: clampStr((body.title || `Đề ôn luyện số ${examNumber}`).trim(), 300),
+      fullText,
+      readingPassage,
+      questions: safeQuestions,
+      isValid: true,
+      hasRubric: rubricText.length > 0,
+      encryptedRubric: clampStr(encryptedRubric || '', 90000),
+      sourceFilename: 'nhap-thu-cong',
+      isPublished: true,
+      updatedAt: serverTimestamp(),
+    };
+
+    if (existingExam.exists()) {
+      batch.update(examRef, commonExam);
+    } else {
+      batch.set(examRef, {
+        id: examId,
+        ...commonExam,
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    if (existingRubric.exists()) {
+      batch.update(rubricRef, {
+        gradeLevel,
+        examNumber,
+        rubricText,
+        sourceFilename: 'nhap-thu-cong',
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(rubricRef, {
+        examId,
+        gradeLevel,
+        examNumber,
+        rubricText,
+        sourceFilename: 'nhap-thu-cong',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `exams/${examId}`);
+  }
+
+  await writeAuditLog('teacher', getCurrentTeacherLabel(), 'exam_saved_manual', 'exam', examId, {
+    gradeLevel,
+    examNumber,
+  });
+
+  return { examId };
+}
+
+export async function deleteExamFirestore(examId: string): Promise<{ ok: boolean }> {
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'exams', examId));
+    batch.delete(doc(db, 'examRubrics', examId));
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `exams/${examId}`);
+  }
+  await writeAuditLog('teacher', getCurrentTeacherLabel(), 'exam_deleted', 'exam', examId);
+  return { ok: true };
+}
+
+export async function confirmIntegrityFirestore(
+  active = true
+): Promise<{ integrity: IntegrityReport }> {
+  const report = await buildIntegrityReportFirestore();
+  if (active && report.validExamsCount === 0) {
+    throw new Error('Cần có ít nhất 1 đề ôn luyện hợp lệ trước khi kích hoạt hệ thống.');
+  }
+
+  const nowIso = new Date().toISOString();
+  await upsertSettingsDoc({
+    isActive: Boolean(active),
+    confirmedAt: active ? nowIso : null,
+    confirmedBy: active ? getCurrentTeacherLabel() : null,
+  });
+
+  await writeAuditLog(
+    'teacher',
+    getCurrentTeacherLabel(),
+    active ? 'system_activated' : 'system_paused'
+  );
+  return { integrity: await buildIntegrityReportFirestore() };
+}
+
+export async function listSubmissionsAdminFirestore(params: URLSearchParams) {
+  const all = await fetchAllAdminSubmissions();
+  const className = params.get('className') || '';
+  const examId = params.get('examId') || '';
+  const status = params.get('status') || '';
+  const search = (params.get('search') || '').trim().toLowerCase();
+  const date = params.get('date') || '';
+
+  const filtered = all.filter((s) => {
+    if (className && s.className !== className) return false;
+    if (examId && s.examId !== examId) return false;
+    if (status === 'ungraded') {
+      if (s.status === 'confirmed') return false;
+    } else if (status === 'congested') {
+      if (!s.aiRetryPending) return false;
+    } else if (status && s.status !== status) {
+      return false;
+    }
+    if (date && !(s.submittedAt || '').startsWith(date)) return false;
+    if (search) {
+      const hay = `${s.studentName} ${s.className} ${s.examTitle}`.toLowerCase();
+      if (!hay.includes(search)) return false;
+    }
+    return true;
+  });
+
+  return {
+    submissions: filtered.map((s) => {
+      const activeRes = s.teacherAdjustedResult || s.aiResult;
+      const alertInfo = extractIntegrityAlert({
+        ocrWarnings: [
+          ...(s.ocrResult?.warnings || []),
+          ...(activeRes?.ocr?.warnings || []),
+        ],
+        mistakes: activeRes?.summary?.mistakes,
+        questionImprovements: activeRes?.questions?.map((q) => q.improvements),
+      });
+      return {
+        id: s.id,
+        student_name: s.studentName,
+        class_name: s.className,
+        exam_id: s.examId,
+        exam_title: s.examTitle,
+        status: s.status,
+        ai_score_total: s.aiScores?.total ?? null,
+        official_score_total: s.officialScores?.total ?? null,
+        submitted_at: s.submittedAt,
+        ai_retry_pending: Boolean(s.aiRetryPending),
+        ai_retry_count: Number(s.aiRetryCount) || 0,
+        next_ai_retry_at: s.nextAiRetryAt ?? null,
+        last_ai_retry_at: s.lastAiRetryAt ?? null,
+        pending_image_count: Number(s.pendingImageCount) || 0,
+        error_message: s.errorMessage ?? null,
+        has_ai_alert: alertInfo.hasAlert,
+        integrity_alert_label: alertInfo.hasAlert ? alertInfo.shortLabel : null,
+      };
+    }),
+  };
+}
+
+export async function getSubmissionDetailAdminFirestore(
+  submissionId: string
+): Promise<{ submission: SubmissionDetail; history: GradeHistoryEntry[] }> {
+  let subDoc: FirestoreSubmissionDoc;
+  try {
+    const snap = await getDoc(doc(db, 'submissions', submissionId));
+    if (!snap.exists()) throw new Error('Không tìm thấy bài làm.');
+    subDoc = snap.data() as FirestoreSubmissionDoc;
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('Không tìm thấy')) throw err;
+    handleFirestoreError(err, OperationType.GET, `submissions/${submissionId}`);
+  }
+
+  let teacherPrivateNote = '';
+  let rubricText = '';
+  let examFullText = '';
+  let history: GradeHistoryEntry[] = [];
+  let hydratedImages: SubmissionImageMeta[] = Array.isArray(subDoc.images) ? [...subDoc.images] : [];
+
+  try {
+    const [noteSnap, rubricSnap, examSnap, pendingImgSnap, histSnap] = await Promise.all([
+      getDoc(doc(db, 'submissions', submissionId, 'private', 'teacher')),
+      getDoc(doc(db, 'examRubrics', subDoc.examId)),
+      getDoc(doc(db, 'exams', subDoc.examId)),
+      getDocs(query(collection(db, 'submissions', submissionId, 'pendingImages'), limit(25))),
+      getDocs(
+        query(collection(db, 'gradeHistory'), where('submissionId', '==', submissionId), limit(50))
+      ),
+    ]);
+
+    if (noteSnap.exists()) {
+      teacherPrivateNote = String(noteSnap.data()?.teacherPrivateNote || '');
+    }
+    if (rubricSnap.exists()) {
+      rubricText = String((rubricSnap.data() as FirestoreRubricDoc).rubricText || '');
+    }
+    if (examSnap.exists()) {
+      examFullText = String((examSnap.data() as FirestoreExamDoc).fullText || '');
+    }
+
+    const pendingImgs = pendingImgSnap.docs
+      .map((d) => d.data() as PendingImageDoc)
+      .sort((a, b) => (a.pageOrder || 1) - (b.pageOrder || 1));
+
+    if (pendingImgs.length > 0) {
+      const usedPendingIds = new Set<string>();
+      hydratedImages = hydratedImages.map((img) => {
+        if (img.url) return img;
+        const match =
+          pendingImgs.find(
+            (p) =>
+              !usedPendingIds.has(p.id) &&
+              p.questionId === img.questionId &&
+              p.pageOrder === img.pageOrder
+          ) ||
+          pendingImgs.find((p) => !usedPendingIds.has(p.id) && p.questionId === img.questionId);
+        if (!match) return img;
+        usedPendingIds.add(match.id);
+        return {
+          ...img,
+          mimeType: match.mimeType || img.mimeType || 'image/jpeg',
+          url: `data:${match.mimeType || 'image/jpeg'};base64,${match.base64Data}`,
+        };
+      });
+
+      for (const orphan of pendingImgs) {
+        if (usedPendingIds.has(orphan.id)) continue;
+        hydratedImages.push({
+          id: orphan.id,
+          questionId: orphan.questionId,
+          pageOrder: orphan.pageOrder,
+          mimeType: orphan.mimeType || 'image/jpeg',
+          sizeBytes: Math.round((orphan.base64Data.length * 3) / 4),
+          originalName: orphan.originalName,
+          url: `data:${orphan.mimeType || 'image/jpeg'};base64,${orphan.base64Data}`,
+        });
+      }
+    }
+
+    history = histSnap.docs
+      .map((h) => {
+        const d = h.data();
+        return {
+          id: Number(d.numericId) || 1,
+          submissionId: String(d.submissionId || submissionId),
+          action: String(d.action || 'confirmed'),
+          aiTotal: d.aiTotal ?? null,
+          previousOfficialTotal: d.previousOfficialTotal ?? null,
+          newOfficialTotal: d.newOfficialTotal ?? null,
+          actor: String(d.actor || ''),
+          reason: d.reason ?? null,
+          createdAt: timestampToIso(d.createdAt),
+        };
+      })
+      .sort((a, b) => b.id - a.id);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `submissions/${submissionId}/private/teacher`);
+  }
+
+  return {
+    submission: mapSubmissionDetail(subDoc, {
+      teacherPrivateNote,
+      rubricText,
+      examFullText,
+      hydratedImages,
+    }),
+    history,
+  };
+}
+
+export async function confirmSubmissionAdminFirestore(
+  submissionId: string,
+  body: {
+    questions?: GradingResult['questions'];
+    summary?: GradingResult['summary'];
+    officialScores?: { reading: number; paragraph: number; essay: number; total: number };
+    teacherAdjustedResult?: GradingResult | null;
+    teacherPrivateNote?: string;
+    adjustmentReason?: string | null;
+    ocrWarnings?: string[];
+  }
+): Promise<{ ok: boolean }> {
+  const subRef = doc(db, 'submissions', submissionId);
+  const subSnap = await getDoc(subRef);
+  if (!subSnap.exists()) throw new Error('Không tìm thấy bài nộp.');
+  const current = subSnap.data() as FirestoreSubmissionDoc;
+
+  const prevOfficial = current.officialScores?.total ?? null;
+  const incomingOcrWarnings = Array.isArray(body.ocrWarnings)
+    ? body.ocrWarnings.map((w) => clampStr(String(w || ''), 400)).filter(Boolean).slice(0, 10)
+    : null;
+
+  let officialScores = sanitizeScoreSummary(body.officialScores || current.aiScores);
+  let teacherAdjustedResult: GradingResult | null =
+    body.teacherAdjustedResult ?? current.teacherAdjustedResult ?? null;
+
+  if (Array.isArray(body.questions) && body.questions.length > 0) {
+    let reading = 0;
+    let maxReading = 0;
+    let paragraph = 0;
+    let maxParagraph = 0;
+    let essay = 0;
+    let maxEssay = 0;
+    for (const q of body.questions) {
+      const qMax = Math.max(0, Number(q.maxScore) || 0);
+      const val = Math.max(0, Math.min(qMax || 10, Number(q.score) || 0));
+      if (q.questionId.startsWith('reading_')) {
+        reading += val;
+        maxReading += qMax;
+      } else if (q.questionId === 'writing_paragraph') {
+        paragraph = val;
+        maxParagraph = qMax;
+      } else if (q.questionId === 'writing_essay') {
+        essay = val;
+        maxEssay = qMax;
+      }
+    }
+    reading = Math.round(reading * 100) / 100;
+    if (maxReading > 0) reading = Math.min(Math.round(maxReading * 100) / 100, reading);
+    paragraph = Math.round(paragraph * 100) / 100;
+    if (maxParagraph > 0) paragraph = Math.min(Math.round(maxParagraph * 100) / 100, paragraph);
+    essay = Math.round(essay * 100) / 100;
+    if (maxEssay > 0) essay = Math.min(Math.round(maxEssay * 100) / 100, essay);
+    const maxTotal = Math.round((maxReading + maxParagraph + maxEssay) * 100) / 100 || 10;
+    const rawTotal = Math.round((reading + paragraph + essay) * 100) / 100;
+    const total = Math.min(maxTotal, Math.round(rawTotal * 4) / 4);
+
+    officialScores = { reading, paragraph, essay, total };
+    const baseResult = current.teacherAdjustedResult || current.aiResult;
+    const resolvedWarnings =
+      incomingOcrWarnings !== null
+        ? incomingOcrWarnings
+        : baseResult?.ocr?.warnings || current.ocrResult?.warnings || [];
+    teacherAdjustedResult = {
+      student: baseResult?.student || {
+        class: current.className,
+        fullName: current.studentName,
+      },
+      exam: baseResult?.exam || {
+        examId: current.examId,
+        examTitle: current.examTitle,
+      },
+      ocr: {
+        status: resolvedWarnings.length > 0 ? 'warning' : baseResult?.ocr?.status || current.ocrResult?.status || 'ok',
+        warnings: resolvedWarnings,
+        needsTeacherImageCheck:
+          resolvedWarnings.length > 0 ||
+          Boolean(baseResult?.ocr?.needsTeacherImageCheck ?? current.ocrResult?.needsTeacherImageCheck),
+      },
+      scores: { reading, paragraph, essay, rawTotal, total },
+      questions: body.questions,
+      summary: body.summary || baseResult?.summary || {
+        strengths: '',
+        mistakes: '',
+        studySuggestions: '',
+        encouragement: '',
+      },
+      reviewStatus: 'Đã giáo viên xác nhận',
+    };
+  }
+
+  const actor = getCurrentTeacherLabel();
+  const nowIso = new Date().toISOString();
+  const reason = clampOptStr(body.adjustmentReason ?? null, 1000);
+  const privateNote = clampStr(body.teacherPrivateNote || '', 4000);
+
+  const histId = `gh_${Date.now()}_${generateRandomHex(4)}`;
+  const noteRef = doc(db, 'submissions', submissionId, 'private', 'teacher');
+  const noteSnap = await getDoc(noteRef);
+
+  const nextOcrResult =
+    incomingOcrWarnings !== null
+      ? {
+          status:
+            incomingOcrWarnings.length > 0
+              ? ('warning' as const)
+              : current.ocrResult?.status || ('ok' as const),
+          warnings: incomingOcrWarnings,
+          needsTeacherImageCheck:
+            incomingOcrWarnings.length > 0 || Boolean(current.ocrResult?.needsTeacherImageCheck),
+          byQuestion: current.ocrResult?.byQuestion || ({} as OcrResult['byQuestion']),
+        }
+      : current.ocrResult;
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(subRef, {
+      status: 'confirmed',
+      teacherAdjustedResult,
+      ...(incomingOcrWarnings !== null ? { ocrResult: nextOcrResult } : {}),
+      officialScores,
+      confirmedBy: actor,
+      confirmedAt: nowIso,
+      adjustmentReason: reason,
+      aiRetryPending: false,
+      nextAiRetryAt: null,
+      updatedAt: serverTimestamp(),
+    });
+
+    if (noteSnap.exists()) {
+      batch.update(noteRef, {
+        teacherPrivateNote: privateNote,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(noteRef, {
+        teacherPrivateNote: privateNote,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    batch.set(doc(db, 'gradeHistory', histId), {
+      numericId: Date.now(),
+      submissionId,
+      action: prevOfficial === null ? 'confirmed' : 'adjusted',
+      aiTotal: current.aiScores?.total ?? null,
+      previousOfficialTotal: prevOfficial,
+      newOfficialTotal: officialScores.total,
+      actor,
+      reason,
+      createdAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `submissions/${submissionId}`);
+  }
+
+  await writeAuditLog('teacher', actor, 'submission_confirmed', 'submission', submissionId, {
+    officialTotal: officialScores.total,
+    keptPendingImages: Number(current.pendingImageCount) || 0,
+  });
+
+  return { ok: true };
+}
+
+export interface ExamImageStorageSummary {
+  examId: string;
+  examTitle: string;
+  submissionCount: number;
+  totalImages: number;
+  confirmedCount: number;
+  unconfirmedCount: number;
+  expired30dCount: number;
+}
+
+const IMAGE_RETENTION_DAYS = 30;
+const AUTO_PURGE_THROTTLE_KEY = 'nguvan_last_30d_image_purge_at';
+const AUTO_PURGE_THROTTLE_MS = 12 * 60 * 60 * 1000;
+
+function isOlderThanDays(submittedAtIso: string | undefined, createdAtTs: unknown, days: number): boolean {
+  const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
+  if (submittedAtIso) {
+    const ms = Date.parse(submittedAtIso);
+    if (Number.isFinite(ms)) return ms <= cutoff;
+  }
+  const tsIso = timestampToIso(createdAtTs);
+  if (tsIso) {
+    const ms = Date.parse(tsIso);
+    if (Number.isFinite(ms)) return ms <= cutoff;
+  }
+  return false;
+}
+
+export async function getExamImageStorageStatsFirestore(): Promise<ExamImageStorageSummary[]> {
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'submissions'), where('pendingImageCount', '>', 0), limit(500))
+    );
+    const byExam = new Map<string, ExamImageStorageSummary>();
+    for (const d of snap.docs) {
+      const s = d.data() as FirestoreSubmissionDoc;
+      const imgCount = Number(s.pendingImageCount) || 0;
+      if (imgCount <= 0) continue;
+      const existing = byExam.get(s.examId) || {
+        examId: s.examId,
+        examTitle: s.examTitle || s.examId,
+        submissionCount: 0,
+        totalImages: 0,
+        confirmedCount: 0,
+        unconfirmedCount: 0,
+        expired30dCount: 0,
+      };
+      existing.submissionCount += 1;
+      existing.totalImages += imgCount;
+      if (s.status === 'confirmed') existing.confirmedCount += 1;
+      else existing.unconfirmedCount += 1;
+      if (isOlderThanDays(s.submittedAt, s.createdAt, IMAGE_RETENTION_DAYS)) {
+        existing.expired30dCount += 1;
+      }
+      byExam.set(s.examId, existing);
+    }
+    return Array.from(byExam.values()).sort((a, b) => b.totalImages - a.totalImages);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'submissions');
+  }
+}
+
+export async function autoPurgeExpiredPendingImagesFirestore(
+  maxAgeDays = IMAGE_RETENTION_DAYS
+): Promise<{ ran: boolean; clearedSubmissions: number; clearedImages: number }> {
+  if (typeof window !== 'undefined') {
+    try {
+      const lastRun = Number(window.localStorage.getItem(AUTO_PURGE_THROTTLE_KEY) || '0');
+      if (lastRun > 0 && Date.now() - lastRun < AUTO_PURGE_THROTTLE_MS) {
+        return { ran: false, clearedSubmissions: 0, clearedImages: 0 };
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }
+
+  let expiredSubs: Array<{ id: string; data: FirestoreSubmissionDoc }> = [];
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'submissions'), where('pendingImageCount', '>', 0), limit(500))
+    );
+    expiredSubs = snap.docs
+      .map((d) => ({ id: d.id, data: d.data() as FirestoreSubmissionDoc }))
+      .filter(
+        (item) =>
+          (Number(item.data.pendingImageCount) || 0) > 0 &&
+          isOlderThanDays(item.data.submittedAt, item.data.createdAt, maxAgeDays)
+      );
+  } catch {
+    return { ran: false, clearedSubmissions: 0, clearedImages: 0 };
+  }
+
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(AUTO_PURGE_THROTTLE_KEY, String(Date.now()));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  if (expiredSubs.length === 0) {
+    return { ran: true, clearedSubmissions: 0, clearedImages: 0 };
+  }
+
+  let clearedSubmissions = 0;
+  let clearedImages = 0;
+  let batch = writeBatch(db);
+  let opsInBatch = 0;
+
+  const flushBatch = async () => {
+    if (opsInBatch === 0) return;
+    await batch.commit();
+    batch = writeBatch(db);
+    opsInBatch = 0;
+  };
+
+  try {
+    for (const item of expiredSubs) {
+      const pendingSnap = await getDocs(
+        query(collection(db, 'submissions', item.id, 'pendingImages'), limit(30))
+      );
+      for (const pDoc of pendingSnap.docs) {
+        batch.delete(pDoc.ref);
+        opsInBatch += 1;
+        clearedImages += 1;
+        if (opsInBatch >= 420) await flushBatch();
+      }
+      batch.update(doc(db, 'submissions', item.id), {
+        pendingImageCount: 0,
+        updatedAt: serverTimestamp(),
+      });
+      opsInBatch += 1;
+      clearedSubmissions += 1;
+      if (opsInBatch >= 420) await flushBatch();
+    }
+    await flushBatch();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, 'submissions/expired/pendingImages');
+  }
+
+  if (clearedSubmissions > 0) {
+    await writeAuditLog(
+      'system',
+      getCurrentTeacherLabel(),
+      'auto_purged_30d_images',
+      'submissions',
+      'retention_30d',
+      {
+        maxAgeDays,
+        clearedSubmissions,
+        clearedImages,
+      }
+    );
+  }
+
+  return { ran: true, clearedSubmissions, clearedImages };
+}
+
+export async function purgeExamPendingImagesAdminFirestore(
+  examId: string
+): Promise<{ ok: boolean; clearedSubmissions: number; clearedImages: number }> {
+  const cleanExamId = String(examId || '').trim();
+  if (!cleanExamId) {
+    throw new Error('Thiếu mã đề thi để dọn ảnh.');
+  }
+
+  let subDocs: Array<{ id: string; data: FirestoreSubmissionDoc }> = [];
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'submissions'), where('examId', '==', cleanExamId), limit(300))
+    );
+    subDocs = snap.docs
+      .map((d) => ({ id: d.id, data: d.data() as FirestoreSubmissionDoc }))
+      .filter((item) => (Number(item.data.pendingImageCount) || 0) > 0 || (item.data.images?.length ?? 0) > 0);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'submissions');
+  }
+
+  let clearedSubmissions = 0;
+  let clearedImages = 0;
+  let batch = writeBatch(db);
+  let opsInBatch = 0;
+
+  const flushBatch = async () => {
+    if (opsInBatch === 0) return;
+    await batch.commit();
+    batch = writeBatch(db);
+    opsInBatch = 0;
+  };
+
+  try {
+    for (const item of subDocs) {
+      const pendingSnap = await getDocs(
+        query(collection(db, 'submissions', item.id, 'pendingImages'), limit(30))
+      );
+      if (pendingSnap.empty && (Number(item.data.pendingImageCount) || 0) === 0) {
+        continue;
+      }
+
+      for (const pDoc of pendingSnap.docs) {
+        batch.delete(pDoc.ref);
+        opsInBatch += 1;
+        clearedImages += 1;
+        if (opsInBatch >= 420) await flushBatch();
+      }
+
+      batch.update(doc(db, 'submissions', item.id), {
+        pendingImageCount: 0,
+        updatedAt: serverTimestamp(),
+      });
+      opsInBatch += 1;
+      clearedSubmissions += 1;
+      if (opsInBatch >= 420) await flushBatch();
+    }
+
+    await flushBatch();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `submissions/exam/${cleanExamId}/pendingImages`);
+  }
+
+  await writeAuditLog('teacher', getCurrentTeacherLabel(), 'exam_images_purged', 'exam', cleanExamId, {
+    clearedSubmissions,
+    clearedImages,
+  });
+
+  return { ok: true, clearedSubmissions, clearedImages };
+}
+
+export async function regradeSubmissionAdminFirestore(
+  submissionId: string,
+  options?: { isAutoRetry?: boolean }
+): Promise<{ ok: boolean; outcome: 'graded' | 'congested'; message?: string; aiTotal?: number | null }> {
+  const isAutoRetry = Boolean(options?.isAutoRetry);
+  const subRef = doc(db, 'submissions', submissionId);
+  const subSnap = await getDoc(subRef);
+  if (!subSnap.exists()) throw new Error('Không tìm thấy bài nộp.');
+  const sub = subSnap.data() as FirestoreSubmissionDoc;
+
+  const [examSnap, rubricSnap, pendingImgSnap] = await Promise.all([
+    getDoc(doc(db, 'exams', sub.examId)),
+    getDoc(doc(db, 'examRubrics', sub.examId)),
+    getDocs(query(collection(db, 'submissions', submissionId, 'pendingImages'), limit(25))),
+  ]);
+  if (!examSnap.exists()) throw new Error('Không tìm thấy đề thi gốc của bài nộp này.');
+  const exam = examSnap.data() as FirestoreExamDoc;
+  const rubricText = rubricSnap.exists()
+    ? String((rubricSnap.data() as FirestoreRubricDoc).rubricText || '')
+    : '';
+  const pendingImages: PendingImageDoc[] = pendingImgSnap.docs
+    .map((d) => d.data() as PendingImageDoc)
+    .sort((a, b) => (a.pageOrder || 1) - (b.pageOrder || 1));
+
+  const hasTypedText = Object.values(sub.typedAnswers || {}).some(
+    (v) => typeof v === 'string' && v.trim().length > 0
+  );
+  if (pendingImages.length === 0 && !hasTypedText) {
+    throw new Error(
+      'Ảnh bài làm của kỳ thi này đã được dọn sau khi kết thúc thi và bài không có phần gõ chữ, nên hệ thống chặn chấm lại để tránh ghi 0 điểm.'
+    );
+  }
+
+  type RegradeServerResponse = {
+    status: 'awaiting_confirmation' | 'needs_teacher_review' | 'error';
+    progressStep: number;
+    progressMessage: string;
+    ocrResult?: OcrResult | null;
+    aiResult: GradingResult | null;
+    aiScores: {
+      reading: number | null;
+      paragraph: number | null;
+      essay: number | null;
+      total: number | null;
+    };
+    errorMessage: string | null;
+    queuedForRetry?: boolean;
+    retryReason?: string | null;
+  };
+
+  let aiOutcome: RegradeServerResponse;
+  try {
+    aiOutcome = await rawServerJson<RegradeServerResponse>('/api/ai/regrade-submission', {
+      method: 'POST',
+      timeoutMs: 52000,
+      body: JSON.stringify({
+        className: sub.className,
+        studentName: sub.studentName,
+        exam: {
+          id: exam.id,
+          title: exam.title,
+          fullText: exam.fullText,
+          questions: sanitizeQuestions(exam.questions),
+        },
+        rubricText,
+        encryptedRubric: exam.encryptedRubric || '',
+        typedAnswers: sub.typedAnswers || {},
+        ocrResult: sub.ocrResult || null,
+        pendingImages: pendingImages.map((img) => ({
+          id: img.id,
+          questionId: img.questionId,
+          pageOrder: img.pageOrder,
+          mimeType: img.mimeType,
+          originalName: img.originalName,
+          base64Data: img.base64Data,
+        })),
+      }),
+    });
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err || '');
+    if (/API_KEY_INVALID|PERMISSION_DENIED|GEMINI_API_KEY/i.test(rawMsg)) {
+      throw err;
+    }
+    aiOutcome = {
+      status: 'needs_teacher_review',
+      progressStep: 2,
+      progressMessage: 'AI vẫn đang nghẽn tạm thời.',
+      aiResult: null,
+      aiScores: { reading: null, paragraph: null, essay: null, total: null },
+      errorMessage: 'AI gemini-4-hydrogen vẫn đang nghẽn tạm thời. Hệ thống đã dời lịch tự chấm lại thêm 60 phút.',
+      queuedForRetry: true,
+      retryReason: 'AI gemini-4-hydrogen vẫn đang nghẽn tạm thời. Hệ thống đã dời lịch tự chấm lại thêm 60 phút.',
+    };
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  if (aiOutcome.queuedForRetry) {
+    const prevCount = Number(sub.aiRetryCount) || 0;
+    const nextCount = isAutoRetry ? Math.min(5, prevCount + 1) : prevCount;
+    const reachedLimit = nextCount >= MAX_AUTO_AI_RETRIES;
+    const nextRetryAt = reachedLimit ? null : new Date(nowMs + AI_RETRY_INTERVAL_MS).toISOString();
+    const reasonMsg = reachedLimit
+      ? `Đã tự động thử chấm lại ${MAX_AUTO_AI_RETRIES} lần nhưng AI vẫn nghẽn. Giáo viên vui lòng bấm "Chấm lại ngay" hoặc "Chấm lại các bài bị nghẽn".`
+      : clampOptStr(aiOutcome.retryReason || aiOutcome.errorMessage, 1000) ||
+        'AI đang tạm nghẽn — đã hẹn tự động chấm lại sau 60 phút.';
+
+    try {
+      await updateDoc(subRef, {
+        status: 'needs_teacher_review',
+        progressStep: 2,
+        progressMessage: clampStr(reasonMsg, 300),
+        errorMessage: clampOptStr(reasonMsg, 1000),
+        aiRetryPending: true,
+        aiRetryCount: nextCount,
+        nextAiRetryAt: nextRetryAt,
+        lastAiRetryAt: nowIso,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `submissions/${submissionId}`);
+    }
+
+    return { ok: false, outcome: 'congested', message: reasonMsg };
+  }
+
+  // Graded successfully! Keep pendingImages until teacher finishes the exam and clears its images.
+  try {
+    await updateDoc(subRef, {
+      status: aiOutcome.status,
+      progressStep: 5,
+      progressMessage: clampStr(aiOutcome.progressMessage || 'Đã chấm lại bằng AI gemini-4-hydrogen.', 300),
+      ocrResult: aiOutcome.ocrResult ?? sub.ocrResult ?? null,
+      aiResult: aiOutcome.aiResult ?? null,
+      aiScores: sanitizeScoreSummary(aiOutcome.aiScores),
+      errorMessage: clampOptStr(aiOutcome.errorMessage, 1000),
+      aiRetryPending: false,
+      aiRetryCount: isAutoRetry ? Math.min(5, (Number(sub.aiRetryCount) || 0) + 1) : Number(sub.aiRetryCount) || 0,
+      nextAiRetryAt: null,
+      lastAiRetryAt: nowIso,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `submissions/${submissionId}`);
+  }
+
+  await writeAuditLog(
+    'teacher',
+    getCurrentTeacherLabel(),
+    isAutoRetry ? 'submission_auto_regraded' : 'submission_regraded',
+    'submission',
+    submissionId,
+    {
+      aiTotal: aiOutcome.aiScores?.total ?? null,
+    }
+  );
+
+  return { ok: true, outcome: 'graded', aiTotal: aiOutcome.aiScores?.total ?? null };
+}
+
+export async function deleteSubmissionAdminFirestore(submissionId: string): Promise<{ ok: boolean }> {
+  try {
+    const pendingSnap = await getDocs(
+      query(collection(db, 'submissions', submissionId, 'pendingImages'), limit(25))
+    );
+    const batch = writeBatch(db);
+    for (const pDoc of pendingSnap.docs) {
+      batch.delete(pDoc.ref);
+    }
+    batch.delete(doc(db, 'submissions', submissionId, 'private', 'teacher'));
+    batch.delete(doc(db, 'submissions', submissionId));
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `submissions/${submissionId}`);
+  }
+  await writeAuditLog('teacher', getCurrentTeacherLabel(), 'submission_deleted', 'submission', submissionId);
+  return { ok: true };
+}
+
+// ============================================================================
+// 3. GRADEBOOK, ANALYTICS, AUDIT LOGS, EXCEL EXPORT & BACKUP
+// ============================================================================
+
+function toDisplayStatus(
+  subStatus: SubmissionStatus | null,
+  officialScore: number | null
+): GradebookRow['displayStatus'] {
+  if (!subStatus) return 'Chưa thi';
+  if (subStatus === 'confirmed' && officialScore !== null) return 'Đã xác nhận';
+  if (subStatus === 'needs_teacher_review' || subStatus === 'error') return 'Cần GV kiểm tra';
+  if (subStatus === 'awaiting_confirmation') return 'Chờ xác nhận';
+  return 'Đang chấm';
+}
+
+export async function getClassExamGradebookFirestore(
+  className: string,
+  examId: string
+): Promise<{ rows: GradebookRow[]; stats: ClassExamStats }> {
+  const cleanClass = normalizeClassCode(className);
+  const [{ students }, allSubs] = await Promise.all([
+    getPublicStudentsByClassFirestore(cleanClass),
+    fetchAllAdminSubmissions(),
+  ]);
+
+  const subsForClassExam = allSubs.filter(
+    (s) => s.className === cleanClass && s.examId === examId
+  );
+
+  // Pick latest submission per student
+  const latestByStudent = new Map<number, FirestoreSubmissionDoc>();
+  for (const s of subsForClassExam) {
+    if (!latestByStudent.has(s.studentId)) {
+      latestByStudent.set(s.studentId, s);
+    }
+  }
+
+  const rows: GradebookRow[] = students.map((stu, idx) => {
+    const sub = latestByStudent.get(stu.id) || null;
+    const officialScore = sub?.officialScores?.total ?? null;
+    const aiScore = sub?.aiScores?.total ?? null;
+    return {
+      stt: stu.orderIndex || idx + 1,
+      studentId: stu.id,
+      fullName: stu.fullName,
+      className: cleanClass,
+      submissionId: sub?.id || null,
+      submissionStatus: sub?.status || null,
+      aiScore,
+      officialScore,
+      displayStatus: toDisplayStatus(sub?.status || null, officialScore),
+      submittedAt: sub?.submittedAt || null,
+      confirmedAt: sub?.confirmedAt || null,
+    };
+  });
+
+  const submittedRows = rows.filter((r) => r.submissionId !== null);
+  const confirmedScores = rows
+    .map((r) => r.officialScore)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+
+  const stats: ClassExamStats = {
+    totalStudents: rows.length,
+    submittedCount: submittedRows.length,
+    notSubmittedCount: rows.length - submittedRows.length,
+    gradingCount: rows.filter((r) => r.displayStatus === 'Đang chấm').length,
+    awaitingConfirmationCount: rows.filter(
+      (r) => r.displayStatus === 'Chờ xác nhận' || r.displayStatus === 'Cần GV kiểm tra'
+    ).length,
+    confirmedCount: rows.filter((r) => r.displayStatus === 'Đã xác nhận').length,
+    averageOfficialScore:
+      confirmedScores.length > 0
+        ? Math.round((confirmedScores.reduce((a, b) => a + b, 0) / confirmedScores.length) * 100) / 100
+        : null,
+    highestOfficialScore: confirmedScores.length > 0 ? Math.max(...confirmedScores) : null,
+    lowestOfficialScore: confirmedScores.length > 0 ? Math.min(...confirmedScores) : null,
+  };
+
+  return { rows, stats };
+}
+
+export async function getClassSummaryGradebookFirestore(className: string): Promise<{
+  exams: Array<{ id: string; examNumber: number; title: string }>;
+  rows: SummaryGradebookRow[];
+}> {
+  const cleanClass = normalizeClassCode(className);
+  const [classes, allExams, { students }, allSubs] = await Promise.all([
+    fetchAllAdminClasses(),
+    fetchAllAdminExams(),
+    getPublicStudentsByClassFirestore(cleanClass),
+    fetchAllAdminSubmissions(),
+  ]);
+
+  const cls = classes.find((c) => c.name === cleanClass);
+  const gradeLevel = cls?.gradeLevel ?? inferGradeLevelFromClassName(cleanClass);
+  const gradeExams = allExams
+    .filter((e) => e.gradeLevel === gradeLevel)
+    .sort((a, b) => a.examNumber - b.examNumber);
+
+  const classSubs = allSubs.filter((s) => s.className === cleanClass);
+  const latestMap = new Map<string, FirestoreSubmissionDoc>();
+  for (const s of classSubs) {
+    const key = `${s.studentId}__${s.examId}`;
+    if (!latestMap.has(key)) latestMap.set(key, s);
+  }
+
+  const rows: SummaryGradebookRow[] = students.map((stu, idx) => {
+    const scoresByExam: Record<string, number | null> = {};
+    for (const exam of gradeExams) {
+      const sub = latestMap.get(`${stu.id}__${exam.id}`);
+      scoresByExam[exam.id] = sub?.officialScores?.total ?? null;
+    }
+    return {
+      stt: stu.orderIndex || idx + 1,
+      studentId: stu.id,
+      fullName: stu.fullName,
+      className: cleanClass,
+      scoresByExam,
+    };
+  });
+
+  return {
+    exams: gradeExams.map((e) => ({ id: e.id, examNumber: e.examNumber, title: e.title })),
+    rows,
+  };
+}
+
+export async function getTeacherAnalyticsFirestore(): Promise<{ analytics: AnalyticsSummary }> {
+  const [classes, exams, submissions] = await Promise.all([
+    fetchAllAdminClasses(),
+    fetchAllAdminExams(),
+    fetchAllAdminSubmissions(),
+  ]);
+
+  const avg = (nums: number[]): number | null =>
+    nums.length > 0 ? Math.round((nums.reduce((a, b) => a + b, 0) / nums.length) * 100) / 100 : null;
+
+  const byClass = classes.map((cls) => {
+    const subs = submissions.filter((s) => s.className === cls.name);
+    const confirmed = subs.filter((s) => s.status === 'confirmed' && s.officialScores?.total !== null);
+    return {
+      className: cls.name,
+      gradeLevel: cls.gradeLevel,
+      totalStudents: cls.studentCount,
+      submittedCount: subs.length,
+      confirmedCount: confirmed.length,
+      averageOfficialScore: avg(confirmed.map((s) => Number(s.officialScores.total))),
+    };
+  });
+
+  const byExam = exams.map((exam) => {
+    const subs = submissions.filter((s) => s.examId === exam.id);
+    const confirmed = subs.filter((s) => s.status === 'confirmed' && s.officialScores?.total !== null);
+    return {
+      examId: exam.id,
+      gradeLevel: exam.gradeLevel,
+      examTitle: exam.title,
+      submittedCount: subs.length,
+      confirmedCount: confirmed.length,
+      averageOfficialScore: avg(confirmed.map((s) => Number(s.officialScores.total))),
+    };
+  });
+
+  const confirmedSubs = submissions.filter((s) => s.status === 'confirmed');
+  const scoreSource = confirmedSubs.length > 0 ? confirmedSubs : submissions;
+  const readingScores = scoreSource
+    .map((s) => s.officialScores?.reading ?? s.aiScores?.reading)
+    .filter((v): v is number => typeof v === 'number');
+  const paragraphScores = scoreSource
+    .map((s) => s.officialScores?.paragraph ?? s.aiScores?.paragraph)
+    .filter((v): v is number => typeof v === 'number');
+  const essayScores = scoreSource
+    .map((s) => s.officialScores?.essay ?? s.aiScores?.essay)
+    .filter((v): v is number => typeof v === 'number');
+
+  const commonWeakQuestions = QUESTION_DEFINITIONS.map((def) => {
+    const scores: number[] = [];
+    const maxScores: number[] = [];
+    const issues: string[] = [];
+    for (const sub of scoreSource) {
+      const res = sub.teacherAdjustedResult || sub.aiResult;
+      const q = res?.questions?.find((item) => item.questionId === def.id);
+      if (q) {
+        scores.push(Number(q.score) || 0);
+        maxScores.push(Number(q.maxScore) || def.defaultMaxScore);
+        if (q.improvements && issues.length < 3) {
+          issues.push(q.improvements);
+        }
+      }
+    }
+    const avgScore = avg(scores) ?? 0;
+    const avgMax = avg(maxScores) ?? def.defaultMaxScore;
+    return {
+      questionId: def.id,
+      label: def.label,
+      averageRatio: avgMax > 0 ? Math.round((avgScore / avgMax) * 100) / 100 : 0,
+      averageScore: avgScore,
+      maxScore: avgMax,
+      sampleCount: scores.length,
+      frequentIssues: issues,
+    };
+  }).sort((a, b) => a.averageRatio - b.averageRatio);
+
+  return {
+    analytics: {
+      byClass,
+      byExam,
+      bySection: {
+        readingAvg: avg(readingScores),
+        paragraphAvg: avg(paragraphScores),
+        essayAvg: avg(essayScores),
+      },
+      commonWeakQuestions,
+    },
+  };
+}
+
+export async function listAuditLogsFirestore(): Promise<{ logs: AuditLogEntry[] }> {
+  try {
+    const snap = await getDocs(query(collection(db, 'auditLogs'), limit(100)));
+    const logs: AuditLogEntry[] = snap.docs
+      .map((s) => {
+        const d = s.data();
+        return {
+          id: Number(d.numericId) || 1,
+          actorType: (d.actorType || 'teacher') as AuditLogEntry['actorType'],
+          actorName: String(d.actorName || ''),
+          action: String(d.action || ''),
+          targetType: d.targetType ?? null,
+          targetId: d.targetId ?? null,
+          details: d.details ?? null,
+          createdAt: timestampToIso(d.createdAt),
+        };
+      })
+      .sort((a, b) => b.id - a.id);
+    return { logs };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'auditLogs');
+  }
+}
+
+export async function downloadGradebookExcelFirestore(
+  url: string,
+  fallbackFilename: string
+): Promise<void> {
+  const queryPart = url.includes('?') ? url.slice(url.indexOf('?') + 1) : '';
+  const qs = new URLSearchParams(queryPart);
+  const className = normalizeClassCode(qs.get('className') || '');
+  const mode = qs.get('mode') === 'exam' ? 'exam' : 'summary';
+  const examId = qs.get('examId') || '';
+
+  let payload: Record<string, unknown>;
+  if (mode === 'exam' && examId) {
+    const [{ rows }, exams] = await Promise.all([
+      getClassExamGradebookFirestore(className, examId),
+      fetchAllAdminExams(),
+    ]);
+    const exam = exams.find((e) => e.id === examId);
+    payload = {
+      mode: 'exam',
+      className,
+      examTitle: exam?.title || examId,
+      examNumber: exam?.examNumber || 1,
+      rows,
+    };
+  } else {
+    const { exams, rows } = await getClassSummaryGradebookFirestore(className);
+    payload = {
+      mode: 'summary',
+      className,
+      examIds: exams.map((e) => ({ id: e.id, examNumber: e.examNumber })),
+      rows,
+    };
+  }
+
+  const response = await fetch('/api/ai/export-excel', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    let msg = 'Không thể xuất tệp Excel.';
+    try {
+      const json = await response.json();
+      if (json?.error) msg = json.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  const blob = await response.blob();
+  const disposition = response.headers.get('content-disposition') || '';
+  const match = disposition.match(/filename="([^"]+)"/i);
+  const filename = match ? match[1] : fallbackFilename;
+
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = objectUrl;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+}
+
+export async function downloadBackupJsonFirestore(fallbackFilename: string): Promise<void> {
+  const [settings, classes, exams, submissions] = await Promise.all([
+    getSettingsDoc(),
+    fetchAllAdminClasses(),
+    fetchAllAdminExams(),
+    fetchAllAdminSubmissions(),
+  ]);
+
+  const studentSnap = await getDocs(query(collection(db, 'students'), limit(500)));
+  const students = studentSnap.docs.map((s) => s.data());
+
+  const backup = {
+    exportedAt: new Date().toISOString(),
+    source: 'Firebase Firestore',
+    school: settings.schoolName || SCHOOL_NAME,
+    schoolYear: settings.schoolYear || SCHOOL_YEAR,
+    classes,
+    students,
+    exams,
+    submissions,
+  };
+
+  const blob = new Blob([JSON.stringify(backup, null, 2)], {
+    type: 'application/json; charset=utf-8',
+  });
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = objectUrl;
+  anchor.download = fallbackFilename || `SaoLuu_LuyenThiToan_Firestore_${new Date().toISOString().slice(0, 10)}.json`;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+}
+
+// ============================================================================
+// 4. ONE-CLICK LOCAL SQLITE -> FIRESTORE MIGRATION HELPER
+// ============================================================================
+
+export interface LocalSeedCheckResult {
+  available: boolean;
+  classesCount: number;
+  studentsCount: number;
+  examsCount: number;
+}
+
+export async function checkLocalSeedAvailable(): Promise<LocalSeedCheckResult> {
+  try {
+    const res = await rawServerJson<{
+      available: boolean;
+      classes?: unknown[];
+      students?: unknown[];
+      exams?: unknown[];
+    }>('/api/local-seed-export');
+    return {
+      available: Boolean(res.available),
+      classesCount: res.classes?.length || 0,
+      studentsCount: res.students?.length || 0,
+      examsCount: res.exams?.length || 0,
+    };
+  } catch {
+    return { available: false, classesCount: 0, studentsCount: 0, examsCount: 0 };
+  }
+}
+
+export async function syncLocalSqliteSeedToFirestore(): Promise<{
+  classesSynced: number;
+  studentsSynced: number;
+  examsSynced: number;
+}> {
+  const seed = await rawServerJson<{
+    available: boolean;
+    wordFilename?: string | null;
+    declaredExamCountInTitle?: number | null;
+    isActive?: boolean;
+    classes: Array<{
+      name: string;
+      gradeLevel: number;
+      sortOrder: number;
+      sourceFilename: string | null;
+    }>;
+    students: Array<{
+      id: number;
+      className: string;
+      orderIndex: number;
+      fullName: string;
+    }>;
+    exams: Array<{
+      id: string;
+      gradeLevel: number;
+      examNumber: number;
+      title: string;
+      fullText: string;
+      readingPassage: string;
+      questions: ExamQuestion[];
+      isValid: boolean;
+      hasRubric: boolean;
+      rubricText: string;
+      encryptedRubric: string;
+      sourceFilename: string;
+    }>;
+  }>('/api/local-seed-export');
+
+  if (!seed.available) {
+    throw new Error('Không tìm thấy dữ liệu cục bộ để đồng bộ.');
+  }
+
+  // Count students per class
+  const countByClass = new Map<string, number>();
+  for (const s of seed.students) {
+    const cls = normalizeClassCode(s.className);
+    countByClass.set(cls, (countByClass.get(cls) || 0) + 1);
+  }
+
+  // Batch 1: Classes + Students (chunked <= 400 ops per batch)
+  const ops: Array<() => Promise<void>> = [];
+
+  try {
+    const classBatch = writeBatch(db);
+    for (const c of seed.classes) {
+      const code = normalizeClassCode(c.name);
+      const ref = doc(db, 'classes', code);
+      const snap = await getDoc(ref);
+      const stuCount = countByClass.get(code) || 0;
+      if (snap.exists()) {
+        classBatch.update(ref, {
+          gradeLevel: normalizeGradeLevel(c.gradeLevel, inferGradeLevelFromClassName(code)),
+          sortOrder: Number(c.sortOrder) || 1,
+          sourceFilename: clampOptStr(c.sourceFilename, 255),
+          studentCount: Math.min(200, stuCount),
+          isPublic: true,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        classBatch.set(ref, {
+          name: code,
+          gradeLevel: normalizeGradeLevel(c.gradeLevel, inferGradeLevelFromClassName(code)),
+          sortOrder: Number(c.sortOrder) || 1,
+          sourceFilename: clampOptStr(c.sourceFilename, 255),
+          studentCount: Math.min(200, stuCount),
+          isPublic: true,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+    await classBatch.commit();
+
+    // Sync students in chunks of 300
+    for (let i = 0; i < seed.students.length; i += 300) {
+      const chunk = seed.students.slice(i, i + 300);
+      const batch = writeBatch(db);
+      for (const s of chunk) {
+        const cls = normalizeClassCode(s.className);
+        const stuDocId = `${cls}_${String(s.orderIndex).padStart(3, '0')}_${s.id}`;
+        const ref = doc(db, 'students', stuDocId);
+        const snap = await getDoc(ref);
+        const gradeLevel = inferGradeLevelFromClassName(cls);
+        if (snap.exists()) {
+          batch.update(ref, {
+            className: cls,
+            gradeLevel,
+            orderIndex: Math.max(1, Math.min(200, Number(s.orderIndex) || 1)),
+            fullName: clampStr(s.fullName, 120),
+            isPublic: true,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.set(ref, {
+            numericId: Math.max(1, Number(s.id) || i + 1),
+            className: cls,
+            gradeLevel,
+            orderIndex: Math.max(1, Math.min(200, Number(s.orderIndex) || 1)),
+            fullName: clampStr(s.fullName, 120),
+            isPublic: true,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+      await batch.commit();
+    }
+
+    // Sync exams + teacher-only rubrics
+    const examBatch = writeBatch(db);
+    for (const e of seed.exams) {
+      const examRef = doc(db, 'exams', e.id);
+      const rubricRef = doc(db, 'examRubrics', e.id);
+      const [examSnap, rubricSnap] = await Promise.all([getDoc(examRef), getDoc(rubricRef)]);
+      const gradeLevel = normalizeGradeLevel(e.gradeLevel, 7);
+      const rubricText = clampStr(e.rubricText || '', 60000);
+
+      const examFields = {
+        gradeLevel,
+        examNumber: Math.max(1, Math.min(50, Number(e.examNumber) || 1)),
+        title: clampStr(e.title, 300),
+        fullText: clampStr(e.fullText, 50000),
+        readingPassage: clampStr(e.readingPassage, 35000),
+        questions: sanitizeQuestions(e.questions),
+        isValid: Boolean(e.isValid),
+        hasRubric: rubricText.trim().length > 0,
+        encryptedRubric: clampStr(e.encryptedRubric || '', 90000),
+        sourceFilename: clampStr(e.sourceFilename || 'de-ngu-van.docx', 255),
+        isPublished: true,
+        updatedAt: serverTimestamp(),
+      };
+
+      if (examSnap.exists()) {
+        examBatch.update(examRef, examFields);
+      } else {
+        examBatch.set(examRef, {
+          id: e.id,
+          ...examFields,
+          createdAt: serverTimestamp(),
+        });
+      }
+
+      if (rubricSnap.exists()) {
+        examBatch.update(rubricRef, {
+          gradeLevel,
+          examNumber: examFields.examNumber,
+          rubricText,
+          sourceFilename: examFields.sourceFilename,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        examBatch.set(rubricRef, {
+          examId: e.id,
+          gradeLevel,
+          examNumber: examFields.examNumber,
+          rubricText,
+          sourceFilename: examFields.sourceFilename,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+    await examBatch.commit();
+
+    // Activate settings/public if we synced valid exams and students
+    await upsertSettingsDoc({
+      wordFilename: seed.wordFilename || null,
+      declaredExamCountInTitle: seed.declaredExamCountInTitle ?? null,
+      isActive: seed.exams.length > 0 && seed.students.length > 0,
+      confirmedAt: new Date().toISOString(),
+      confirmedBy: getCurrentTeacherLabel(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'local-seed-sync');
+  }
+
+  void ops;
+  await writeAuditLog('teacher', getCurrentTeacherLabel(), 'local_seed_synced_to_firestore', 'system', 'seed', {
+    classes: seed.classes.length,
+    students: seed.students.length,
+    exams: seed.exams.length,
+  });
+
+  return {
+    classesSynced: seed.classes.length,
+    studentsSynced: seed.students.length,
+    examsSynced: seed.exams.length,
+  };
+}

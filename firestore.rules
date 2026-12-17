@@ -1,0 +1,444 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // -------------------------------------------------------------------------
+    // Pillar 0: Global Default-Deny Catch-All
+    // -------------------------------------------------------------------------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Global Hardened Primitives
+    // -------------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email in ['legialoi@gmail.com', 'thuyloi1979@gmail.com'];
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidClassCode(code) {
+      return code is string && code.size() >= 2 && code.size() <= 32 && code.matches('^[A-Z0-9_\\-]+$');
+    }
+
+    function isValidGradeLevel(g) {
+      return g is int && g in [6, 7, 8, 9];
+    }
+
+    function isOptString(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen);
+    }
+
+    function isOptNumber(val, minVal, maxVal) {
+      return val == null || ((val is int || val is float) && val >= minVal && val <= maxVal);
+    }
+
+    function isValidScoreSummary(s) {
+      return s is map
+        && s.keys().hasAll(['reading', 'paragraph', 'essay', 'total'])
+        && s.keys().hasOnly(['reading', 'paragraph', 'essay', 'total'])
+        && isOptNumber(s.reading, 0, 10)
+        && isOptNumber(s.paragraph, 0, 10)
+        && isOptNumber(s.essay, 0, 10)
+        && isOptNumber(s.total, 0, 10);
+    }
+
+    function isNullScoreSummary(s) {
+      return s is map
+        && s.keys().hasAll(['reading', 'paragraph', 'essay', 'total'])
+        && s.keys().hasOnly(['reading', 'paragraph', 'essay', 'total'])
+        && s.reading == null
+        && s.paragraph == null
+        && s.essay == null
+        && s.total == null;
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints (Pillar 2: Anti-Update-Gap)
+    // -------------------------------------------------------------------------
+    function isValidPublicSettings(data) {
+      return data.keys().hasAll(['schoolName', 'schoolYear', 'isActive', 'isPublic', 'updatedAt'])
+        && data.keys().hasOnly([
+          'schoolName', 'schoolYear', 'isActive', 'isPublic',
+          'confirmedAt', 'confirmedBy', 'wordFilename',
+          'declaredExamCountInTitle', 'importWarnings', 'updatedAt'
+        ])
+        && data.schoolName is string && data.schoolName.size() >= 1 && data.schoolName.size() <= 200
+        && data.schoolYear is string && data.schoolYear.size() >= 1 && data.schoolYear.size() <= 50
+        && data.isActive is bool
+        && data.isPublic is bool && data.isPublic == true
+        && (!('confirmedAt' in data) || isOptString(data.confirmedAt, 64))
+        && (!('confirmedBy' in data) || isOptString(data.confirmedBy, 120))
+        && (!('wordFilename' in data) || isOptString(data.wordFilename, 255))
+        && (!('declaredExamCountInTitle' in data) || data.declaredExamCountInTitle == null || (data.declaredExamCountInTitle is int && data.declaredExamCountInTitle >= 0 && data.declaredExamCountInTitle <= 100))
+        && (!('importWarnings' in data) || (data.importWarnings is list && data.importWarnings.size() <= 20 && (data.importWarnings.size() == 0 || (data.importWarnings[0] is string && data.importWarnings[0].size() <= 500))))
+        && data.updatedAt == request.time;
+    }
+
+    function isValidAdminUser(data) {
+      return data.keys().hasAll(['email', 'displayName', 'addedBy', 'createdAt'])
+        && data.keys().hasOnly(['email', 'displayName', 'addedBy', 'createdAt'])
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.addedBy is string && data.addedBy.size() >= 1 && data.addedBy.size() <= 128
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSchoolClass(data, classId) {
+      return data.keys().hasAll(['name', 'gradeLevel', 'sortOrder', 'studentCount', 'isPublic', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'gradeLevel', 'sortOrder', 'sourceFilename', 'studentCount', 'isPublic', 'createdAt', 'updatedAt'])
+        && isValidClassCode(data.name)
+        && data.name == classId
+        && isValidGradeLevel(data.gradeLevel)
+        && data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 999
+        && (!('sourceFilename' in data) || isOptString(data.sourceFilename, 255))
+        && data.studentCount is int && data.studentCount >= 0 && data.studentCount <= 200
+        && data.isPublic is bool
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidStudent(data) {
+      return data.keys().hasAll(['numericId', 'className', 'gradeLevel', 'orderIndex', 'fullName', 'isPublic', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['numericId', 'className', 'gradeLevel', 'orderIndex', 'fullName', 'isPublic', 'createdAt', 'updatedAt'])
+        && data.numericId is int && data.numericId >= 1 && data.numericId <= 999999999
+        && isValidClassCode(data.className)
+        && isValidGradeLevel(data.gradeLevel)
+        && data.orderIndex is int && data.orderIndex >= 1 && data.orderIndex <= 200
+        && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
+        && data.isPublic is bool
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidExam(data, examId) {
+      return data.keys().hasAll([
+          'id', 'gradeLevel', 'examNumber', 'title', 'fullText', 'readingPassage',
+          'questions', 'isValid', 'hasRubric', 'encryptedRubric', 'sourceFilename',
+          'isPublished', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'gradeLevel', 'examNumber', 'title', 'fullText', 'readingPassage',
+          'questions', 'isValid', 'hasRubric', 'encryptedRubric', 'sourceFilename',
+          'isPublished', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id) && data.id == examId && data.id.size() <= 64
+        && isValidGradeLevel(data.gradeLevel)
+        && data.examNumber is int && data.examNumber >= 1 && data.examNumber <= 50
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 300
+        && data.fullText is string && data.fullText.size() <= 50000
+        && data.readingPassage is string && data.readingPassage.size() <= 35000
+        && data.questions is list && data.questions.size() >= 1 && data.questions.size() <= 10 && data.questions[0] is map
+        && data.isValid is bool
+        && data.hasRubric is bool
+        && data.encryptedRubric is string && data.encryptedRubric.size() <= 90000
+        && data.sourceFilename is string && data.sourceFilename.size() <= 255
+        && data.isPublished is bool
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidExamRubric(data, examId) {
+      return data.keys().hasAll(['examId', 'gradeLevel', 'examNumber', 'rubricText', 'sourceFilename', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['examId', 'gradeLevel', 'examNumber', 'rubricText', 'sourceFilename', 'createdAt', 'updatedAt'])
+        && isValidId(data.examId) && data.examId == examId && data.examId.size() <= 64
+        && isValidGradeLevel(data.gradeLevel)
+        && data.examNumber is int && data.examNumber >= 1 && data.examNumber <= 50
+        && data.rubricText is string && data.rubricText.size() <= 60000
+        && data.sourceFilename is string && data.sourceFilename.size() <= 255
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidSubmission(data, submissionId) {
+      return data.keys().hasAll([
+          'id', 'studentDocId', 'studentId', 'gradeLevel', 'className', 'studentName',
+          'examId', 'examTitle', 'status', 'progressStep', 'progressMessage',
+          'submittedAt', 'durationUsedSec', 'typedAnswers', 'images',
+          'aiScores', 'officialScores', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'studentDocId', 'studentId', 'gradeLevel', 'className', 'studentName',
+          'examId', 'examTitle', 'status', 'progressStep', 'progressMessage',
+          'submittedAt', 'durationUsedSec', 'typedAnswers', 'images',
+          'ocrResult', 'aiResult', 'teacherAdjustedResult',
+          'aiScores', 'officialScores', 'confirmedBy', 'confirmedAt',
+          'adjustmentReason', 'errorMessage',
+          'aiRetryPending', 'aiRetryCount', 'nextAiRetryAt', 'lastAiRetryAt', 'pendingImageCount',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id) && data.id == submissionId && data.id.size() >= 20 && data.id.size() <= 64
+        && isValidId(data.studentDocId) && data.studentDocId.size() <= 64
+        && data.studentId is int && data.studentId >= 1 && data.studentId <= 999999999999
+        && isValidGradeLevel(data.gradeLevel)
+        && isValidClassCode(data.className)
+        && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 180
+        && isValidId(data.examId) && data.examId.size() <= 64
+        && data.examTitle is string && data.examTitle.size() >= 1 && data.examTitle.size() <= 400
+        && data.status is string && data.status in ['awaiting_confirmation', 'needs_teacher_review', 'confirmed', 'error']
+        && data.progressStep is int && data.progressStep >= 0 && data.progressStep <= 5
+        && data.progressMessage is string && data.progressMessage.size() <= 500
+        && data.submittedAt is string && data.submittedAt.size() >= 1 && data.submittedAt.size() <= 64
+        && data.durationUsedSec is int && data.durationUsedSec >= 0 && data.durationUsedSec <= 86400
+        && data.typedAnswers is map
+        && data.typedAnswers.keys().hasOnly(['reading_1', 'reading_2', 'reading_3', 'reading_4', 'writing_paragraph', 'writing_essay'])
+        && data.images is list && data.images.size() <= 20 && (data.images.size() == 0 || data.images[0] is map)
+        && (!('ocrResult' in data) || data.ocrResult == null || data.ocrResult is map)
+        && (!('aiResult' in data) || data.aiResult == null || data.aiResult is map)
+        && (!('teacherAdjustedResult' in data) || data.teacherAdjustedResult == null || data.teacherAdjustedResult is map)
+        && isValidScoreSummary(data.aiScores)
+        && isValidScoreSummary(data.officialScores)
+        && (!('confirmedBy' in data) || isOptString(data.confirmedBy, 180))
+        && (!('confirmedAt' in data) || isOptString(data.confirmedAt, 64))
+        && (!('adjustmentReason' in data) || isOptString(data.adjustmentReason, 1500))
+        && (!('errorMessage' in data) || isOptString(data.errorMessage, 1500))
+        && (!('aiRetryPending' in data) || data.aiRetryPending is bool)
+        && (!('aiRetryCount' in data) || (data.aiRetryCount is int && data.aiRetryCount >= 0 && data.aiRetryCount <= 5))
+        && (!('nextAiRetryAt' in data) || isOptString(data.nextAiRetryAt, 64))
+        && (!('lastAiRetryAt' in data) || isOptString(data.lastAiRetryAt, 64))
+        && (!('pendingImageCount' in data) || (data.pendingImageCount is int && data.pendingImageCount >= 0 && data.pendingImageCount <= 20))
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidSubmissionPrivateNote(data) {
+      return data.keys().hasAll(['teacherPrivateNote', 'updatedAt'])
+        && data.keys().hasOnly(['teacherPrivateNote', 'updatedAt'])
+        && data.teacherPrivateNote is string && data.teacherPrivateNote.size() <= 4000
+        && data.updatedAt == request.time;
+    }
+
+    function isValidPendingImage(data, imageId) {
+      return data.keys().hasAll(['id', 'questionId', 'pageOrder', 'mimeType', 'originalName', 'base64Data', 'createdAt'])
+        && data.keys().hasOnly(['id', 'questionId', 'pageOrder', 'mimeType', 'originalName', 'base64Data', 'createdAt'])
+        && isValidId(data.id) && data.id == imageId && data.id.size() <= 64
+        && data.questionId is string && data.questionId in ['reading_1', 'reading_2', 'reading_3', 'reading_4', 'writing_paragraph', 'writing_essay', 'full_submission']
+        && data.pageOrder is int && data.pageOrder >= 1 && data.pageOrder <= 30
+        && data.mimeType is string && data.mimeType in ['image/jpeg', 'image/png', 'image/webp']
+        && data.originalName is string && data.originalName.size() >= 1 && data.originalName.size() <= 300
+        && data.base64Data is string && data.base64Data.size() >= 10 && data.base64Data.size() <= 750000
+        && data.createdAt == request.time;
+    }
+
+    function isValidGradeHistory(data) {
+      return data.keys().hasAll(['numericId', 'submissionId', 'action', 'actor', 'createdAt'])
+        && data.keys().hasOnly([
+          'numericId', 'submissionId', 'action', 'aiTotal',
+          'previousOfficialTotal', 'newOfficialTotal', 'actor', 'reason', 'createdAt'
+        ])
+        && data.numericId is int && data.numericId >= 1
+        && isValidId(data.submissionId) && data.submissionId.size() >= 20 && data.submissionId.size() <= 64
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 64
+        && (!('aiTotal' in data) || isOptNumber(data.aiTotal, 0, 10))
+        && (!('previousOfficialTotal' in data) || isOptNumber(data.previousOfficialTotal, 0, 10))
+        && (!('newOfficialTotal' in data) || isOptNumber(data.newOfficialTotal, 0, 10))
+        && data.actor is string && data.actor.size() >= 1 && data.actor.size() <= 120
+        && (!('reason' in data) || isOptString(data.reason, 1000))
+        && data.createdAt == request.time;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['numericId', 'actorType', 'actorName', 'action', 'createdAt'])
+        && data.keys().hasOnly(['numericId', 'actorType', 'actorName', 'action', 'targetType', 'targetId', 'details', 'createdAt'])
+        && data.numericId is int && data.numericId >= 1
+        && data.actorType is string && data.actorType in ['teacher', 'student', 'system']
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 120
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 80
+        && (!('targetType' in data) || isOptString(data.targetType, 64))
+        && (!('targetId' in data) || isOptString(data.targetId, 128))
+        && (!('details' in data) || isOptString(data.details, 2000))
+        && data.createdAt == request.time;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /settings/{settingId}
+    // -------------------------------------------------------------------------
+    match /settings/{settingId} {
+      allow get: if settingId == 'public' || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isAdmin() && settingId == 'public' && isValidPublicSettings(incoming());
+      allow update: if isAdmin()
+        && settingId == 'public'
+        && isValidPublicSettings(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'schoolName', 'schoolYear', 'isActive', 'isPublic',
+          'confirmedAt', 'confirmedBy', 'wordFilename',
+          'declaredExamCountInTitle', 'importWarnings', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /admins/{userId}
+    // -------------------------------------------------------------------------
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && isVerifiedUser() && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(userId)
+        && isValidAdminUser(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /classes/{classId}
+    // -------------------------------------------------------------------------
+    match /classes/{classId} {
+      allow get: if existing().isPublic == true || isAdmin();
+      allow list: if resource.data.isPublic == true || isAdmin();
+      allow create: if isAdmin()
+        && isValidClassCode(classId)
+        && isValidSchoolClass(incoming(), classId)
+        && incoming().createdAt == request.time;
+      allow update: if isAdmin()
+        && isValidClassCode(classId)
+        && isValidSchoolClass(incoming(), classId)
+        && incoming().name == existing().name
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'gradeLevel', 'sortOrder', 'sourceFilename', 'studentCount', 'isPublic', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidClassCode(classId);
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /students/{studentId}
+    // -------------------------------------------------------------------------
+    match /students/{studentId} {
+      allow get: if existing().isPublic == true || isAdmin();
+      allow list: if resource.data.isPublic == true || isAdmin();
+      allow create: if isAdmin()
+        && isValidId(studentId)
+        && isValidStudent(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(studentId)
+        && isValidStudent(incoming())
+        && incoming().numericId == existing().numericId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'className', 'gradeLevel', 'orderIndex', 'fullName', 'isPublic', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(studentId);
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /exams/{examId}
+    // -------------------------------------------------------------------------
+    match /exams/{examId} {
+      allow get: if existing().isPublished == true || isAdmin();
+      allow list: if resource.data.isPublished == true || isAdmin();
+      allow create: if isAdmin()
+        && isValidId(examId)
+        && isValidExam(incoming(), examId)
+        && incoming().createdAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(examId)
+        && isValidExam(incoming(), examId)
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'gradeLevel', 'examNumber', 'title', 'fullText', 'readingPassage',
+          'questions', 'isValid', 'hasRubric', 'encryptedRubric', 'sourceFilename',
+          'isPublished', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(examId);
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /examRubrics/{examId} (Teacher-Only Isolated Rubrics)
+    // -------------------------------------------------------------------------
+    match /examRubrics/{examId} {
+      allow get: if isValidId(examId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(examId)
+        && isValidExamRubric(incoming(), examId)
+        && incoming().createdAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(examId)
+        && isValidExamRubric(incoming(), examId)
+        && incoming().examId == existing().examId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'gradeLevel', 'examNumber', 'rubricText', 'sourceFilename', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(examId);
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /submissions/{submissionId}
+    // -------------------------------------------------------------------------
+    match /submissions/{submissionId} {
+      // Minimal friction for student submission & result lookup; teacher actions remain admin-gated.
+      allow get, create: if true;
+      allow list, update, delete: if isAdmin();
+
+      // Subcollection: /submissions/{submissionId}/private/{docId} (Teacher-Only)
+      match /private/{docId} {
+        allow get, list: if isAdmin();
+        allow create, update: if isAdmin() && isValidSubmissionPrivateNote(incoming());
+        allow delete: if isAdmin();
+      }
+
+      // Subcollection: /submissions/{submissionId}/pendingImages/{imageId}
+      match /pendingImages/{imageId} {
+        allow get, list, delete: if isAdmin();
+        allow create: if true;
+        allow update: if false;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /gradeHistory/{entryId} (Teacher-Only Immutable Log)
+    // -------------------------------------------------------------------------
+    match /gradeHistory/{entryId} {
+      allow get, list: if isAdmin();
+      allow create: if isAdmin() && isValidGradeHistory(incoming());
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /auditLogs/{logId} (Teacher-Only Immutable Log)
+    // -------------------------------------------------------------------------
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(logId)
+        && isValidAuditLog(incoming());
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(logId);
+    }
+  }
+}

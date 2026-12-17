@@ -1,0 +1,41 @@
+{
+  "manifest_version": 3,
+  "name": "Toán THCS – Trợ lý chấm Skill Gemini (v2.0.1)",
+  "version": "2.0.1",
+  "description": "Tự động mở Google Gemini, tải lên 1 tệp PDF trọn bộ bài làm (chuẩn upload PDF/kéo-thả), gọi skill @cham-toan-thcs và gửi điểm JSON về sổ điểm Toán THCS.",
+  "permissions": ["tabs", "storage", "unlimitedStorage", "scripting"],
+  "host_permissions": [
+    "https://gemini.google.com/*",
+    "https://*.vercel.app/*",
+    "https://*.run.app/*",
+    "https://*.web.app/*",
+    "https://*.firebaseapp.com/*",
+    "https://*.usercontent.goog/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.vercel.app/*",
+        "https://*.run.app/*",
+        "https://*.web.app/*",
+        "https://*.firebaseapp.com/*",
+        "https://*.usercontent.goog/*",
+        "http://localhost/*",
+        "http://127.0.0.1/*"
+      ],
+      "js": ["app_bridge.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    },
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["gemini_automator.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
