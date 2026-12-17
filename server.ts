@@ -2458,6 +2458,750 @@ app.get('/api/local-seed-export', (_req, res) => {
 });
 
 // ============================================================================
+// 3b. GOOGLE DRIVE APPS SCRIPT STORAGE PROXY (AI Studio + Vercel)
+// ============================================================================
+
+const GDRIVE_WEBHOOK_RE = /^https:\/\/script\.google\.com\/macros\/s\/[a-zA-Z0-9_-]{10,200}\/exec$/;
+const GDRIVE_FILE_ID_RE = /^[a-zA-Z0-9_-]{10,120}$/;
+const DEFAULT_GDRIVE_WEBHOOK_URL =
+  'https://script.google.com/macros/s/AKfycbzonVbzrFztpMYPwsRGA8WGFHdEGi1zyUfoDb_l4fua4-obu1emQEObg7xcyTO5CqOa/exec';
+
+function parseValidDriveWebhook(raw: unknown): string | null {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (!s) return DEFAULT_GDRIVE_WEBHOOK_URL;
+  return GDRIVE_WEBHOOK_RE.test(s) ? s : null;
+}
+
+function parseValidDriveFileId(raw: unknown): string | null {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  return GDRIVE_FILE_ID_RE.test(s) ? s : null;
+}
+
+app.post('/api/storage/gdrive-ping', async (req, res) => {
+  const webhookUrl = parseValidDriveWebhook(req.body?.webhookUrl);
+  if (!webhookUrl) {
+    res.status(400).json({ ok: false, error: 'Đường dẫn Apps Script không hợp lệ.' });
+    return;
+  }
+  try {
+    const resp = await fetch(`${webhookUrl}?action=ping`, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: AbortSignal.timeout(15000),
+    });
+    const text = await resp.text();
+    let data: Record<string, unknown> = {};
+    try {
+      data = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      res.status(502).json({
+        ok: false,
+        error: 'Apps Script chưa bật quyền "Ai có quyền truy cập: Bất kỳ ai" hoặc chưa triển khai Web App.',
+      });
+      return;
+    }
+    if (!resp.ok || !data.ok) {
+      res.status(502).json({
+        ok: false,
+        error: String(data.error || 'Apps Script trả về lỗi khi kiểm tra thư mục Drive.'),
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      version: typeof data.version === 'number' ? data.version : 1,
+      folderName: String(data.folderName || 'LuyenThiToan_BaiLam'),
+      folderId: data.folderId ? String(data.folderId) : undefined,
+    });
+  } catch (err) {
+    res.status(502).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Không thể kết nối tới Google Apps Script.',
+    });
+  }
+});
+
+app.post('/api/storage/gdrive-upload', async (req, res) => {
+  const webhookUrl = parseValidDriveWebhook(req.body?.webhookUrl);
+  const base64Data = typeof req.body?.base64Data === 'string' ? req.body.base64Data.trim() : '';
+  const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim() : 'image/jpeg';
+  const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName.trim() : 'bai_lam.jpg';
+  const className = typeof req.body?.className === 'string' ? req.body.className.trim() : '';
+  const folder = typeof req.body?.folder === 'string' ? req.body.folder.trim() : '';
+
+  if (!webhookUrl) {
+    res.status(400).json({ ok: false, error: 'Đường dẫn Google Drive Apps Script không hợp lệ.' });
+    return;
+  }
+  if (!base64Data || base64Data.length > 3_500_000) {
+    res.status(400).json({ ok: false, error: 'Dữ liệu tệp tải lên không hợp lệ hoặc quá lớn.' });
+    return;
+  }
+
+  try {
+    const resp = await fetch(webhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({
+        base64Data,
+        mimeType,
+        fileName: fileName.slice(0, 120),
+        className: className.slice(0, 40),
+        ...(folder ? { folder: folder.slice(0, 60) } : {}),
+      }),
+      redirect: 'follow',
+      signal: AbortSignal.timeout(30000),
+    });
+    const text = await resp.text();
+    let data: Record<string, unknown> = {};
+    try {
+      data = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      res.status(502).json({
+        ok: false,
+        error: 'Apps Script không trả về JSON hợp lệ. Hãy kiểm tra lại quyền truy cập Web App ("Bất kỳ ai").',
+      });
+      return;
+    }
+    if (!resp.ok || !data.ok || !data.fileId) {
+      res.status(502).json({
+        ok: false,
+        error: String(data.error || 'Google Drive từ chối lưu tệp.'),
+      });
+      return;
+    }
+    const fileId = String(data.fileId);
+    const isPdf = mimeType.toLowerCase() === 'application/pdf';
+    res.json({
+      ok: true,
+      fileId,
+      url: String(
+        data.url ||
+          (isPdf
+            ? `https://drive.google.com/uc?export=download&id=${fileId}`
+            : `https://lh3.googleusercontent.com/d/${fileId}`)
+      ),
+    });
+  } catch (err) {
+    res.status(502).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Lỗi kết nối khi gửi tệp sang Google Drive.',
+    });
+  }
+});
+
+app.post('/api/storage/gdrive-delete', async (req, res) => {
+  const webhookUrl = parseValidDriveWebhook(req.body?.webhookUrl);
+  const rawIds: unknown[] = Array.isArray(req.body?.fileIds) ? req.body.fileIds : [];
+  const fileIds = rawIds
+    .map((id) => parseValidDriveFileId(id))
+    .filter((id): id is string => Boolean(id))
+    .slice(0, 100);
+
+  if (!webhookUrl || fileIds.length === 0) {
+    res.json({ ok: true, deleted: 0 });
+    return;
+  }
+
+  try {
+    const resp = await fetch(webhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ action: 'delete', fileIds }),
+      redirect: 'follow',
+      signal: AbortSignal.timeout(20000),
+    });
+    const data = (await resp.json().catch(() => ({}))) as { deleted?: number };
+    res.json({ ok: true, deleted: Number(data.deleted) || 0 });
+  } catch {
+    res.json({ ok: false, deleted: 0 });
+  }
+});
+
+app.get('/api/storage/gdrive-image', async (req, res) => {
+  const fileId = parseValidDriveFileId(req.query.fileId);
+  const webhookUrl = parseValidDriveWebhook(req.query.webhook);
+  if (!fileId) {
+    res.status(400).json({ error: 'Mã tệp Google Drive không hợp lệ.' });
+    return;
+  }
+
+  // 1. Try direct Google CDN first (fast, supports high-res full image without Apps Script execution limits)
+  const candidateUrls = [
+    `https://lh3.googleusercontent.com/d/${fileId}=w3000`,
+    `https://drive.google.com/uc?export=download&id=${fileId}`,
+  ];
+  for (const targetUrl of candidateUrls) {
+    try {
+      const imgResp = await fetch(targetUrl, {
+        redirect: 'follow',
+        signal: AbortSignal.timeout(15000),
+      });
+      const ct = (imgResp.headers.get('content-type') || '').toLowerCase();
+      if (imgResp.ok && ct.startsWith('image/')) {
+        const buf = Buffer.from(await imgResp.arrayBuffer());
+        if (buf.length > 0) {
+          res.setHeader('Content-Type', ct);
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Cache-Control', 'public, max-age=86400');
+          res.send(buf);
+          return;
+        }
+      }
+    } catch {
+      // try next source
+    }
+  }
+
+  // 2. Fallback to Apps Script doGet?action=get&id=... if webhook provided
+  if (webhookUrl) {
+    try {
+      const scriptResp = await fetch(
+        `${webhookUrl}?action=get&id=${encodeURIComponent(fileId)}`,
+        {
+          redirect: 'follow',
+          signal: AbortSignal.timeout(20000),
+        }
+      );
+      const data = (await scriptResp.json().catch(() => null)) as {
+        ok?: boolean;
+        mimeType?: string;
+        base64Data?: string;
+      } | null;
+      if (data?.ok && data.base64Data) {
+        const ct =
+          typeof data.mimeType === 'string' && data.mimeType.startsWith('image/')
+            ? data.mimeType
+            : 'image/jpeg';
+        const buf = Buffer.from(data.base64Data, 'base64');
+        res.setHeader('Content-Type', ct);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        res.send(buf);
+        return;
+      }
+    } catch {
+      // fall through to 404
+    }
+  }
+
+  res.status(404).json({ error: 'Không thể tải ảnh từ Google Drive.' });
+});
+
+app.get('/api/storage/gdrive-file', async (req, res) => {
+  const fileId = parseValidDriveFileId(req.query.fileId);
+  const webhookUrl = parseValidDriveWebhook(req.query.webhook);
+  if (!fileId) {
+    res.status(400).json({ error: 'Mã tệp Google Drive không hợp lệ.' });
+    return;
+  }
+
+  try {
+    const directResp = await fetch(`https://drive.google.com/uc?export=download&id=${fileId}`, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(20000),
+    });
+    const ct = (directResp.headers.get('content-type') || '').toLowerCase();
+    if (
+      directResp.ok &&
+      (ct.includes('application/pdf') || ct.startsWith('image/') || ct.includes('octet-stream'))
+    ) {
+      const buf = Buffer.from(await directResp.arrayBuffer());
+      if (buf.length > 0) {
+        res.setHeader('Content-Type', ct.includes('octet-stream') ? 'application/pdf' : ct);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        res.send(buf);
+        return;
+      }
+    }
+  } catch {
+    // fallback to Apps Script
+  }
+
+  if (webhookUrl) {
+    try {
+      const scriptResp = await fetch(
+        `${webhookUrl}?action=get&id=${encodeURIComponent(fileId)}`,
+        {
+          redirect: 'follow',
+          signal: AbortSignal.timeout(25000),
+        }
+      );
+      const data = (await scriptResp.json().catch(() => null)) as {
+        ok?: boolean;
+        name?: string;
+        mimeType?: string;
+        base64Data?: string;
+      } | null;
+      if (data?.ok && data.base64Data) {
+        const rawCt = typeof data.mimeType === 'string' ? data.mimeType.toLowerCase() : '';
+        const ct =
+          rawCt.includes('application/pdf') || rawCt.startsWith('image/')
+            ? rawCt
+            : 'application/pdf';
+        const buf = Buffer.from(data.base64Data, 'base64');
+        res.setHeader('Content-Type', ct);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        res.send(buf);
+        return;
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  res.status(404).json({ error: 'Không thể tải tệp từ Google Drive.' });
+});
+
+// ============================================================================
+// 3c. DUAL-STORAGE FAST CACHE & GOOGLE DRIVE JSON SNAPSHOT BRIDGE
+// ============================================================================
+
+interface CachedPublicCatalogEntry {
+  updatedMs: number;
+  catalog: Record<string, unknown>;
+}
+
+const PUBLIC_CATALOG_TTL_MS = 60_000;
+let memPublicCatalog: CachedPublicCatalogEntry | null = null;
+let memTeacherMirror: { updatedMs: number; mirror: Record<string, unknown> } | null = null;
+const memDriveSubmissions = new Map<string, { updatedMs: number; data: Record<string, unknown> }>();
+
+const BOOTSTRAPPED_ADMIN_EMAILS = new Set(['legialoi@gmail.com', 'thuyloi1979@gmail.com']);
+const verifiedFirebaseTokenCache = new Map<string, { expMs: number; email: string; uid: string }>();
+
+let cachedFirebaseClientCfg: {
+  projectId: string;
+  apiKey: string;
+  firestoreDatabaseId: string;
+} | null = null;
+
+function getFirebaseClientCfg() {
+  if (cachedFirebaseClientCfg) return cachedFirebaseClientCfg;
+  try {
+    const raw = fs.readFileSync(path.resolve(process.cwd(), 'firebase-applet-config.json'), 'utf8');
+    const parsed = JSON.parse(raw) as {
+      projectId?: string;
+      apiKey?: string;
+      firestoreDatabaseId?: string;
+    };
+    cachedFirebaseClientCfg = {
+      projectId: String(parsed.projectId || ''),
+      apiKey: String(parsed.apiKey || ''),
+      firestoreDatabaseId: String(parsed.firestoreDatabaseId || '(default)'),
+    };
+  } catch {
+    cachedFirebaseClientCfg = { projectId: '', apiKey: '', firestoreDatabaseId: '(default)' };
+  }
+  return cachedFirebaseClientCfg;
+}
+
+async function verifyFirebaseTeacherRequest(req: express.Request): Promise<{ uid: string; email: string } | null> {
+  const token = extractBearerToken(req);
+  if (!token) return null;
+
+  const now = Date.now();
+  const cached = verifiedFirebaseTokenCache.get(token);
+  if (cached && cached.expMs > now) {
+    return { uid: cached.uid, email: cached.email };
+  }
+
+  const fbCfg = getFirebaseClientCfg();
+  if (!fbCfg.apiKey) return null;
+
+  try {
+    const lookupResp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(fbCfg.apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken: token }),
+        signal: AbortSignal.timeout(10000),
+      }
+    );
+    if (!lookupResp.ok) return null;
+    const lookupData = (await lookupResp.json().catch(() => null)) as {
+      users?: Array<{ localId?: string; email?: string; emailVerified?: boolean }>;
+    } | null;
+    const user = lookupData?.users?.[0];
+    const uid = String(user?.localId || '');
+    const email = String(user?.email || '').toLowerCase();
+    if (!uid || !email || !user?.emailVerified) return null;
+
+    let isAdmin = BOOTSTRAPPED_ADMIN_EMAILS.has(email);
+    if (!isAdmin && fbCfg.projectId) {
+      const adminDocResp = await fetch(
+        `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(fbCfg.projectId)}/databases/${encodeURIComponent(fbCfg.firestoreDatabaseId)}/documents/admins/${encodeURIComponent(uid)}`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(8000),
+        }
+      );
+      isAdmin = adminDocResp.ok;
+    }
+
+    if (!isAdmin) return null;
+    verifiedFirebaseTokenCache.set(token, { expMs: now + 60_000, uid, email });
+    return { uid, email };
+  } catch {
+    return null;
+  }
+}
+
+function sanitizePublicCatalogPayload(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const rawExams = Array.isArray(obj.exams) ? obj.exams : [];
+  const cleanExams = rawExams.map((item) => {
+    const e = item && typeof item === 'object' ? (item as Record<string, unknown>) : {};
+    return {
+      id: String(e.id || ''),
+      gradeLevel: Number(e.gradeLevel) || 7,
+      examNumber: Number(e.examNumber) || 1,
+      title: String(e.title || ''),
+      fullText: String(e.fullText || ''),
+      readingPassage: String(e.readingPassage || ''),
+      questions: Array.isArray(e.questions) ? e.questions : [],
+      isValid: Boolean(e.isValid),
+      hasRubric: Boolean(e.hasRubric),
+    };
+  });
+  return {
+    version: Number(obj.version) || 1,
+    updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : new Date().toISOString(),
+    schoolName: typeof obj.schoolName === 'string' ? obj.schoolName : 'Trường THCS Nam Cửa Việt',
+    schoolYear: typeof obj.schoolYear === 'string' ? obj.schoolYear : '2026–2027',
+    isActive: Boolean(obj.isActive),
+    classes: Array.isArray(obj.classes) ? obj.classes : [],
+    studentsByClass:
+      obj.studentsByClass && typeof obj.studentsByClass === 'object' ? obj.studentsByClass : {},
+    exams: cleanExams,
+  };
+}
+
+async function drivePutJsonSafe(
+  webhookUrl: string,
+  folder: string,
+  fileName: string,
+  payload: unknown
+): Promise<{ syncedToDrive: boolean; fileId?: string }> {
+  const jsonStr = JSON.stringify(payload);
+  try {
+    const resp = await fetch(webhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({
+        action: 'putJson',
+        folder,
+        fileName,
+        jsonData: jsonStr,
+      }),
+      redirect: 'follow',
+      signal: AbortSignal.timeout(20000),
+    });
+    const data = (await resp.json().catch(() => null)) as {
+      ok?: boolean;
+      fileId?: string;
+      error?: string;
+    } | null;
+    if (data?.ok) {
+      return { syncedToDrive: true, fileId: data.fileId };
+    }
+    // Legacy Apps Script fallback (stores JSON via base64Data binary upload if size allows)
+    if (data?.error && /Missing base64Data/i.test(data.error) && jsonStr.length < 2_200_000) {
+      const legacyResp = await fetch(webhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({
+          base64Data: Buffer.from(jsonStr, 'utf8').toString('base64'),
+          mimeType: 'application/json',
+          fileName,
+          className: folder,
+        }),
+        redirect: 'follow',
+        signal: AbortSignal.timeout(20000),
+      });
+      const legacyData = (await legacyResp.json().catch(() => null)) as {
+        ok?: boolean;
+        fileId?: string;
+      } | null;
+      return { syncedToDrive: Boolean(legacyData?.ok), fileId: legacyData?.fileId };
+    }
+    return { syncedToDrive: false };
+  } catch {
+    return { syncedToDrive: false };
+  }
+}
+
+async function driveGetJsonSafe(
+  webhookUrl: string,
+  folder: string,
+  fileName: string
+): Promise<Record<string, unknown> | null> {
+  try {
+    const qs = new URLSearchParams({ action: 'getJson', folder, fileName });
+    const resp = await fetch(`${webhookUrl}?${qs.toString()}`, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(15000),
+    });
+    const data = (await resp.json().catch(() => null)) as {
+      ok?: boolean;
+      data?: Record<string, unknown>;
+    } | null;
+    if (data?.ok && data.data && typeof data.data === 'object') {
+      return data.data;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function driveListJsonSafe(
+  webhookUrl: string,
+  folder: string,
+  maxItems = 100
+): Promise<Array<Record<string, unknown>>> {
+  try {
+    const qs = new URLSearchParams({
+      action: 'listJson',
+      folder,
+      limit: String(maxItems),
+    });
+    const resp = await fetch(`${webhookUrl}?${qs.toString()}`, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(20000),
+    });
+    const data = (await resp.json().catch(() => null)) as {
+      ok?: boolean;
+      items?: Array<{ data?: Record<string, unknown> }>;
+    } | null;
+    if (data?.ok && Array.isArray(data.items)) {
+      return data.items
+        .map((it) => it.data)
+        .filter((d): d is Record<string, unknown> => Boolean(d && typeof d === 'object'));
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+async function driveDeleteJsonSafe(
+  webhookUrl: string,
+  folder: string,
+  fileName: string
+): Promise<boolean> {
+  try {
+    const resp = await fetch(webhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ action: 'deleteJson', folder, fileName }),
+      redirect: 'follow',
+      signal: AbortSignal.timeout(15000),
+    });
+    const data = (await resp.json().catch(() => null)) as { ok?: boolean } | null;
+    return Boolean(data?.ok);
+  } catch {
+    return false;
+  }
+}
+
+app.get('/api/storage/public-catalog', async (req, res) => {
+  const webhookUrl = parseValidDriveWebhook(req.query.webhook);
+  const now = Date.now();
+  if (memPublicCatalog) {
+    res.json({
+      available: true,
+      stale: now - memPublicCatalog.updatedMs > PUBLIC_CATALOG_TTL_MS,
+      source: 'memory',
+      catalog: memPublicCatalog.catalog,
+    });
+    return;
+  }
+
+  if (webhookUrl) {
+    const driveData = await driveGetJsonSafe(webhookUrl, '_system', 'catalog_public.json');
+    const clean = sanitizePublicCatalogPayload(driveData);
+    if (clean) {
+      memPublicCatalog = { updatedMs: now, catalog: clean };
+      res.json({
+        available: true,
+        stale: false,
+        source: 'drive',
+        catalog: clean,
+      });
+      return;
+    }
+  }
+
+  res.json({ available: false });
+});
+
+app.post('/api/storage/public-catalog', async (req, res) => {
+  const webhookUrl = parseValidDriveWebhook(req.body?.webhookUrl);
+  const clean = sanitizePublicCatalogPayload(req.body?.catalog);
+  if (!clean) {
+    res.status(400).json({ ok: false, error: 'Dữ liệu danh mục công khai không hợp lệ.' });
+    return;
+  }
+
+  memPublicCatalog = { updatedMs: Date.now(), catalog: clean };
+  let syncedToDrive = false;
+  if (webhookUrl) {
+    const syncRes = await drivePutJsonSafe(webhookUrl, '_system', 'catalog_public.json', clean);
+    syncedToDrive = syncRes.syncedToDrive;
+  }
+
+  res.json({ ok: true, syncedToDrive });
+});
+
+app.post('/api/storage/drive-submission', async (req, res) => {
+  const webhookUrl = parseValidDriveWebhook(req.body?.webhookUrl);
+  const sub = req.body?.submission;
+  if (!sub || typeof sub !== 'object' || typeof (sub as { id?: unknown }).id !== 'string') {
+    res.status(400).json({ ok: false, error: 'Thiếu dữ liệu bài nộp hợp lệ.' });
+    return;
+  }
+  const subObj = sub as Record<string, unknown>;
+  const subId = String(subObj.id).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  if (!subId) {
+    res.status(400).json({ ok: false, error: 'Mã bài nộp không hợp lệ.' });
+    return;
+  }
+
+  const prev = memDriveSubmissions.get(subId)?.data || {};
+  const merged = { ...prev, ...subObj, id: subId };
+  memDriveSubmissions.set(subId, { updatedMs: Date.now(), data: merged });
+
+  let syncedToDrive = false;
+  if (webhookUrl) {
+    const syncRes = await drivePutJsonSafe(webhookUrl, '_submissions', `${subId}.json`, merged);
+    syncedToDrive = syncRes.syncedToDrive;
+  }
+
+  res.json({ ok: true, syncedToDrive });
+});
+
+app.get('/api/storage/drive-submission', async (req, res) => {
+  const subId = String(req.query.id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  const webhookUrl = parseValidDriveWebhook(req.query.webhook);
+  if (!subId) {
+    res.status(400).json({ available: false, error: 'Thiếu mã bài nộp.' });
+    return;
+  }
+
+  const cached = memDriveSubmissions.get(subId);
+  if (cached) {
+    res.json({ available: true, source: 'memory', submission: cached.data });
+    return;
+  }
+
+  if (webhookUrl) {
+    const driveSub = await driveGetJsonSafe(webhookUrl, '_submissions', `${subId}.json`);
+    if (driveSub) {
+      memDriveSubmissions.set(subId, { updatedMs: Date.now(), data: driveSub });
+      res.json({ available: true, source: 'drive', submission: driveSub });
+      return;
+    }
+  }
+
+  res.json({ available: false });
+});
+
+app.get('/api/storage/drive-submissions', async (req, res) => {
+  const webhookUrl = parseValidDriveWebhook(req.query.webhook);
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const [id, entry] of memDriveSubmissions.entries()) {
+    byId.set(id, entry.data);
+  }
+
+  let driveCount = 0;
+  if (webhookUrl) {
+    const driveItems = await driveListJsonSafe(webhookUrl, '_submissions', 120);
+    driveCount = driveItems.length;
+    for (const item of driveItems) {
+      const id = typeof item.id === 'string' ? item.id : '';
+      if (id && !byId.has(id)) {
+        byId.set(id, item);
+        memDriveSubmissions.set(id, { updatedMs: Date.now(), data: item });
+      }
+    }
+  }
+
+  const list = Array.from(byId.values()).sort((a, b) =>
+    String(b.submittedAt || '').localeCompare(String(a.submittedAt || ''))
+  );
+  res.json({ submissions: list, driveCount });
+});
+
+app.delete('/api/storage/drive-submission/:id', async (req, res) => {
+  const teacher = await verifyFirebaseTeacherRequest(req);
+  if (!teacher) {
+    res.status(401).json({ ok: false, error: 'Yêu cầu tài khoản giáo viên hợp lệ.' });
+    return;
+  }
+  const subId = String(req.params.id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  const webhookUrl = parseValidDriveWebhook(req.query.webhook);
+  if (!subId) {
+    res.status(400).json({ ok: false, error: 'Mã bài nộp không hợp lệ.' });
+    return;
+  }
+  memDriveSubmissions.delete(subId);
+  let deletedOnDrive = false;
+  if (webhookUrl) {
+    deletedOnDrive = await driveDeleteJsonSafe(webhookUrl, '_submissions', `${subId}.json`);
+  }
+  res.json({ ok: true, deletedOnDrive });
+});
+
+app.get('/api/storage/teacher-mirror', async (req, res) => {
+  const teacher = await verifyFirebaseTeacherRequest(req);
+  if (!teacher) {
+    res.status(401).json({ available: false, error: 'Yêu cầu tài khoản giáo viên hợp lệ.' });
+    return;
+  }
+  const webhookUrl = parseValidDriveWebhook(req.query.webhook);
+  if (memTeacherMirror) {
+    res.json({ available: true, source: 'memory', mirror: memTeacherMirror.mirror });
+    return;
+  }
+  if (webhookUrl) {
+    const driveData = await driveGetJsonSafe(webhookUrl, '_system', 'teacher_mirror.json');
+    if (driveData) {
+      memTeacherMirror = { updatedMs: Date.now(), mirror: driveData };
+      res.json({ available: true, source: 'drive', mirror: driveData });
+      return;
+    }
+  }
+  res.json({ available: false });
+});
+
+app.post('/api/storage/teacher-mirror', async (req, res) => {
+  const teacher = await verifyFirebaseTeacherRequest(req);
+  if (!teacher) {
+    res.status(401).json({ ok: false, error: 'Yêu cầu tài khoản giáo viên hợp lệ.' });
+    return;
+  }
+  const webhookUrl = parseValidDriveWebhook(req.body?.webhookUrl);
+  const mirror = req.body?.mirror;
+  if (!mirror || typeof mirror !== 'object') {
+    res.status(400).json({ ok: false, error: 'Dữ liệu đồng bộ kho giáo viên không hợp lệ.' });
+    return;
+  }
+  const mirrorObj = mirror as Record<string, unknown>;
+  memTeacherMirror = { updatedMs: Date.now(), mirror: mirrorObj };
+  let syncedToDrive = false;
+  if (webhookUrl) {
+    const syncRes = await drivePutJsonSafe(webhookUrl, '_system', 'teacher_mirror.json', mirrorObj);
+    syncedToDrive = syncRes.syncedToDrive;
+  }
+  res.json({ ok: true, syncedToDrive });
+});
+
+// ============================================================================
 // 4. FRONTEND SERVING (Vite dev middleware in dev, dist/ in production)
 // ============================================================================
 

@@ -40,6 +40,27 @@ import { auth, db, handleFirestoreError, OperationType } from './firebase.ts';
 import { parseExamsFromDocxClient } from './docxClientParser.ts';
 import { extractIntegrityAlert } from './geminiManualBridge.ts';
 import { inferGradeLevelFromClassName, normalizeClassCode } from './classUtils.ts';
+import {
+  DEFAULT_GOOGLE_DRIVE_WEBHOOK_URL,
+  type DriveStorageConfig,
+  blobToBase64Payload,
+  deleteDriveFilesViaWebhook,
+  extractGoogleDriveFileId,
+  fetchDriveSubmissionById,
+  fetchPublicCatalogSnapshotFromServer,
+  isValidGoogleDriveWebhookUrl,
+  listDriveSubmissionsFromServer,
+  loadLocalDriveConfig,
+  mirrorSubmissionToDriveServer,
+  normalizeGoogleDriveWebhookUrl,
+  prepareHighResPhotoForDrive,
+  pushPublicCatalogSnapshotToServer,
+  saveLocalDriveConfig,
+  toProxiedDriveFileUrl,
+  toProxiedDriveImageUrl,
+  uploadImageToGoogleDrive,
+  uploadPdfToGoogleDrive,
+} from './googleDriveStorage.ts';
 
 export { inferGradeLevelFromClassName, normalizeClassCode };
 
@@ -105,6 +126,36 @@ function getCurrentTeacherLabel(): string {
     auth.currentUser?.email ||
     'Giáo viên'
   ).slice(0, 120);
+}
+
+export function isQuotaOrNetworkFirestoreError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  return (
+    msg.includes('resource-exhausted') ||
+    msg.includes('quota') ||
+    msg.includes('exceeded') ||
+    msg.includes('unavailable') ||
+    msg.includes('deadline-exceeded') ||
+    msg.includes('offline') ||
+    msg.includes('429')
+  );
+}
+
+function hydrateSubmissionAttachments(
+  images: SubmissionImageMeta[],
+  webhookUrl?: string | null
+): SubmissionImageMeta[] {
+  return (Array.isArray(images) ? images : []).map((img) => {
+    if (!img.url || !extractGoogleDriveFileId(img.url)) return img;
+    const isPdfOrFile =
+      img.mimeType === 'application/pdf' || !String(img.mimeType || '').startsWith('image/');
+    return {
+      ...img,
+      url: isPdfOrFile
+        ? toProxiedDriveFileUrl(img.url, webhookUrl)
+        : toProxiedDriveImageUrl(img.url, webhookUrl),
+    };
+  });
 }
 
 function sanitizeTypedAnswers(raw: unknown): Record<QuestionId, string> {
@@ -441,8 +492,8 @@ async function compressImageBlobForPendingQueue(
       el.src = objectUrl;
     });
 
-    // Keep native photo resolution up to 2560px so AI can read small math exponents, indices, and fractions cleanly
-    const maxDim = 2560;
+    // Fallback Firestore compression: cap at 1800px & ~260KB to conserve daily Firestore write quota
+    const maxDim = 1800;
     let width = img.naturalWidth || img.width || 1000;
     let height = img.naturalHeight || img.height || 1000;
     if (width > maxDim || height > maxDim) {
@@ -460,26 +511,24 @@ async function compressImageBlobForPendingQueue(
     ctx.fillRect(0, 0, width, height);
     ctx.drawImage(img, 0, 0, width, height);
 
-    // Stay safely below firestore.rules 750,000-byte limit while preserving maximum sharpness
-    for (const quality of [0.92, 0.85, 0.78, 0.7, 0.6, 0.5]) {
+    for (const quality of [0.84, 0.75, 0.66, 0.56]) {
       const dataUrl = canvas.toDataURL('image/jpeg', quality);
       const commaIdx = dataUrl.indexOf(',');
       const b64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
-      if (b64.length >= 10 && b64.length <= 710000) {
+      if (b64.length >= 10 && b64.length <= 260000) {
         return { base64Data: b64, mimeType: 'image/jpeg' };
       }
     }
 
-    // Gentle downscale fallback only if an extraordinarily dense photo still exceeds 710KB at q=0.50
-    for (const scale of [0.82, 0.66]) {
+    for (const scale of [0.78, 0.62]) {
       canvas.width = Math.max(1, Math.round(width * scale));
       canvas.height = Math.max(1, Math.round(height * scale));
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      const fallbackUrl = canvas.toDataURL('image/jpeg', 0.72);
+      const fallbackUrl = canvas.toDataURL('image/jpeg', 0.65);
       const fallbackB64 = fallbackUrl.slice(fallbackUrl.indexOf(',') + 1);
-      if (fallbackB64.length >= 10 && fallbackB64.length <= 710000) {
+      if (fallbackB64.length >= 10 && fallbackB64.length <= 260000) {
         return { base64Data: fallbackB64, mimeType: 'image/jpeg' };
       }
     }
@@ -518,6 +567,7 @@ async function upsertSettingsDoc(patch: Partial<FirestoreSettingsDoc>): Promise<
   const warnings = Array.isArray(patch.importWarnings ?? existing.importWarnings)
     ? (patch.importWarnings ?? existing.importWarnings ?? []).slice(0, 20).map((w) => clampStr(w, 500))
     : [];
+
   const payload = {
     schoolName: clampStr(patch.schoolName ?? existing.schoolName ?? SCHOOL_NAME, 200),
     schoolYear: clampStr(patch.schoolYear ?? existing.schoolYear ?? SCHOOL_YEAR, 50),
@@ -545,9 +595,31 @@ async function upsertSettingsDoc(patch: Partial<FirestoreSettingsDoc>): Promise<
 
   try {
     await setDoc(doc(db, 'settings', 'public'), payload);
+    invalidatePublicStatusCache();
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, 'settings/public');
   }
+}
+
+export async function getDriveStorageConfigFirestore(): Promise<DriveStorageConfig> {
+  return loadLocalDriveConfig();
+}
+
+export async function saveDriveStorageConfigFirestore(
+  config: DriveStorageConfig
+): Promise<{ config: DriveStorageConfig }> {
+  const cleanWebhook = normalizeGoogleDriveWebhookUrl(config.webhookUrl) || DEFAULT_GOOGLE_DRIVE_WEBHOOK_URL;
+  if (config.enabled && !isValidGoogleDriveWebhookUrl(cleanWebhook)) {
+    throw new Error(
+      'Đường dẫn Apps Script không hợp lệ (phải có dạng https://script.google.com/macros/s/.../exec).'
+    );
+  }
+  const normalized: DriveStorageConfig = {
+    enabled: Boolean(config.enabled) && isValidGoogleDriveWebhookUrl(cleanWebhook),
+    webhookUrl: cleanWebhook,
+  };
+  saveLocalDriveConfig(normalized);
+  return { config: normalized };
 }
 
 function mapClassDoc(d: FirestoreClassDoc): ClassInfo {
@@ -581,6 +653,8 @@ function mapSubmissionDetail(
     rubricText?: string;
     examFullText?: string;
     hydratedImages?: SubmissionImageMeta[];
+    packagedPdfUrl?: string | null;
+    pendingFirestoreSync?: boolean;
   }
 ): SubmissionDetail {
   return {
@@ -616,42 +690,159 @@ function mapSubmissionDetail(
     nextAiRetryAt: d.nextAiRetryAt ?? null,
     lastAiRetryAt: d.lastAiRetryAt ?? null,
     pendingImageCount: Number(d.pendingImageCount) || 0,
+    packagedPdfUrl: options?.packagedPdfUrl ?? null,
+    pendingFirestoreSync: options?.pendingFirestoreSync ?? false,
     rubricText: options?.rubricText,
     examFullText: options?.examFullText,
   };
 }
 
 // ============================================================================
-// 1. PUBLIC / STUDENT OPERATIONS
+// 1. PUBLIC / STUDENT OPERATIONS (Fast Dual-Cache + Drive Catalog Snapshot)
 // ============================================================================
 
-export async function getPublicStatusFirestore(): Promise<{
+export interface PublicCatalogSnapshot {
+  version: number;
+  updatedAt: string;
+  schoolName: string;
+  schoolYear: string;
+  isActive: boolean;
+  classes: ClassInfo[];
+  studentsByClass: Record<string, StudentRecord[]>;
+  exams: PublicExam[];
+}
+
+type PublicStatusPayload = {
   schoolName: string;
   schoolYear: string;
   isActive: boolean;
   classes: ClassInfo[];
   exams: Array<{ id: string; gradeLevel: number; examNumber: number; title: string }>;
-}> {
-  const settings = await getSettingsDoc();
+};
 
-  let classes: ClassInfo[] = [];
+const PUBLIC_STATUS_CACHE_KEY = 'toan_thcs_public_status_cache_v2';
+const PUBLIC_CATALOG_CACHE_KEY = 'toan_thcs_public_catalog_cache_v1';
+const PUBLIC_STATUS_CACHE_TTL_MS = 120_000;
+const SERVER_CATALOG_FRESH_MS = 5 * 60_000;
+
+let publicStatusMemCache: { ts: number; data: PublicStatusPayload } | null = null;
+let publicCatalogMemCache: { ts: number; data: PublicCatalogSnapshot } | null = null;
+
+export function invalidatePublicStatusCache(): void {
+  publicStatusMemCache = null;
+  publicCatalogMemCache = null;
   try {
-    const classSnap = await getDocs(
-      query(collection(db, 'classes'), where('isPublic', '==', true), limit(100))
-    );
-    classes = classSnap.docs
-      .map((s) => mapClassDoc(s.data() as FirestoreClassDoc))
-      .sort((a, b) => a.gradeLevel - b.gradeLevel || a.sortOrder - b.sortOrder || a.name.localeCompare(b.name));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, 'classes');
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.removeItem(PUBLIC_STATUS_CACHE_KEY);
+      window.sessionStorage.removeItem(PUBLIC_CATALOG_CACHE_KEY);
+    }
+  } catch {
+    // ignore storage errors
   }
+}
 
-  let exams: Array<{ id: string; gradeLevel: number; examNumber: number; title: string }> = [];
+function saveLocalPublicCatalogCache(snapshot: PublicCatalogSnapshot): void {
+  const now = Date.now();
+  publicCatalogMemCache = { ts: now, data: snapshot };
+  const statusPayload: PublicStatusPayload = {
+    schoolName: snapshot.schoolName,
+    schoolYear: snapshot.schoolYear,
+    isActive: snapshot.isActive,
+    classes: snapshot.classes,
+    exams: snapshot.exams.map((e) => ({
+      id: e.id,
+      gradeLevel: e.gradeLevel,
+      examNumber: e.examNumber,
+      title: e.title,
+    })),
+  };
+  publicStatusMemCache = { ts: now, data: statusPayload };
   try {
-    const examSnap = await getDocs(
-      query(collection(db, 'exams'), where('isPublished', '==', true), limit(200))
-    );
-    exams = examSnap.docs
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.setItem(
+        PUBLIC_STATUS_CACHE_KEY,
+        JSON.stringify({ ts: now, data: statusPayload })
+      );
+      window.sessionStorage.setItem(
+        PUBLIC_CATALOG_CACHE_KEY,
+        JSON.stringify({ ts: now, data: snapshot })
+      );
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function readLocalPublicCatalogCache(allowStale = false): PublicCatalogSnapshot | null {
+  const now = Date.now();
+  if (
+    publicCatalogMemCache &&
+    (allowStale || now - publicCatalogMemCache.ts < PUBLIC_STATUS_CACHE_TTL_MS)
+  ) {
+    return publicCatalogMemCache.data;
+  }
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      const raw = window.sessionStorage.getItem(PUBLIC_CATALOG_CACHE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { ts?: number; data?: PublicCatalogSnapshot };
+        if (
+          parsed.ts &&
+          parsed.data &&
+          (allowStale || now - parsed.ts < PUBLIC_STATUS_CACHE_TTL_MS)
+        ) {
+          publicCatalogMemCache = { ts: parsed.ts, data: parsed.data };
+          return parsed.data;
+        }
+      }
+    }
+  } catch {
+    // ignore parse errors
+  }
+  return null;
+}
+
+async function fetchServerCatalogSafe(): Promise<PublicCatalogSnapshot | null> {
+  const res = await fetchPublicCatalogSnapshotFromServer();
+  if (!res.available || !res.catalog) return null;
+  const raw = res.catalog as unknown as PublicCatalogSnapshot;
+  if (!Array.isArray(raw.classes) && !Array.isArray(raw.exams)) return null;
+  const normalized: PublicCatalogSnapshot = {
+    version: Number(raw.version) || 1,
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
+    schoolName: raw.schoolName || SCHOOL_NAME,
+    schoolYear: raw.schoolYear || SCHOOL_YEAR,
+    isActive: Boolean(raw.isActive),
+    classes: Array.isArray(raw.classes) ? raw.classes : [],
+    studentsByClass:
+      raw.studentsByClass && typeof raw.studentsByClass === 'object' ? raw.studentsByClass : {},
+    exams: Array.isArray(raw.exams) ? raw.exams : [],
+  };
+  saveLocalPublicCatalogCache(normalized);
+  return normalized;
+}
+
+export async function publishPublicCatalogSnapshotFirestore(): Promise<{
+  ok: boolean;
+  syncedToDrive: boolean;
+}> {
+  try {
+    const [settings, classSnap, examSnap, studentSnap] = await Promise.all([
+      getSettingsDoc(),
+      getDocs(query(collection(db, 'classes'), where('isPublic', '==', true), limit(150))),
+      getDocs(query(collection(db, 'exams'), where('isPublished', '==', true), limit(200))),
+      getDocs(query(collection(db, 'students'), where('isPublic', '==', true), limit(800))),
+    ]);
+
+    const classes = classSnap.docs
+      .map((s) => mapClassDoc(s.data() as FirestoreClassDoc))
+      .sort(
+        (a, b) =>
+          a.gradeLevel - b.gradeLevel || a.sortOrder - b.sortOrder || a.name.localeCompare(b.name)
+      );
+
+    // Strictly map via mapPublicExamDoc so rubrics & encryptedRubric NEVER appear in Drive public snapshot
+    const exams: PublicExam[] = examSnap.docs
       .map((s) => s.data() as FirestoreExamDoc)
       .filter(
         (e) =>
@@ -660,29 +851,204 @@ export async function getPublicStatusFirestore(): Promise<{
           (Array.isArray(e.questions) && e.questions.some((q) => (q.promptText || '').trim().length > 0))
       )
       .sort((a, b) => a.gradeLevel - b.gradeLevel || a.examNumber - b.examNumber)
-      .map((e) => ({
-        id: e.id,
-        gradeLevel: normalizeGradeLevel(e.gradeLevel, 7),
-        examNumber: Number(e.examNumber) || 1,
-        title: e.title,
-      }));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, 'exams');
+      .map((e) => mapPublicExamDoc(e));
+
+    const studentsByClass: Record<string, StudentRecord[]> = {};
+    for (const sDoc of studentSnap.docs) {
+      const d = sDoc.data() as FirestoreStudentDoc;
+      const cls = normalizeClassCode(d.className);
+      if (!studentsByClass[cls]) studentsByClass[cls] = [];
+      studentsByClass[cls].push({
+        id: Number(d.numericId) || 1,
+        className: cls,
+        orderIndex: Number(d.orderIndex) || 1,
+        fullName: d.fullName,
+      });
+    }
+    for (const cls of Object.keys(studentsByClass)) {
+      studentsByClass[cls].sort(
+        (a, b) => a.orderIndex - b.orderIndex || a.fullName.localeCompare(b.fullName, 'vi')
+      );
+    }
+
+    const snapshot: PublicCatalogSnapshot = {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      schoolName: settings.schoolName || SCHOOL_NAME,
+      schoolYear: settings.schoolYear || SCHOOL_YEAR,
+      isActive: Boolean(settings.isActive),
+      classes,
+      studentsByClass,
+      exams,
+    };
+
+    saveLocalPublicCatalogCache(snapshot);
+    const pushRes = await pushPublicCatalogSnapshotToServer(
+      snapshot as unknown as Record<string, unknown>
+    );
+    return { ok: pushRes.ok, syncedToDrive: Boolean(pushRes.syncedToDrive) };
+  } catch {
+    return { ok: false, syncedToDrive: false };
+  }
+}
+
+export async function getPublicStatusFirestore(): Promise<PublicStatusPayload> {
+  const now = Date.now();
+  if (publicStatusMemCache && now - publicStatusMemCache.ts < PUBLIC_STATUS_CACHE_TTL_MS) {
+    return publicStatusMemCache.data;
+  }
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      const raw = window.sessionStorage.getItem(PUBLIC_STATUS_CACHE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { ts?: number; data?: PublicStatusPayload };
+        if (parsed.ts && parsed.data && now - parsed.ts < PUBLIC_STATUS_CACHE_TTL_MS) {
+          publicStatusMemCache = { ts: parsed.ts, data: parsed.data };
+          return parsed.data;
+        }
+      }
+    }
+  } catch {
+    // ignore storage parse errors
   }
 
-  return {
-    schoolName: settings.schoolName || SCHOOL_NAME,
-    schoolYear: settings.schoolYear || SCHOOL_YEAR,
-    isActive: Boolean(settings.isActive),
-    classes,
-    exams,
-  };
+  // 1. Try fast server/Drive catalog snapshot first (0 Firestore reads per student!)
+  const serverCatalog = await fetchServerCatalogSafe();
+  if (serverCatalog && (serverCatalog.exams.length > 0 || serverCatalog.classes.length > 0)) {
+    const updatedMs = Date.parse(serverCatalog.updatedAt || '');
+    if (Number.isFinite(updatedMs) && now - updatedMs < SERVER_CATALOG_FRESH_MS) {
+      return {
+        schoolName: serverCatalog.schoolName,
+        schoolYear: serverCatalog.schoolYear,
+        isActive: serverCatalog.isActive,
+        classes: serverCatalog.classes,
+        exams: serverCatalog.exams.map((e) => ({
+          id: e.id,
+          gradeLevel: e.gradeLevel,
+          examNumber: e.examNumber,
+          title: e.title,
+        })),
+      };
+    }
+  }
+
+  // 2. Query Firestore, falling back cleanly to Drive catalog snapshot on quota limits
+  try {
+    const settings = await getSettingsDoc();
+
+    const classSnap = await getDocs(
+      query(collection(db, 'classes'), where('isPublic', '==', true), limit(100))
+    );
+    const classes = classSnap.docs
+      .map((s) => mapClassDoc(s.data() as FirestoreClassDoc))
+      .sort(
+        (a, b) =>
+          a.gradeLevel - b.gradeLevel || a.sortOrder - b.sortOrder || a.name.localeCompare(b.name)
+      );
+
+    const examSnap = await getDocs(
+      query(collection(db, 'exams'), where('isPublished', '==', true), limit(200))
+    );
+    const fullPublicExams = examSnap.docs
+      .map((s) => s.data() as FirestoreExamDoc)
+      .filter(
+        (e) =>
+          Boolean(e.isValid) ||
+          (e.fullText || '').trim().length >= 50 ||
+          (Array.isArray(e.questions) && e.questions.some((q) => (q.promptText || '').trim().length > 0))
+      )
+      .sort((a, b) => a.gradeLevel - b.gradeLevel || a.examNumber - b.examNumber)
+      .map((e) => mapPublicExamDoc(e));
+
+    const result: PublicStatusPayload = {
+      schoolName: settings.schoolName || SCHOOL_NAME,
+      schoolYear: settings.schoolYear || SCHOOL_YEAR,
+      isActive: Boolean(settings.isActive),
+      classes,
+      exams: fullPublicExams.map((e) => ({
+        id: e.id,
+        gradeLevel: e.gradeLevel,
+        examNumber: e.examNumber,
+        title: e.title,
+      })),
+    };
+
+    publicStatusMemCache = { ts: now, data: result };
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage) {
+        window.sessionStorage.setItem(
+          PUBLIC_STATUS_CACHE_KEY,
+          JSON.stringify({ ts: now, data: result })
+        );
+      }
+    } catch {
+      // ignore storage errors
+    }
+
+    // Warm server/Drive snapshot in background so subsequent student loads need 0 Firestore reads
+    void pushPublicCatalogSnapshotToServer({
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      schoolName: result.schoolName,
+      schoolYear: result.schoolYear,
+      isActive: result.isActive,
+      classes,
+      studentsByClass: serverCatalog?.studentsByClass || {},
+      exams: fullPublicExams,
+    });
+
+    return result;
+  } catch (err) {
+    if (serverCatalog) {
+      return {
+        schoolName: serverCatalog.schoolName,
+        schoolYear: serverCatalog.schoolYear,
+        isActive: serverCatalog.isActive,
+        classes: serverCatalog.classes,
+        exams: serverCatalog.exams.map((e) => ({
+          id: e.id,
+          gradeLevel: e.gradeLevel,
+          examNumber: e.examNumber,
+          title: e.title,
+        })),
+      };
+    }
+    const staleLocal = readLocalPublicCatalogCache(true);
+    if (staleLocal) {
+      return {
+        schoolName: staleLocal.schoolName,
+        schoolYear: staleLocal.schoolYear,
+        isActive: staleLocal.isActive,
+        classes: staleLocal.classes,
+        exams: staleLocal.exams.map((e) => ({
+          id: e.id,
+          gradeLevel: e.gradeLevel,
+          examNumber: e.examNumber,
+          title: e.title,
+        })),
+      };
+    }
+    handleFirestoreError(err, OperationType.LIST, 'exams');
+  }
 }
 
 export async function getPublicStudentsByClassFirestore(
   className: string
 ): Promise<{ students: StudentRecord[] }> {
   const cleanClass = normalizeClassCode(className);
+  const localCatalog = readLocalPublicCatalogCache(false);
+  if (localCatalog?.studentsByClass?.[cleanClass]?.length) {
+    return { students: localCatalog.studentsByClass[cleanClass] };
+  }
+
+  const serverCatalog = await fetchServerCatalogSafe();
+  if (serverCatalog?.studentsByClass?.[cleanClass]?.length) {
+    const updatedMs = Date.parse(serverCatalog.updatedAt || '');
+    if (Number.isFinite(updatedMs) && Date.now() - updatedMs < SERVER_CATALOG_FRESH_MS) {
+      return { students: serverCatalog.studentsByClass[cleanClass] };
+    }
+  }
+
   try {
     const snap = await getDocs(
       query(
@@ -703,8 +1069,28 @@ export async function getPublicStudentsByClassFirestore(
         };
       })
       .sort((a, b) => a.orderIndex - b.orderIndex || a.fullName.localeCompare(b.fullName, 'vi'));
+
+    if (serverCatalog) {
+      const updatedSnapshot: PublicCatalogSnapshot = {
+        ...serverCatalog,
+        studentsByClass: {
+          ...serverCatalog.studentsByClass,
+          [cleanClass]: students,
+        },
+      };
+      saveLocalPublicCatalogCache(updatedSnapshot);
+      void pushPublicCatalogSnapshotToServer(
+        updatedSnapshot as unknown as Record<string, unknown>
+      );
+    }
     return { students };
   } catch (err) {
+    const fallbackStudents =
+      serverCatalog?.studentsByClass?.[cleanClass] ||
+      readLocalPublicCatalogCache(true)?.studentsByClass?.[cleanClass];
+    if (fallbackStudents) {
+      return { students: fallbackStudents };
+    }
     handleFirestoreError(err, OperationType.LIST, 'students');
   }
 }
@@ -712,13 +1098,32 @@ export async function getPublicStudentsByClassFirestore(
 export async function getPublicExamDetailFirestore(
   examId: string
 ): Promise<{ exam: PublicExam }> {
+  const localCatalog = readLocalPublicCatalogCache(false);
+  const localExam = localCatalog?.exams?.find((e) => e.id === examId);
+  if (localExam && (localExam.fullText || localExam.questions?.length)) {
+    return { exam: localExam };
+  }
+
+  const serverCatalog = await fetchServerCatalogSafe();
+  const serverExam = serverCatalog?.exams?.find((e) => e.id === examId);
+  if (serverExam && (serverExam.fullText || serverExam.questions?.length)) {
+    const updatedMs = Date.parse(serverCatalog?.updatedAt || '');
+    if (Number.isFinite(updatedMs) && Date.now() - updatedMs < SERVER_CATALOG_FRESH_MS) {
+      return { exam: serverExam };
+    }
+  }
+
   try {
     const snap = await getDoc(doc(db, 'exams', examId));
     if (!snap.exists()) {
+      if (serverExam) return { exam: serverExam };
       throw new Error('Không tìm thấy đề ôn luyện này.');
     }
     return { exam: mapPublicExamDoc(snap.data() as FirestoreExamDoc) };
   } catch (err) {
+    if (serverExam) return { exam: serverExam };
+    const staleExam = readLocalPublicCatalogCache(true)?.exams?.find((e) => e.id === examId);
+    if (staleExam) return { exam: staleExam };
     if (err instanceof Error && err.message.includes('Không tìm thấy')) throw err;
     handleFirestoreError(err, OperationType.GET, `exams/${examId}`);
   }
@@ -750,54 +1155,96 @@ export async function submitStudentExamFirestore(
     manifest = [];
   }
 
-  // 1. Validate class, student, and exam exist in Firestore + enforce grade isolation
-  const [settings, classSnap, examSnap, studentSnaps] = await Promise.all([
-    getSettingsDoc(),
-    getDoc(doc(db, 'classes', className)),
-    getDoc(doc(db, 'exams', examId)),
-    getDocs(
-      query(
-        collection(db, 'students'),
-        where('className', '==', className),
-        where('isPublic', '==', true),
-        limit(200)
-      )
-    ),
-  ]);
+  // 1. Validate class, student, and exam (from Firestore or fast Drive catalog fallback on quota)
+  let settingsIsActive = false;
+  let classGradeLevel = inferGradeLevelFromClassName(className);
+  let examTitle = examId;
+  let examGradeLevel = classGradeLevel;
+  let matchedStudentDocId = `${className}_${studentNumericId}`;
+  let matchedStudentName = '';
+  let matchedStudentNumericId = Math.max(1, Math.round(studentNumericId || 1));
 
-  if (!settings.isActive) {
+  try {
+    const [settings, classSnap, examSnap, studentSnaps] = await Promise.all([
+      getSettingsDoc(),
+      getDoc(doc(db, 'classes', className)),
+      getDoc(doc(db, 'exams', examId)),
+      getDocs(
+        query(
+          collection(db, 'students'),
+          where('className', '==', className),
+          where('isPublic', '==', true),
+          limit(200)
+        )
+      ),
+    ]);
+
+    settingsIsActive = Boolean(settings.isActive);
+    if (!classSnap.exists()) {
+      throw new Error(`Không tìm thấy lớp ${className}.`);
+    }
+    if (!examSnap.exists()) {
+      throw new Error('Không tìm thấy đề ôn luyện đã chọn.');
+    }
+
+    const classData = classSnap.data() as FirestoreClassDoc;
+    const examData = examSnap.data() as FirestoreExamDoc;
+    classGradeLevel = normalizeGradeLevel(classData.gradeLevel, inferGradeLevelFromClassName(className));
+    examGradeLevel = normalizeGradeLevel(examData.gradeLevel, classGradeLevel);
+    examTitle = examData.title || examId;
+
+    const matchedStudentDoc = studentSnaps.docs.find(
+      (s) => Number((s.data() as FirestoreStudentDoc).numericId) === studentNumericId
+    );
+    if (!matchedStudentDoc) {
+      throw new Error('Không tìm thấy thông tin học sinh trong danh sách lớp.');
+    }
+    const studentData = matchedStudentDoc.data() as FirestoreStudentDoc;
+    matchedStudentDocId = matchedStudentDoc.id;
+    matchedStudentName = studentData.fullName;
+    matchedStudentNumericId = Number(studentData.numericId) || matchedStudentNumericId;
+  } catch (err) {
+    if (!isQuotaOrNetworkFirestoreError(err)) {
+      throw err;
+    }
+    const catalog = readLocalPublicCatalogCache(true) || (await fetchServerCatalogSafe());
+    if (!catalog) {
+      throw err;
+    }
+    const cls = catalog.classes.find((c) => normalizeClassCode(c.name) === className);
+    const ex = catalog.exams.find((e) => e.id === examId);
+    const stu = (catalog.studentsByClass[className] || []).find((s) => s.id === studentNumericId);
+    if (!cls || !ex || !stu) {
+      throw new Error('Không xác thực được lớp, học sinh hoặc đề thi trong bộ nhớ dự phòng.');
+    }
+    settingsIsActive = Boolean(catalog.isActive);
+    classGradeLevel = normalizeGradeLevel(cls.gradeLevel, inferGradeLevelFromClassName(className));
+    examGradeLevel = normalizeGradeLevel(ex.gradeLevel, classGradeLevel);
+    examTitle = ex.title || examId;
+    matchedStudentName = stu.fullName;
+    matchedStudentNumericId = Number(stu.id) || matchedStudentNumericId;
+  }
+
+  if (!settingsIsActive) {
     throw new Error('Hệ thống hiện chưa được giáo viên mở cho học sinh nộp bài.');
   }
-  if (!classSnap.exists()) {
-    throw new Error(`Không tìm thấy lớp ${className}.`);
-  }
-  if (!examSnap.exists()) {
-    throw new Error('Không tìm thấy đề ôn luyện đã chọn.');
-  }
-
-  const classData = classSnap.data() as FirestoreClassDoc;
-  const examData = examSnap.data() as FirestoreExamDoc;
-  if (Number(classData.gradeLevel) !== Number(examData.gradeLevel)) {
+  if (classGradeLevel !== examGradeLevel) {
     throw new Error(
-      `Lớp ${className} (Khối ${classData.gradeLevel}) không được phép nộp bài cho đề của Khối ${examData.gradeLevel}.`
+      `Lớp ${className} (Khối ${classGradeLevel}) không được phép nộp bài cho đề của Khối ${examGradeLevel}.`
     );
   }
 
-  const matchedStudentDoc = studentSnaps.docs.find(
-    (s) => Number((s.data() as FirestoreStudentDoc).numericId) === studentNumericId
-  );
-  if (!matchedStudentDoc) {
-    throw new Error('Không tìm thấy thông tin học sinh trong danh sách lớp.');
-  }
-  const studentData = matchedStudentDoc.data() as FirestoreStudentDoc;
-
-  // 2. Preserve full image resolution for Firestore pendingImages storage (no pre-downscale to 1152px).
-  //    Every student submission goes directly to "needs_teacher_review" (no automatic AI grading).
+  // 2. Collect uploaded photos and student PDFs
   const uploadedFiles = formData
     .getAll('images')
     .filter((f): f is File => typeof f !== 'string' && f instanceof Blob)
     .slice(0, 20);
-  const uploadedFileBlobs: Array<{ blob: Blob; name: string; scope: SubmissionAttachmentScope; pageOrder: number }> = [];
+  const uploadedFileBlobs: Array<{
+    blob: Blob;
+    name: string;
+    scope: SubmissionAttachmentScope;
+    pageOrder: number;
+  }> = [];
   let fileIndex = 0;
   for (const fileEntry of uploadedFiles) {
     const rawName =
@@ -829,18 +1276,31 @@ export async function submitStudentExamFirestore(
     id: `img_${idx + 1}`,
     questionId: f.scope,
     pageOrder: f.pageOrder,
-    mimeType: f.blob.type || 'image/jpeg',
+    mimeType: f.blob.type || (/\.pdf$/i.test(f.name) ? 'application/pdf' : 'image/jpeg'),
     sizeBytes: f.blob.size,
     originalName: f.name,
     url: '',
   }));
 
-  // 3. Persist submission permanently to Firebase Firestore awaiting teacher grading
-  const submissionId = `sub_${generateRandomHex(12)}`; // 28 chars >= 20
+  // 3. Upload photos AND student PDFs directly to Google Drive (15 GB free)
+  const submissionId = `sub_${generateRandomHex(12)}`;
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
 
-  // Compress & store photos in pendingImages so teachers can view and grade them
+  const localDriveCfg = loadLocalDriveConfig();
+  const effectiveDriveWebhook = isValidGoogleDriveWebhookUrl(localDriveCfg.webhookUrl)
+    ? localDriveCfg.webhookUrl
+    : DEFAULT_GOOGLE_DRIVE_WEBHOOK_URL;
+  const driveEnabled = localDriveCfg.enabled && isValidGoogleDriveWebhookUrl(effectiveDriveWebhook);
+
+  const studentSlug =
+    String(matchedStudentName || `hs_${matchedStudentNumericId}`)
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-zA-Z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 40) || `hs_${matchedStudentNumericId}`;
+
   const pendingImagesToSave: Array<{
     id: string;
     questionId: SubmissionAttachmentScope;
@@ -853,33 +1313,90 @@ export async function submitStudentExamFirestore(
   if (uploadedFileBlobs.length > 0) {
     for (let idx = 0; idx < Math.min(20, uploadedFileBlobs.length); idx++) {
       const entry = uploadedFileBlobs[idx];
-      const compressed = await compressImageBlobForPendingQueue(entry.blob);
-      if (compressed) {
-        pendingImagesToSave.push({
-          id: `pimg_${String(idx + 1).padStart(2, '0')}_${generateRandomHex(4)}`,
-          questionId: entry.scope,
-          pageOrder: entry.pageOrder,
-          mimeType: compressed.mimeType,
-          originalName: clampStr(entry.name || `trang_${idx + 1}.jpg`, 180),
-          base64Data: compressed.base64Data,
-        });
+      let uploadedToDrive = false;
+      const isImageEntry = (entry.blob.type || '').startsWith('image/');
+      const isPdfEntry =
+        entry.blob.type === 'application/pdf' || /\.pdf$/i.test(entry.name || '');
+
+      if (driveEnabled && isImageEntry) {
+        const prepared = await prepareHighResPhotoForDrive(entry.blob);
+        if (prepared) {
+          try {
+            const uploaded = await uploadImageToGoogleDrive({
+              webhookUrl: effectiveDriveWebhook,
+              base64Data: prepared.base64Data,
+              mimeType: prepared.mimeType,
+              fileName: `${className}_${studentSlug}_${examId}_${entry.scope}_p${entry.pageOrder}_${idx + 1}.jpg`,
+              className,
+            });
+            imagesMeta[idx].url = uploaded.url;
+            imagesMeta[idx].mimeType = prepared.mimeType;
+            uploadedToDrive = true;
+          } catch (driveErr) {
+            console.warn('Google Drive image upload failed, falling back to Firestore:', driveErr);
+          }
+        }
+      } else if (driveEnabled && isPdfEntry) {
+        try {
+          const uploadedPdf = await uploadPdfToGoogleDrive({
+            webhookUrl: effectiveDriveWebhook,
+            blob: entry.blob,
+            fileName: `${className}_${studentSlug}_${examId}_${entry.scope}_p${entry.pageOrder}_${idx + 1}.pdf`,
+            className,
+          });
+          imagesMeta[idx].url = uploadedPdf.url;
+          imagesMeta[idx].mimeType = 'application/pdf';
+          uploadedToDrive = true;
+        } catch (pdfDriveErr) {
+          console.warn('Google Drive PDF upload failed:', pdfDriveErr);
+        }
+      } else if (driveEnabled) {
+        // Other document attachments (e.g. .docx) if <= 2.4MB
+        try {
+          const b64 = await blobToBase64Payload(entry.blob, 3_200_000);
+          if (b64) {
+            const uploadedDoc = await uploadImageToGoogleDrive({
+              webhookUrl: effectiveDriveWebhook,
+              base64Data: b64,
+              mimeType: entry.blob.type || 'application/octet-stream',
+              fileName: `${className}_${studentSlug}_${examId}_${entry.name}`,
+              className,
+            });
+            imagesMeta[idx].url = `https://drive.google.com/uc?export=download&id=${uploadedDoc.fileId}`;
+            uploadedToDrive = true;
+          }
+        } catch (docDriveErr) {
+          console.warn('Google Drive document upload failed:', docDriveErr);
+        }
+      }
+
+      if (!uploadedToDrive && isImageEntry) {
+        const compressed = await compressImageBlobForPendingQueue(entry.blob);
+        if (compressed) {
+          pendingImagesToSave.push({
+            id: `pimg_${String(idx + 1).padStart(2, '0')}_${generateRandomHex(4)}`,
+            questionId: entry.scope,
+            pageOrder: entry.pageOrder,
+            mimeType: compressed.mimeType,
+            originalName: clampStr(entry.name || `trang_${idx + 1}.jpg`, 180),
+            base64Data: compressed.base64Data,
+          });
+        }
       }
     }
   }
 
-  const safeStudentNumericId = Number.isFinite(Number(studentData.numericId))
-    ? Math.max(1, Math.round(Number(studentData.numericId)))
-    : 1;
+  const safeStudentNumericId = Math.max(1, Math.round(matchedStudentNumericId || 1));
 
   const docPayload = {
     id: submissionId,
-    studentDocId: matchedStudentDoc.id,
+    studentDocId: clampStr(matchedStudentDocId, 64),
     studentId: safeStudentNumericId,
-    gradeLevel: normalizeGradeLevel(classData.gradeLevel, 7),
+    gradeLevel: classGradeLevel,
     className,
-    studentName: clampStr(studentData.fullName, 170),
-    examId: examSnap.id,
-    examTitle: clampStr(examData.title, 380),
+    studentName: clampStr(matchedStudentName, 170),
+    examId,
+    examTitle: clampStr(examTitle, 380),
     status: 'needs_teacher_review' as const,
     progressStep: 5,
     progressMessage: 'Đã nộp bài thành công, đang chờ giáo viên chấm điểm.',
@@ -905,45 +1422,71 @@ export async function submitStudentExamFirestore(
     updatedAt: serverTimestamp(),
   };
 
-  // Save the main submission document first so pendingImages writes can never hit batch limits
-  // or roll back a student's valid submission.
+  // Build plain JSON mirror for Google Drive (_submissions/{id}.json)
+  const driveMirrorPayload: Record<string, unknown> = {
+    ...docPayload,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    pendingFirestoreSync: true,
+  };
+
+  // 4. Mirror submission JSON to Google Drive first so work is safe even if Firestore quota resets later
+  if (driveEnabled) {
+    await mirrorSubmissionToDriveServer(driveMirrorPayload);
+  }
+
+  // 5. Save compact submission record to Firestore (gracefully tolerate quota errors if Drive already saved it)
+  let firestoreSaved = false;
   try {
     await setDoc(doc(db, 'submissions', submissionId), docPayload);
+    firestoreSaved = true;
   } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `submissions/${submissionId}`);
+    if (!driveEnabled || !isQuotaOrNetworkFirestoreError(err)) {
+      handleFirestoreError(err, OperationType.CREATE, `submissions/${submissionId}`);
+    }
+    console.warn('Firestore quota reached during submit; submission preserved on Google Drive:', submissionId);
   }
 
-  // Record deterministic lookup pointer so the student can view their graded paper from any device
-  const lookupId = buildSubmissionLookupId(className, safeStudentNumericId, examSnap.id);
-  try {
-    await setDoc(doc(db, 'submissionLookup', lookupId), {
-      id: lookupId,
-      submissionId,
-      className,
-      studentId: safeStudentNumericId,
-      examId: examSnap.id,
-      submittedAt: nowIso,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (lookupErr) {
-    console.warn('Could not update submissionLookup:', lookupErr);
-  }
+  invalidateAdminSubmissionsCache();
 
-  // Save temporary compressed photos sequentially until teacher confirms official scores
-  if (pendingImagesToSave.length > 0) {
-    for (const pImg of pendingImagesToSave) {
-      try {
-        await setDoc(doc(db, 'submissions', submissionId, 'pendingImages', pImg.id), {
-          id: pImg.id,
-          questionId: pImg.questionId,
-          pageOrder: pImg.pageOrder,
-          mimeType: pImg.mimeType,
-          originalName: clampStr(pImg.originalName || 'trang.jpg', 280),
-          base64Data: pImg.base64Data,
-          createdAt: serverTimestamp(),
-        });
-      } catch (imgErr) {
-        console.warn('Could not save pending image for auto-retry:', pImg.id, imgErr);
+  if (firestoreSaved) {
+    if (driveEnabled) {
+      void mirrorSubmissionToDriveServer({
+        ...driveMirrorPayload,
+        pendingFirestoreSync: false,
+      });
+    }
+
+    const lookupId = buildSubmissionLookupId(className, safeStudentNumericId, examId);
+    try {
+      await setDoc(doc(db, 'submissionLookup', lookupId), {
+        id: lookupId,
+        submissionId,
+        className,
+        studentId: safeStudentNumericId,
+        examId,
+        submittedAt: nowIso,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (lookupErr) {
+      console.warn('Could not update submissionLookup:', lookupErr);
+    }
+
+    if (pendingImagesToSave.length > 0) {
+      for (const pImg of pendingImagesToSave) {
+        try {
+          await setDoc(doc(db, 'submissions', submissionId, 'pendingImages', pImg.id), {
+            id: pImg.id,
+            questionId: pImg.questionId,
+            pageOrder: pImg.pageOrder,
+            mimeType: pImg.mimeType,
+            originalName: clampStr(pImg.originalName || 'trang.jpg', 280),
+            base64Data: pImg.base64Data,
+            createdAt: serverTimestamp(),
+          });
+        } catch (imgErr) {
+          console.warn('Could not save pending image for auto-retry:', pImg.id, imgErr);
+        }
       }
     }
   }
@@ -989,60 +1532,123 @@ export async function getPublicSubmissionLookupFirestore(
   const lookupId = buildSubmissionLookupId(cleanClass, safeSid, cleanExamId);
   try {
     const lookupSnap = await getDoc(doc(db, 'submissionLookup', lookupId));
-    if (!lookupSnap.exists()) {
-      return { found: false };
+    if (lookupSnap.exists()) {
+      const lookupData = lookupSnap.data() as {
+        submissionId?: string;
+        submittedAt?: string;
+      };
+      if (lookupData.submissionId) {
+        const subSnap = await getDoc(doc(db, 'submissions', lookupData.submissionId));
+        if (subSnap.exists()) {
+          const subData = subSnap.data() as FirestoreSubmissionDoc;
+          return {
+            found: true,
+            submissionId: subData.id,
+            status: subData.status,
+            submittedAt: subData.submittedAt,
+            confirmedAt: subData.confirmedAt ?? null,
+            officialTotal: subData.officialScores?.total ?? null,
+            aiTotal: subData.aiScores?.total ?? null,
+          };
+        }
+      }
     }
-    const lookupData = lookupSnap.data() as {
-      submissionId?: string;
-      submittedAt?: string;
-    };
-    if (!lookupData.submissionId) {
-      return { found: false };
-    }
-    const subSnap = await getDoc(doc(db, 'submissions', lookupData.submissionId));
-    if (!subSnap.exists()) {
-      return { found: false };
-    }
-    const subData = subSnap.data() as FirestoreSubmissionDoc;
-    return {
-      found: true,
-      submissionId: subData.id,
-      status: subData.status,
-      submittedAt: subData.submittedAt,
-      confirmedAt: subData.confirmedAt ?? null,
-      officialTotal: subData.officialScores?.total ?? null,
-      aiTotal: subData.aiScores?.total ?? null,
-    };
   } catch {
-    return { found: false };
+    // Fallback to Drive submissions mirror below
   }
+
+  // Fallback: check Google Drive / server memory mirror
+  try {
+    const { submissions } = await listDriveSubmissionsFromServer();
+    const matched = submissions
+      .map((s) => s as unknown as FirestoreSubmissionDoc)
+      .filter(
+        (s) =>
+          normalizeClassCode(s.className) === cleanClass &&
+          Number(s.studentId) === safeSid &&
+          s.examId === cleanExamId
+      )
+      .sort((a, b) => (b.submittedAt || '').localeCompare(a.submittedAt || ''))[0];
+    if (matched) {
+      return {
+        found: true,
+        submissionId: matched.id,
+        status: matched.status,
+        submittedAt: matched.submittedAt,
+        confirmedAt: matched.confirmedAt ?? null,
+        officialTotal: matched.officialScores?.total ?? null,
+        aiTotal: matched.aiScores?.total ?? null,
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return { found: false };
 }
 
 export async function getPublicSubmissionFirestore(
   submissionId: string
 ): Promise<{ submission: SubmissionDetail }> {
+  const driveCfg = loadLocalDriveConfig();
+  let subData: FirestoreSubmissionDoc | null = null;
+  let driveMirror: (FirestoreSubmissionDoc & { packagedPdfUrl?: string; pendingFirestoreSync?: boolean }) | null = null;
+
   try {
     const snap = await getDoc(doc(db, 'submissions', submissionId));
-    if (!snap.exists()) {
-      throw new Error('Không tìm thấy bài nộp này.');
+    if (snap.exists()) {
+      subData = snap.data() as FirestoreSubmissionDoc;
     }
-    const subData = snap.data() as FirestoreSubmissionDoc;
-    let examFullText: string | undefined;
-    if (subData.examId) {
+  } catch (err) {
+    if (!isQuotaOrNetworkFirestoreError(err)) {
+      handleFirestoreError(err, OperationType.GET, `submissions/${submissionId}`);
+    }
+  }
+
+  if (!subData) {
+    const rawDrive = await fetchDriveSubmissionById(submissionId);
+    if (rawDrive) {
+      driveMirror = rawDrive as unknown as FirestoreSubmissionDoc & {
+        packagedPdfUrl?: string;
+        pendingFirestoreSync?: boolean;
+      };
+      subData = driveMirror;
+    }
+  }
+
+  if (!subData) {
+    throw new Error('Không tìm thấy bài nộp này.');
+  }
+
+  let examFullText: string | undefined;
+  if (subData.examId) {
+    const cachedCatalog = readLocalPublicCatalogCache(true);
+    const cachedExam = cachedCatalog?.exams?.find((e) => e.id === subData!.examId);
+    if (cachedExam?.fullText) {
+      examFullText = cachedExam.fullText;
+    } else {
       try {
         const examSnap = await getDoc(doc(db, 'exams', subData.examId));
         if (examSnap.exists()) {
           examFullText = (examSnap.data() as FirestoreExamDoc).fullText || undefined;
         }
       } catch {
-        // Non-fatal: student result view falls back to typedAnswers question numbering
+        // Non-fatal: student result view falls back cleanly
       }
     }
-    return { submission: mapSubmissionDetail(subData, { examFullText }) };
-  } catch (err) {
-    if (err instanceof Error && err.message.includes('Không tìm thấy')) throw err;
-    handleFirestoreError(err, OperationType.GET, `submissions/${submissionId}`);
   }
+
+  const hydratedImages = hydrateSubmissionAttachments(
+    Array.isArray(subData.images) ? subData.images : [],
+    driveCfg.webhookUrl
+  );
+
+  return {
+    submission: mapSubmissionDetail(subData, {
+      examFullText,
+      hydratedImages,
+      pendingFirestoreSync: Boolean(driveMirror?.pendingFirestoreSync),
+    }),
+  };
 }
 
 // ============================================================================
@@ -1091,15 +1697,78 @@ async function fetchAllAdminExams(): Promise<TeacherExam[]> {
     });
 }
 
+const ADMIN_SUBMISSIONS_CACHE_TTL_MS = 20_000;
+let adminSubmissionsMemCache: { ts: number; data: FirestoreSubmissionDoc[] } | null = null;
+
+export function invalidateAdminSubmissionsCache(): void {
+  adminSubmissionsMemCache = null;
+}
+
+function mergeSubmissionListsPreferBetter(
+  primary: FirestoreSubmissionDoc[],
+  secondary: Array<Record<string, unknown>>
+): FirestoreSubmissionDoc[] {
+  const byId = new Map<string, FirestoreSubmissionDoc>();
+  for (const s of primary) {
+    if (s && s.id) byId.set(s.id, s);
+  }
+  for (const raw of secondary) {
+    const d = raw as unknown as FirestoreSubmissionDoc & { pendingFirestoreSync?: boolean };
+    if (!d || !d.id) continue;
+    const existing = byId.get(d.id);
+    if (!existing) {
+      byId.set(d.id, d);
+      continue;
+    }
+    const existingConfirmed = existing.status === 'confirmed';
+    const driveConfirmed = d.status === 'confirmed';
+    if (d.pendingFirestoreSync && driveConfirmed && !existingConfirmed) {
+      byId.set(d.id, d);
+    } else if (
+      d.pendingFirestoreSync &&
+      String(d.updatedAt || d.confirmedAt || '') > String(existing.updatedAt || existing.confirmedAt || '')
+    ) {
+      byId.set(d.id, d);
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) =>
+    (b.submittedAt || '').localeCompare(a.submittedAt || '')
+  );
+}
+
 async function fetchAllAdminSubmissions(): Promise<FirestoreSubmissionDoc[]> {
+  const now = Date.now();
+  if (adminSubmissionsMemCache && now - adminSubmissionsMemCache.ts < ADMIN_SUBMISSIONS_CACHE_TTL_MS) {
+    return adminSubmissionsMemCache.data;
+  }
+
+  let firestoreList: FirestoreSubmissionDoc[] = [];
+  let firestoreFailed = false;
   try {
     const snap = await getDocs(query(collection(db, 'submissions'), limit(500)));
-    return snap.docs
-      .map((s) => s.data() as FirestoreSubmissionDoc)
-      .sort((a, b) => (b.submittedAt || '').localeCompare(a.submittedAt || ''));
+    firestoreList = snap.docs.map((s) => s.data() as FirestoreSubmissionDoc);
   } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, 'submissions');
+    if (!isQuotaOrNetworkFirestoreError(err)) {
+      handleFirestoreError(err, OperationType.LIST, 'submissions');
+    }
+    firestoreFailed = true;
   }
+
+  let driveList: Array<Record<string, unknown>> = [];
+  try {
+    const res = await listDriveSubmissionsFromServer();
+    driveList = res.submissions || [];
+  } catch {
+    driveList = [];
+  }
+
+  if (firestoreFailed && driveList.length === 0) {
+    throw new Error('Không thể tải danh sách bài nộp từ Firestore hoặc Google Drive.');
+  }
+
+  const merged = mergeSubmissionListsPreferBetter(firestoreList, driveList);
+  adminSubmissionsMemCache = { ts: now, data: merged };
+  return merged;
 }
 
 async function buildIntegrityReportFirestore(): Promise<IntegrityReport> {
@@ -1295,6 +1964,8 @@ export async function createClassFirestore(
     handleFirestoreError(err, OperationType.WRITE, `classes/${name}`);
   }
 
+  invalidatePublicStatusCache();
+  void publishPublicCatalogSnapshotFirestore();
   await writeAuditLog('teacher', getCurrentTeacherLabel(), 'class_created', 'class', name, {
     gradeLevel,
   });
@@ -1346,6 +2017,9 @@ export async function deleteClassFirestore(className: string): Promise<{ ok: boo
     handleFirestoreError(err, OperationType.DELETE, `classes/${cleanClass}`);
   }
 
+  invalidatePublicStatusCache();
+  invalidateAdminSubmissionsCache();
+  void publishPublicCatalogSnapshotFirestore();
   await writeAuditLog('teacher', getCurrentTeacherLabel(), 'class_deleted', 'class', cleanClass);
   return { ok: true };
 }
@@ -1437,6 +2111,8 @@ export async function importStudentsExcelFirestore(
     handleFirestoreError(err, OperationType.WRITE, `classes/${cleanClass}`);
   }
 
+  invalidatePublicStatusCache();
+  void publishPublicCatalogSnapshotFirestore();
   await writeAuditLog('teacher', getCurrentTeacherLabel(), 'students_imported_excel', 'class', cleanClass, {
     importedCount: parsed.students.length,
     filename: parsed.sourceFilename,
@@ -1493,6 +2169,8 @@ export async function addStudentFirestore(
     handleFirestoreError(err, OperationType.CREATE, `students/${stuDocId}`);
   }
 
+  invalidatePublicStatusCache();
+  void publishPublicCatalogSnapshotFirestore();
   return {
     student: {
       id: numericId,
@@ -1519,6 +2197,8 @@ export async function updateStudentFirestore(
       orderIndex: Math.max(1, Math.min(200, Number(body.orderIndex ?? current.orderIndex) || 1)),
       updatedAt: serverTimestamp(),
     });
+    invalidatePublicStatusCache();
+    void publishPublicCatalogSnapshotFirestore();
     return { ok: true };
   } catch (err) {
     if (err instanceof Error && err.message.includes('Không tìm thấy')) throw err;
@@ -1547,6 +2227,8 @@ export async function deleteStudentFirestore(studentNumericId: number): Promise<
       });
     }
     await batch.commit();
+    invalidatePublicStatusCache();
+    void publishPublicCatalogSnapshotFirestore();
     return { ok: true };
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `students/${studentNumericId}`);
@@ -1714,6 +2396,8 @@ export async function importExamsDocxFirestore(formData: FormData): Promise<{
     importWarnings: parsed.warnings || [],
   });
 
+  invalidatePublicStatusCache();
+  void publishPublicCatalogSnapshotFirestore();
   await writeAuditLog('teacher', getCurrentTeacherLabel(), 'exams_imported_docx', 'grade', String(gradeLevel), {
     extractedCount: parsed.exams.length,
     rubricsCount,
@@ -1843,6 +2527,8 @@ export async function saveManualExamFirestore(body: {
     handleFirestoreError(err, OperationType.WRITE, `exams/${examId}`);
   }
 
+  invalidatePublicStatusCache();
+  void publishPublicCatalogSnapshotFirestore();
   await writeAuditLog('teacher', getCurrentTeacherLabel(), 'exam_saved_manual', 'exam', examId, {
     gradeLevel,
     examNumber,
@@ -1860,6 +2546,8 @@ export async function deleteExamFirestore(examId: string): Promise<{ ok: boolean
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `exams/${examId}`);
   }
+  invalidatePublicStatusCache();
+  void publishPublicCatalogSnapshotFirestore();
   await writeAuditLog('teacher', getCurrentTeacherLabel(), 'exam_deleted', 'exam', examId);
   return { ok: true };
 }
@@ -1879,6 +2567,8 @@ export async function confirmIntegrityFirestore(
     confirmedBy: active ? getCurrentTeacherLabel() : null,
   });
 
+  invalidatePublicStatusCache();
+  void publishPublicCatalogSnapshotFirestore();
   await writeAuditLog(
     'teacher',
     getCurrentTeacherLabel(),
@@ -1888,15 +2578,44 @@ export async function confirmIntegrityFirestore(
 }
 
 export async function listSubmissionsAdminFirestore(params: URLSearchParams) {
-  const all = await fetchAllAdminSubmissions();
   const className = params.get('className') || '';
   const examId = params.get('examId') || '';
   const status = params.get('status') || '';
   const search = (params.get('search') || '').trim().toLowerCase();
   const date = params.get('date') || '';
 
-  const filtered = all.filter((s) => {
-    if (className && s.className !== className) return false;
+  let sourceList: FirestoreSubmissionDoc[];
+  const now = Date.now();
+  const hasWarmCache =
+    adminSubmissionsMemCache && now - adminSubmissionsMemCache.ts < ADMIN_SUBMISSIONS_CACHE_TTL_MS;
+
+  if (!hasWarmCache && (className || examId)) {
+    // Targeted Firestore query reduces read quota when filtering by class or exam
+    let firestoreSlice: FirestoreSubmissionDoc[] = [];
+    try {
+      const filters = [];
+      if (className) filters.push(where('className', '==', normalizeClassCode(className)));
+      if (examId) filters.push(where('examId', '==', examId));
+      const snap = await getDocs(query(collection(db, 'submissions'), ...filters, limit(250)));
+      firestoreSlice = snap.docs.map((s) => s.data() as FirestoreSubmissionDoc);
+    } catch {
+      firestoreSlice = await fetchAllAdminSubmissions();
+    }
+    let driveList: Array<Record<string, unknown>> = [];
+    try {
+      const driveRes = await listDriveSubmissionsFromServer();
+      driveList = driveRes.submissions || [];
+    } catch {
+      driveList = [];
+    }
+    sourceList = mergeSubmissionListsPreferBetter(firestoreSlice, driveList);
+  } else {
+    sourceList = await fetchAllAdminSubmissions();
+  }
+
+  const cleanClassFilter = className ? normalizeClassCode(className) : '';
+  const filtered = sourceList.filter((s) => {
+    if (cleanClassFilter && normalizeClassCode(s.className) !== cleanClassFilter) return false;
     if (examId && s.examId !== examId) return false;
     if (status === 'ungraded') {
       if (s.status === 'confirmed') return false;
@@ -1950,14 +2669,45 @@ export async function listSubmissionsAdminFirestore(params: URLSearchParams) {
 export async function getSubmissionDetailAdminFirestore(
   submissionId: string
 ): Promise<{ submission: SubmissionDetail; history: GradeHistoryEntry[] }> {
-  let subDoc: FirestoreSubmissionDoc;
-  try {
-    const snap = await getDoc(doc(db, 'submissions', submissionId));
-    if (!snap.exists()) throw new Error('Không tìm thấy bài làm.');
-    subDoc = snap.data() as FirestoreSubmissionDoc;
-  } catch (err) {
-    if (err instanceof Error && err.message.includes('Không tìm thấy')) throw err;
-    handleFirestoreError(err, OperationType.GET, `submissions/${submissionId}`);
+  const driveCfg = loadLocalDriveConfig();
+  let subDoc: FirestoreSubmissionDoc | null = null;
+  let driveMirror:
+    | (FirestoreSubmissionDoc & {
+        packagedPdfUrl?: string | null;
+        pendingFirestoreSync?: boolean;
+      })
+    | null = null;
+
+  const [firestoreAttempt, driveAttempt] = await Promise.all([
+    getDoc(doc(db, 'submissions', submissionId))
+      .then((snap) => (snap.exists() ? (snap.data() as FirestoreSubmissionDoc) : null))
+      .catch((err) => {
+        if (!isQuotaOrNetworkFirestoreError(err)) {
+          handleFirestoreError(err, OperationType.GET, `submissions/${submissionId}`);
+        }
+        return null;
+      }),
+    fetchDriveSubmissionById(submissionId).catch(() => null),
+  ]);
+
+  if (driveAttempt) {
+    driveMirror = driveAttempt as unknown as FirestoreSubmissionDoc & {
+      packagedPdfUrl?: string | null;
+      pendingFirestoreSync?: boolean;
+    };
+  }
+
+  if (firestoreAttempt && driveMirror?.pendingFirestoreSync) {
+    subDoc =
+      driveMirror.status === 'confirmed' && firestoreAttempt.status !== 'confirmed'
+        ? driveMirror
+        : firestoreAttempt;
+  } else {
+    subDoc = firestoreAttempt || driveMirror;
+  }
+
+  if (!subDoc) {
+    throw new Error('Không tìm thấy bài làm.');
   }
 
   let teacherPrivateNote = '';
@@ -1968,28 +2718,36 @@ export async function getSubmissionDetailAdminFirestore(
 
   try {
     const [noteSnap, rubricSnap, examSnap, pendingImgSnap, histSnap] = await Promise.all([
-      getDoc(doc(db, 'submissions', submissionId, 'private', 'teacher')),
-      getDoc(doc(db, 'examRubrics', subDoc.examId)),
-      getDoc(doc(db, 'exams', subDoc.examId)),
-      getDocs(query(collection(db, 'submissions', submissionId, 'pendingImages'), limit(25))),
+      getDoc(doc(db, 'submissions', submissionId, 'private', 'teacher')).catch(() => null),
+      getDoc(doc(db, 'examRubrics', subDoc.examId)).catch(() => null),
+      getDoc(doc(db, 'exams', subDoc.examId)).catch(() => null),
+      getDocs(query(collection(db, 'submissions', submissionId, 'pendingImages'), limit(25))).catch(
+        () => null
+      ),
       getDocs(
         query(collection(db, 'gradeHistory'), where('submissionId', '==', submissionId), limit(50))
-      ),
+      ).catch(() => null),
     ]);
 
-    if (noteSnap.exists()) {
+    if (noteSnap?.exists()) {
       teacherPrivateNote = String(noteSnap.data()?.teacherPrivateNote || '');
     }
-    if (rubricSnap.exists()) {
+    if (rubricSnap?.exists()) {
       rubricText = String((rubricSnap.data() as FirestoreRubricDoc).rubricText || '');
     }
-    if (examSnap.exists()) {
+    if (examSnap?.exists()) {
       examFullText = String((examSnap.data() as FirestoreExamDoc).fullText || '');
+    } else {
+      const cachedCatalog = readLocalPublicCatalogCache(true);
+      const cachedExam = cachedCatalog?.exams?.find((e) => e.id === subDoc!.examId);
+      if (cachedExam?.fullText) examFullText = cachedExam.fullText;
     }
 
-    const pendingImgs = pendingImgSnap.docs
-      .map((d) => d.data() as PendingImageDoc)
-      .sort((a, b) => (a.pageOrder || 1) - (b.pageOrder || 1));
+    const pendingImgs = pendingImgSnap
+      ? pendingImgSnap.docs
+          .map((d) => d.data() as PendingImageDoc)
+          .sort((a, b) => (a.pageOrder || 1) - (b.pageOrder || 1))
+      : [];
 
     if (pendingImgs.length > 0) {
       const usedPendingIds = new Set<string>();
@@ -2026,25 +2784,37 @@ export async function getSubmissionDetailAdminFirestore(
       }
     }
 
-    history = histSnap.docs
-      .map((h) => {
-        const d = h.data();
-        return {
-          id: Number(d.numericId) || 1,
-          submissionId: String(d.submissionId || submissionId),
-          action: String(d.action || 'confirmed'),
-          aiTotal: d.aiTotal ?? null,
-          previousOfficialTotal: d.previousOfficialTotal ?? null,
-          newOfficialTotal: d.newOfficialTotal ?? null,
-          actor: String(d.actor || ''),
-          reason: d.reason ?? null,
-          createdAt: timestampToIso(d.createdAt),
-        };
-      })
-      .sort((a, b) => b.id - a.id);
+    if (histSnap) {
+      history = histSnap.docs
+        .map((h) => {
+          const d = h.data();
+          return {
+            id: Number(d.numericId) || 1,
+            submissionId: String(d.submissionId || submissionId),
+            action: String(d.action || 'confirmed'),
+            aiTotal: d.aiTotal ?? null,
+            previousOfficialTotal: d.previousOfficialTotal ?? null,
+            newOfficialTotal: d.newOfficialTotal ?? null,
+            actor: String(d.actor || ''),
+            reason: d.reason ?? null,
+            createdAt: timestampToIso(d.createdAt),
+          };
+        })
+        .sort((a, b) => b.id - a.id);
+    }
   } catch (err) {
-    handleFirestoreError(err, OperationType.GET, `submissions/${submissionId}/private/teacher`);
+    if (!isQuotaOrNetworkFirestoreError(err)) {
+      handleFirestoreError(err, OperationType.GET, `submissions/${submissionId}/private/teacher`);
+    }
   }
+
+  hydratedImages = hydrateSubmissionAttachments(hydratedImages, driveCfg.webhookUrl);
+
+  const rawPackagedUrl = driveMirror?.packagedPdfUrl || null;
+  const proxiedPackagedPdfUrl =
+    rawPackagedUrl && extractGoogleDriveFileId(rawPackagedUrl)
+      ? toProxiedDriveFileUrl(rawPackagedUrl, driveCfg.webhookUrl)
+      : rawPackagedUrl;
 
   return {
     submission: mapSubmissionDetail(subDoc, {
@@ -2052,6 +2822,8 @@ export async function getSubmissionDetailAdminFirestore(
       rubricText,
       examFullText,
       hydratedImages,
+      packagedPdfUrl: proxiedPackagedPdfUrl,
+      pendingFirestoreSync: Boolean(driveMirror?.pendingFirestoreSync || !firestoreAttempt),
     }),
     history,
   };
@@ -2068,11 +2840,31 @@ export async function confirmSubmissionAdminFirestore(
     adjustmentReason?: string | null;
     ocrWarnings?: string[];
   }
-): Promise<{ ok: boolean }> {
+): Promise<{ ok: boolean; pendingFirestoreSync?: boolean }> {
   const subRef = doc(db, 'submissions', submissionId);
-  const subSnap = await getDoc(subRef);
-  if (!subSnap.exists()) throw new Error('Không tìm thấy bài nộp.');
-  const current = subSnap.data() as FirestoreSubmissionDoc;
+  let current: FirestoreSubmissionDoc | null = null;
+  let existsInFirestore = false;
+
+  try {
+    const subSnap = await getDoc(subRef);
+    if (subSnap.exists()) {
+      current = subSnap.data() as FirestoreSubmissionDoc;
+      existsInFirestore = true;
+    }
+  } catch (err) {
+    if (!isQuotaOrNetworkFirestoreError(err)) {
+      handleFirestoreError(err, OperationType.GET, `submissions/${submissionId}`);
+    }
+  }
+
+  if (!current) {
+    const fromDrive = await fetchDriveSubmissionById(submissionId);
+    if (fromDrive) {
+      current = fromDrive as unknown as FirestoreSubmissionDoc;
+    }
+  }
+
+  if (!current) throw new Error('Không tìm thấy bài nộp.');
 
   const prevOfficial = current.officialScores?.total ?? null;
   const incomingOcrWarnings = Array.isArray(body.ocrWarnings)
@@ -2130,7 +2922,10 @@ export async function confirmSubmissionAdminFirestore(
         examTitle: current.examTitle,
       },
       ocr: {
-        status: resolvedWarnings.length > 0 ? 'warning' : baseResult?.ocr?.status || current.ocrResult?.status || 'ok',
+        status:
+          resolvedWarnings.length > 0
+            ? 'warning'
+            : baseResult?.ocr?.status || current.ocrResult?.status || 'ok',
         warnings: resolvedWarnings,
         needsTeacherImageCheck:
           resolvedWarnings.length > 0 ||
@@ -2155,7 +2950,7 @@ export async function confirmSubmissionAdminFirestore(
 
   const histId = `gh_${Date.now()}_${generateRandomHex(4)}`;
   const noteRef = doc(db, 'submissions', submissionId, 'private', 'teacher');
-  const noteSnap = await getDoc(noteRef);
+  const noteSnap = existsInFirestore ? await getDoc(noteRef).catch(() => null) : null;
 
   const nextOcrResult =
     incomingOcrWarnings !== null
@@ -2171,22 +2966,42 @@ export async function confirmSubmissionAdminFirestore(
         }
       : current.ocrResult;
 
+  const driveMirrorConfirmed: Record<string, unknown> = {
+    ...current,
+    status: 'confirmed',
+    teacherAdjustedResult,
+    ...(nextOcrResult !== undefined ? { ocrResult: nextOcrResult } : {}),
+    officialScores,
+    confirmedBy: actor,
+    confirmedAt: nowIso,
+    adjustmentReason: reason,
+    aiRetryPending: false,
+    nextAiRetryAt: null,
+    updatedAt: nowIso,
+    pendingFirestoreSync: true,
+  };
+
+  let firestoreConfirmed = false;
   try {
     const batch = writeBatch(db);
-    batch.update(subRef, {
-      status: 'confirmed',
-      teacherAdjustedResult,
-      ...(incomingOcrWarnings !== null ? { ocrResult: nextOcrResult } : {}),
-      officialScores,
-      confirmedBy: actor,
-      confirmedAt: nowIso,
-      adjustmentReason: reason,
-      aiRetryPending: false,
-      nextAiRetryAt: null,
-      updatedAt: serverTimestamp(),
-    });
+    if (existsInFirestore) {
+      batch.update(subRef, {
+        status: 'confirmed',
+        teacherAdjustedResult,
+        ...(incomingOcrWarnings !== null ? { ocrResult: nextOcrResult } : {}),
+        officialScores,
+        confirmedBy: actor,
+        confirmedAt: nowIso,
+        adjustmentReason: reason,
+        aiRetryPending: false,
+        nextAiRetryAt: null,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(subRef, buildFirestoreSubmissionCreatePayload(driveMirrorConfirmed, nowIso));
+    }
 
-    if (noteSnap.exists()) {
+    if (noteSnap?.exists()) {
       batch.update(noteRef, {
         teacherPrivateNote: privateNote,
         updatedAt: serverTimestamp(),
@@ -2226,16 +3041,29 @@ export async function confirmSubmissionAdminFirestore(
     });
 
     await batch.commit();
+    firestoreConfirmed = true;
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `submissions/${submissionId}`);
+    if (!isQuotaOrNetworkFirestoreError(err)) {
+      handleFirestoreError(err, OperationType.UPDATE, `submissions/${submissionId}`);
+    }
+    console.warn('Firestore quota reached while confirming grade; saving to Drive mirror:', submissionId);
   }
 
-  await writeAuditLog('teacher', actor, 'submission_confirmed', 'submission', submissionId, {
-    officialTotal: officialScores.total,
-    keptPendingImages: Number(current.pendingImageCount) || 0,
+  // Mirror confirmed grade to Google Drive so scores are always safe and retrievable
+  await mirrorSubmissionToDriveServer({
+    ...driveMirrorConfirmed,
+    pendingFirestoreSync: !firestoreConfirmed,
   });
 
-  return { ok: true };
+  invalidateAdminSubmissionsCache();
+  if (firestoreConfirmed) {
+    await writeAuditLog('teacher', actor, 'submission_confirmed', 'submission', submissionId, {
+      officialTotal: officialScores.total,
+      keptPendingImages: Number(current.pendingImageCount) || 0,
+    });
+  }
+
+  return { ok: true, pendingFirestoreSync: !firestoreConfirmed };
 }
 
 export interface ExamImageStorageSummary {
@@ -2268,13 +3096,14 @@ function isOlderThanDays(submittedAtIso: string | undefined, createdAtTs: unknow
 
 export async function getExamImageStorageStatsFirestore(): Promise<ExamImageStorageSummary[]> {
   try {
-    const snap = await getDocs(
-      query(collection(db, 'submissions'), where('pendingImageCount', '>', 0), limit(500))
-    );
+    const subs = await fetchAllAdminSubmissions();
     const byExam = new Map<string, ExamImageStorageSummary>();
-    for (const d of snap.docs) {
-      const s = d.data() as FirestoreSubmissionDoc;
-      const imgCount = Number(s.pendingImageCount) || 0;
+    for (const s of subs) {
+      const pendingCount = Number(s.pendingImageCount) || 0;
+      const driveCount = Array.isArray(s.images)
+        ? s.images.filter((i) => Boolean(extractGoogleDriveFileId(i.url))).length
+        : 0;
+      const imgCount = pendingCount + driveCount;
       if (imgCount <= 0) continue;
       const existing = byExam.get(s.examId) || {
         examId: s.examId,
@@ -2379,6 +3208,7 @@ export async function autoPurgeExpiredPendingImagesFirestore(
   }
 
   if (clearedSubmissions > 0) {
+    invalidateAdminSubmissionsCache();
     await writeAuditLog(
       'system',
       getCurrentTeacherLabel(),
@@ -2416,6 +3246,9 @@ export async function purgeExamPendingImagesAdminFirestore(
     handleFirestoreError(err, OperationType.LIST, 'submissions');
   }
 
+  const driveCfg = loadLocalDriveConfig();
+  const driveFileIdsToDelete: string[] = [];
+
   let clearedSubmissions = 0;
   let clearedImages = 0;
   let batch = writeBatch(db);
@@ -2433,7 +3266,11 @@ export async function purgeExamPendingImagesAdminFirestore(
       const pendingSnap = await getDocs(
         query(collection(db, 'submissions', item.id, 'pendingImages'), limit(30))
       );
-      if (pendingSnap.empty && (Number(item.data.pendingImageCount) || 0) === 0) {
+      const itemDriveIds = (item.data.images || [])
+        .map((img) => extractGoogleDriveFileId(img.url))
+        .filter((fid): fid is string => Boolean(fid));
+
+      if (pendingSnap.empty && (Number(item.data.pendingImageCount) || 0) === 0 && itemDriveIds.length === 0) {
         continue;
       }
 
@@ -2444,8 +3281,16 @@ export async function purgeExamPendingImagesAdminFirestore(
         if (opsInBatch >= 420) await flushBatch();
       }
 
+      driveFileIdsToDelete.push(...itemDriveIds);
+      clearedImages += itemDriveIds.length;
+
+      const cleanedImages = (item.data.images || []).map((img) =>
+        extractGoogleDriveFileId(img.url) ? { ...img, url: '' } : img
+      );
+
       batch.update(doc(db, 'submissions', item.id), {
         pendingImageCount: 0,
+        images: cleanedImages,
         updatedAt: serverTimestamp(),
       });
       opsInBatch += 1;
@@ -2458,9 +3303,17 @@ export async function purgeExamPendingImagesAdminFirestore(
     handleFirestoreError(err, OperationType.DELETE, `submissions/exam/${cleanExamId}/pendingImages`);
   }
 
+  if (driveFileIdsToDelete.length > 0 && isValidGoogleDriveWebhookUrl(driveCfg.webhookUrl)) {
+    for (let i = 0; i < driveFileIdsToDelete.length; i += 50) {
+      await deleteDriveFilesViaWebhook(driveCfg.webhookUrl, driveFileIdsToDelete.slice(i, i + 50));
+    }
+  }
+
+  invalidateAdminSubmissionsCache();
   await writeAuditLog('teacher', getCurrentTeacherLabel(), 'exam_images_purged', 'exam', cleanExamId, {
     clearedSubmissions,
     clearedImages,
+    driveDeletedCount: driveFileIdsToDelete.length,
   });
 
   return { ok: true, clearedSubmissions, clearedImages };
@@ -2613,6 +3466,7 @@ export async function regradeSubmissionAdminFirestore(
     handleFirestoreError(err, OperationType.UPDATE, `submissions/${submissionId}`);
   }
 
+  invalidateAdminSubmissionsCache();
   await writeAuditLog(
     'teacher',
     getCurrentTeacherLabel(),
@@ -2628,6 +3482,7 @@ export async function regradeSubmissionAdminFirestore(
 }
 
 export async function deleteSubmissionAdminFirestore(submissionId: string): Promise<{ ok: boolean }> {
+  let driveIdsToDelete: string[] = [];
   try {
     const subRef = doc(db, 'submissions', submissionId);
     const [subSnap, pendingSnap] = await Promise.all([
@@ -2637,6 +3492,9 @@ export async function deleteSubmissionAdminFirestore(submissionId: string): Prom
     let matchingLookupRef: ReturnType<typeof doc> | null = null;
     if (subSnap.exists()) {
       const subData = subSnap.data() as FirestoreSubmissionDoc;
+      driveIdsToDelete = (subData.images || [])
+        .map((img) => extractGoogleDriveFileId(img.url))
+        .filter((fid): fid is string => Boolean(fid));
       const lookupId = buildSubmissionLookupId(subData.className, subData.studentId, subData.examId);
       const lRef = doc(db, 'submissionLookup', lookupId);
       const lSnap = await getDoc(lRef);
@@ -2657,6 +3515,13 @@ export async function deleteSubmissionAdminFirestore(submissionId: string): Prom
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `submissions/${submissionId}`);
   }
+  if (driveIdsToDelete.length > 0) {
+    const cfg = loadLocalDriveConfig();
+    if (isValidGoogleDriveWebhookUrl(cfg.webhookUrl)) {
+      void deleteDriveFilesViaWebhook(cfg.webhookUrl, driveIdsToDelete).catch(() => undefined);
+    }
+  }
+  invalidateAdminSubmissionsCache();
   await writeAuditLog('teacher', getCurrentTeacherLabel(), 'submission_deleted', 'submission', submissionId);
   return { ok: true };
 }
@@ -2742,24 +3607,71 @@ function toDisplayStatus(
   return 'Đang chấm';
 }
 
+async function fetchSubmissionsForClassScope(
+  cleanClass: string,
+  examId?: string
+): Promise<FirestoreSubmissionDoc[]> {
+  if (
+    adminSubmissionsMemCache &&
+    Date.now() - adminSubmissionsMemCache.ts < ADMIN_SUBMISSIONS_CACHE_TTL_MS
+  ) {
+    return adminSubmissionsMemCache.data.filter(
+      (s) =>
+        normalizeClassCode(s.className) === cleanClass &&
+        (!examId || s.examId === examId)
+    );
+  }
+
+  let firestoreList: FirestoreSubmissionDoc[] = [];
+  try {
+    const constraints = [where('className', '==', cleanClass)];
+    if (examId) constraints.push(where('examId', '==', examId));
+    const snap = await getDocs(query(collection(db, 'submissions'), ...constraints, limit(250)));
+    firestoreList = snap.docs.map((s) => s.data() as FirestoreSubmissionDoc);
+  } catch {
+    firestoreList = [];
+  }
+
+  let driveList: Array<Record<string, unknown>> = [];
+  try {
+    const res = await listDriveSubmissionsFromServer();
+    driveList = (res.submissions || []).filter((raw) => {
+      const r = raw as { className?: string; examId?: string };
+      return (
+        normalizeClassCode(String(r.className || '')) === cleanClass &&
+        (!examId || String(r.examId || '') === examId)
+      );
+    });
+  } catch {
+    driveList = [];
+  }
+
+  return mergeSubmissionListsPreferBetter(firestoreList, driveList);
+}
+
 export async function getClassExamGradebookFirestore(
   className: string,
   examId: string
 ): Promise<{ rows: GradebookRow[]; stats: ClassExamStats }> {
   const cleanClass = normalizeClassCode(className);
-  const [{ students }, allSubs] = await Promise.all([
+  const [{ students }, subsForClassExam] = await Promise.all([
     getPublicStudentsByClassFirestore(cleanClass),
-    fetchAllAdminSubmissions(),
+    fetchSubmissionsForClassScope(cleanClass, examId),
   ]);
 
-  const subsForClassExam = allSubs.filter(
-    (s) => s.className === cleanClass && s.examId === examId
-  );
-
-  // Pick latest submission per student
+  // Pick confirmed first, then latest submission per student
   const latestByStudent = new Map<number, FirestoreSubmissionDoc>();
   for (const s of subsForClassExam) {
-    if (!latestByStudent.has(s.studentId)) {
+    const prev = latestByStudent.get(s.studentId);
+    if (!prev) {
+      latestByStudent.set(s.studentId, s);
+      continue;
+    }
+    const sConfirmed = s.status === 'confirmed';
+    const prevConfirmed = prev.status === 'confirmed';
+    if (sConfirmed && !prevConfirmed) {
+      latestByStudent.set(s.studentId, s);
+    } else if (sConfirmed === prevConfirmed && (s.submittedAt || '') > (prev.submittedAt || '')) {
       latestByStudent.set(s.studentId, s);
     }
   }
@@ -2813,11 +3725,11 @@ export async function getClassSummaryGradebookFirestore(className: string): Prom
   rows: SummaryGradebookRow[];
 }> {
   const cleanClass = normalizeClassCode(className);
-  const [classes, allExams, { students }, allSubs] = await Promise.all([
+  const [classes, allExams, { students }, classSubs] = await Promise.all([
     fetchAllAdminClasses(),
     fetchAllAdminExams(),
     getPublicStudentsByClassFirestore(cleanClass),
-    fetchAllAdminSubmissions(),
+    fetchSubmissionsForClassScope(cleanClass),
   ]);
 
   const cls = classes.find((c) => c.name === cleanClass);
@@ -2826,11 +3738,21 @@ export async function getClassSummaryGradebookFirestore(className: string): Prom
     .filter((e) => e.gradeLevel === gradeLevel)
     .sort((a, b) => a.examNumber - b.examNumber);
 
-  const classSubs = allSubs.filter((s) => s.className === cleanClass);
   const latestMap = new Map<string, FirestoreSubmissionDoc>();
   for (const s of classSubs) {
     const key = `${s.studentId}__${s.examId}`;
-    if (!latestMap.has(key)) latestMap.set(key, s);
+    const prev = latestMap.get(key);
+    if (!prev) {
+      latestMap.set(key, s);
+      continue;
+    }
+    const sConfirmed = s.status === 'confirmed';
+    const prevConfirmed = prev.status === 'confirmed';
+    if (sConfirmed && !prevConfirmed) {
+      latestMap.set(key, s);
+    } else if (sConfirmed === prevConfirmed && (s.submittedAt || '') > (prev.submittedAt || '')) {
+      latestMap.set(key, s);
+    }
   }
 
   const rows: SummaryGradebookRow[] = students.map((stu, idx) => {
@@ -3284,6 +4206,8 @@ export async function syncLocalSqliteSeedToFirestore(): Promise<{
   }
 
   void ops;
+  invalidatePublicStatusCache();
+  void publishPublicCatalogSnapshotFirestore();
   await writeAuditLog('teacher', getCurrentTeacherLabel(), 'local_seed_synced_to_firestore', 'system', 'seed', {
     classes: seed.classes.length,
     students: seed.students.length,
@@ -3296,3 +4220,475 @@ export async function syncLocalSqliteSeedToFirestore(): Promise<{
     examsSynced: seed.exams.length,
   };
 }
+
+// ============================================================================
+// 5. DUAL-STORAGE 2-WAY SYNC & LEGACY BACKUP (.JSON) IMPORTER
+// ============================================================================
+
+function buildFirestoreSubmissionCreatePayload(
+  raw: Record<string, unknown>,
+  fallbackIso = new Date().toISOString()
+): Record<string, unknown> {
+  const id = String(raw.id || `sub_${generateRandomHex(12)}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  const safeId = id.length >= 20 ? id : `${id}_${generateRandomHex(10)}`.slice(0, 48);
+  const cleanClass = normalizeClassCode(String(raw.className || '7A5')) || '7A5';
+  const safeGrade = normalizeGradeLevel(raw.gradeLevel, inferGradeLevelFromClassName(cleanClass));
+  const safeStudentId = Math.max(1, Math.min(999999999999, Math.round(Number(raw.studentId) || 1)));
+  const cleanExamId = String(raw.examId || 'de-01').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || 'de-01';
+  const rawStatus = String(raw.status || 'needs_teacher_review');
+  const safeStatus: SubmissionStatus =
+    rawStatus === 'confirmed' ||
+    rawStatus === 'awaiting_confirmation' ||
+    rawStatus === 'needs_teacher_review' ||
+    rawStatus === 'error'
+      ? (rawStatus as SubmissionStatus)
+      : 'needs_teacher_review';
+
+  const safeImages = Array.isArray(raw.images)
+    ? (raw.images as SubmissionImageMeta[]).slice(0, 20).map((img, i) => ({
+        id: String(img?.id || `img_${i + 1}`).slice(0, 64),
+        questionId: VALID_ATTACHMENT_SCOPES.has(img?.questionId) ? img.questionId : 'full_submission',
+        pageOrder: Math.max(1, Math.min(30, Math.round(Number(img?.pageOrder) || i + 1))),
+        mimeType: String(img?.mimeType || 'image/jpeg').slice(0, 80),
+        sizeBytes: Math.max(0, Math.round(Number(img?.sizeBytes) || 0)),
+        originalName: clampStr(img?.originalName || `bai_lam_${i + 1}`, 255),
+        url: clampStr(img?.url || '', 1200),
+      }))
+    : [];
+
+  return {
+    id: safeId,
+    studentDocId: clampStr(String(raw.studentDocId || `${cleanClass}_${safeStudentId}`).replace(/[^a-zA-Z0-9_-]/g, '_'), 64),
+    studentId: safeStudentId,
+    gradeLevel: safeGrade,
+    className: cleanClass,
+    studentName: clampStr(raw.studentName || `Học sinh ${safeStudentId}`, 170),
+    examId: cleanExamId,
+    examTitle: clampStr(raw.examTitle || cleanExamId, 380),
+    status: safeStatus,
+    progressStep: Math.max(0, Math.min(5, Math.round(Number(raw.progressStep) ?? 5))),
+    progressMessage: clampStr(raw.progressMessage || 'Đã lưu bài làm.', 450),
+    submittedAt: clampStr(raw.submittedAt || fallbackIso, 64),
+    durationUsedSec: Math.max(0, Math.min(86400, Math.round(Number(raw.durationUsedSec) || 0))),
+    typedAnswers: sanitizeTypedAnswers(raw.typedAnswers),
+    images: safeImages,
+    ocrResult: raw.ocrResult && typeof raw.ocrResult === 'object' ? raw.ocrResult : null,
+    aiResult: raw.aiResult && typeof raw.aiResult === 'object' ? raw.aiResult : null,
+    teacherAdjustedResult:
+      raw.teacherAdjustedResult && typeof raw.teacherAdjustedResult === 'object'
+        ? raw.teacherAdjustedResult
+        : null,
+    aiScores: sanitizeScoreSummary(raw.aiScores),
+    officialScores: sanitizeScoreSummary(raw.officialScores),
+    confirmedBy: clampOptStr(raw.confirmedBy ?? null, 180),
+    confirmedAt: clampOptStr(raw.confirmedAt ?? null, 64),
+    adjustmentReason: clampOptStr(raw.adjustmentReason ?? null, 1500),
+    errorMessage: clampOptStr(raw.errorMessage ?? null, 1500),
+    aiRetryPending: Boolean(raw.aiRetryPending),
+    aiRetryCount: Math.max(0, Math.min(5, Math.round(Number(raw.aiRetryCount) || 0))),
+    nextAiRetryAt: clampOptStr(raw.nextAiRetryAt ?? null, 64),
+    lastAiRetryAt: clampOptStr(raw.lastAiRetryAt ?? null, 64),
+    pendingImageCount: Math.max(0, Math.min(20, Math.round(Number(raw.pendingImageCount) || 0))),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+}
+
+export interface DualStorageSyncStatus {
+  driveSubmissionCount: number;
+  pendingFirestoreCount: number;
+  catalogCachedAvailable: boolean;
+  catalogUpdatedAt: string | null;
+  firestoreReachable: boolean;
+}
+
+export async function getDualStorageSyncStatusFirestore(): Promise<DualStorageSyncStatus> {
+  const [driveRes, catalogRes, firestorePing] = await Promise.all([
+    listDriveSubmissionsFromServer().catch(() => ({ ok: false, submissions: [] })),
+    fetchPublicCatalogSnapshotFromServer().catch(() => ({ available: false, catalog: null })),
+    getDoc(doc(db, 'settings', 'public'))
+      .then(() => true)
+      .catch(() => false),
+  ]);
+
+  const subs = driveRes.submissions || [];
+  const pendingCount = subs.filter((s) => Boolean((s as { pendingFirestoreSync?: boolean }).pendingFirestoreSync)).length;
+  const catalogUpdatedAt =
+    catalogRes.catalog && typeof catalogRes.catalog.updatedAt === 'string'
+      ? catalogRes.catalog.updatedAt
+      : null;
+
+  return {
+    driveSubmissionCount: subs.length,
+    pendingFirestoreCount: pendingCount,
+    catalogCachedAvailable: Boolean(catalogRes.available),
+    catalogUpdatedAt,
+    firestoreReachable: firestorePing,
+  };
+}
+
+export async function syncDualStorageNowFirestore(): Promise<{
+  catalogSyncedToDrive: boolean;
+  pushedDriveToFirestore: number;
+  mirroredFirestoreToDrive: number;
+  errors: string[];
+}> {
+  const errors: string[] = [];
+  let pushedDriveToFirestore = 0;
+  let mirroredFirestoreToDrive = 0;
+
+  // 1. Publish fresh public catalog (classes, students, exams WITHOUT rubrics) to server + Drive
+  const catalogRes = await publishPublicCatalogSnapshotFirestore();
+
+  // 2. Push Drive submissions with pendingFirestoreSync=true -> Firestore
+  try {
+    const { submissions: driveSubs } = await listDriveSubmissionsFromServer();
+    for (const raw of driveSubs) {
+      const item = raw as Record<string, unknown> & { pendingFirestoreSync?: boolean };
+      if (!item.pendingFirestoreSync || !item.id) continue;
+      const subId = String(item.id);
+      try {
+        const subRef = doc(db, 'submissions', subId);
+        const existingSnap = await getDoc(subRef);
+        const nowIso = new Date().toISOString();
+        const batch = writeBatch(db);
+        if (existingSnap.exists()) {
+          const clean = buildFirestoreSubmissionCreatePayload(item, nowIso);
+          delete clean.id;
+          delete clean.createdAt;
+          batch.update(subRef, clean);
+        } else {
+          batch.set(subRef, buildFirestoreSubmissionCreatePayload(item, nowIso));
+        }
+        const lookupId = buildSubmissionLookupId(
+          String(item.className || ''),
+          Number(item.studentId) || 1,
+          String(item.examId || '')
+        );
+        batch.set(doc(db, 'submissionLookup', lookupId), {
+          id: lookupId,
+          submissionId: subId,
+          className: normalizeClassCode(String(item.className || '')),
+          studentId: Math.max(1, Math.round(Number(item.studentId) || 1)),
+          examId: String(item.examId || ''),
+          submittedAt: String(item.submittedAt || nowIso),
+          updatedAt: serverTimestamp(),
+        });
+        await batch.commit();
+        await mirrorSubmissionToDriveServer({ ...item, pendingFirestoreSync: false });
+        pushedDriveToFirestore++;
+      } catch (subErr) {
+        errors.push(`Bài ${subId}: ${subErr instanceof Error ? subErr.message : String(subErr)}`);
+      }
+    }
+  } catch (err) {
+    errors.push(`Đọc hàng đợi Drive: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // 3. Mirror recent Firestore submissions -> Drive if not yet mirrored
+  try {
+    const [fsSnap, driveRes] = await Promise.all([
+      getDocs(query(collection(db, 'submissions'), limit(120))),
+      listDriveSubmissionsFromServer().catch(() => ({ ok: false, submissions: [] })),
+    ]);
+    const existingDriveIds = new Set(
+      (driveRes.submissions || []).map((s) => String((s as { id?: string }).id || ''))
+    );
+    for (const fsDoc of fsSnap.docs) {
+      const data = fsDoc.data() as FirestoreSubmissionDoc;
+      if (existingDriveIds.has(data.id)) continue;
+      const mirrorRes = await mirrorSubmissionToDriveServer({
+        ...data,
+        createdAt: timestampToIso(data.createdAt),
+        updatedAt: timestampToIso(data.updatedAt),
+        pendingFirestoreSync: false,
+      });
+      if (mirrorRes.ok) mirroredFirestoreToDrive++;
+    }
+  } catch (err) {
+    errors.push(`Sao lưu Firestore -> Drive: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  invalidateAdminSubmissionsCache();
+  invalidatePublicStatusCache();
+
+  return {
+    catalogSyncedToDrive: catalogRes.syncedToDrive,
+    pushedDriveToFirestore,
+    mirroredFirestoreToDrive,
+    errors,
+  };
+}
+
+export async function importBackupJsonDualStorageFirestore(rawBackup: unknown): Promise<{
+  classesImported: number;
+  studentsImported: number;
+  examsImported: number;
+  submissionsImported: number;
+  submissionsMirroredToDrive: number;
+  skippedLowerPriority: number;
+}> {
+  if (!rawBackup || typeof rawBackup !== 'object') {
+    throw new Error('Tệp sao lưu .json không đúng định dạng.');
+  }
+  const data = rawBackup as {
+    classes?: Array<{
+      name?: string;
+      gradeLevel?: number;
+      sortOrder?: number;
+      sourceFilename?: string | null;
+      studentCount?: number;
+    }>;
+    students?: Array<{
+      id?: number;
+      numericId?: number;
+      className?: string;
+      gradeLevel?: number;
+      orderIndex?: number;
+      fullName?: string;
+    }>;
+    exams?: Array<TeacherExam & { encryptedRubric?: string }>;
+    submissions?: Array<Record<string, unknown>>;
+  };
+
+  let classesImported = 0;
+  let studentsImported = 0;
+  let examsImported = 0;
+  let submissionsImported = 0;
+  let submissionsMirroredToDrive = 0;
+  let skippedLowerPriority = 0;
+
+  // 1. Classes
+  if (Array.isArray(data.classes) && data.classes.length > 0) {
+    const batch = writeBatch(db);
+    for (const c of data.classes.slice(0, 100)) {
+      const code = normalizeClassCode(String(c?.name || ''));
+      if (code.length < 2) continue;
+      const ref = doc(db, 'classes', code);
+      const snap = await getDoc(ref);
+      const fields = {
+        gradeLevel: normalizeGradeLevel(c.gradeLevel, inferGradeLevelFromClassName(code)),
+        sortOrder: Math.max(0, Math.min(999, Math.round(Number(c.sortOrder) || 1))),
+        sourceFilename: clampOptStr(c.sourceFilename ?? null, 255),
+        studentCount: Math.max(0, Math.min(200, Math.round(Number(c.studentCount) || 0))),
+        isPublic: true,
+        updatedAt: serverTimestamp(),
+      };
+      if (snap.exists()) {
+        batch.update(ref, fields);
+      } else {
+        batch.set(ref, { name: code, ...fields, createdAt: serverTimestamp() });
+      }
+      classesImported++;
+    }
+    if (classesImported > 0) await batch.commit();
+  }
+
+  // 2. Students
+  if (Array.isArray(data.students) && data.students.length > 0) {
+    for (let i = 0; i < data.students.length; i += 250) {
+      const slice = data.students.slice(i, i + 250);
+      const batch = writeBatch(db);
+      let ops = 0;
+      for (let idx = 0; idx < slice.length; idx++) {
+        const s = slice[idx];
+        const cls = normalizeClassCode(String(s?.className || ''));
+        if (cls.length < 2 || !s?.fullName) continue;
+        const numId = Math.max(1, Math.min(999999999, Math.round(Number(s.numericId ?? s.id) || (Date.now() % 800000000) + i + idx + 1)));
+        const orderIndex = Math.max(1, Math.min(200, Math.round(Number(s.orderIndex) || idx + 1)));
+        const docId = `${cls}_${numId}`;
+        const ref = doc(db, 'students', docId);
+        const snap = await getDoc(ref);
+        const gradeLevel = normalizeGradeLevel(s.gradeLevel, inferGradeLevelFromClassName(cls));
+        if (snap.exists()) {
+          batch.update(ref, {
+            className: cls,
+            gradeLevel,
+            orderIndex,
+            fullName: clampStr(s.fullName, 120),
+            isPublic: true,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.set(ref, {
+            numericId: numId,
+            className: cls,
+            gradeLevel,
+            orderIndex,
+            fullName: clampStr(s.fullName, 120),
+            isPublic: true,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        ops++;
+        studentsImported++;
+      }
+      if (ops > 0) await batch.commit();
+    }
+  }
+
+  // 3. Exams + Rubrics
+  if (Array.isArray(data.exams) && data.exams.length > 0) {
+    for (let i = 0; i < data.exams.length; i += 100) {
+      const slice = data.exams.slice(i, i + 100);
+      const batch = writeBatch(db);
+      let ops = 0;
+      for (const e of slice) {
+        const examId = String(e?.id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+        if (!examId) continue;
+        const gradeLevel = normalizeGradeLevel(e.gradeLevel, 7);
+        const examNumber = Math.max(1, Math.min(50, Math.round(Number(e.examNumber) || 1)));
+        const rubricText = clampStr(e.rubricText || '', 60000);
+        const examRef = doc(db, 'exams', examId);
+        const rubricRef = doc(db, 'examRubrics', examId);
+        const [examSnap, rubricSnap] = await Promise.all([getDoc(examRef), getDoc(rubricRef)]);
+
+        const examFields = {
+          gradeLevel,
+          examNumber,
+          title: clampStr(e.title || `Đề số ${examNumber}`, 300),
+          fullText: clampStr(e.fullText || '', 50000),
+          readingPassage: clampStr(e.readingPassage || '', 35000),
+          questions: sanitizeQuestions(e.questions),
+          isValid: Boolean(e.isValid ?? true),
+          hasRubric: rubricText.trim().length > 0 || Boolean(e.hasRubric),
+          encryptedRubric: clampStr(e.encryptedRubric || '', 90000),
+          sourceFilename: clampStr(e.sourceFilename || 'nhap-tu-sao-luu.json', 255),
+          isPublished: true,
+          updatedAt: serverTimestamp(),
+        };
+        if (examSnap.exists()) {
+          batch.update(examRef, examFields);
+        } else {
+          batch.set(examRef, { id: examId, ...examFields, createdAt: serverTimestamp() });
+        }
+
+        if (rubricSnap.exists()) {
+          batch.update(rubricRef, {
+            gradeLevel,
+            examNumber,
+            rubricText,
+            sourceFilename: examFields.sourceFilename,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.set(rubricRef, {
+            examId,
+            gradeLevel,
+            examNumber,
+            rubricText,
+            sourceFilename: examFields.sourceFilename,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        ops++;
+        examsImported++;
+      }
+      if (ops > 0) await batch.commit();
+    }
+  }
+
+  // 4. Submissions & Scores (Conflict resolution: prioritize confirmed official scores & newer submittedAt)
+  if (Array.isArray(data.submissions) && data.submissions.length > 0) {
+    const existingList = await fetchAllAdminSubmissions().catch(() => [] as FirestoreSubmissionDoc[]);
+    const existingById = new Map(existingList.map((s) => [s.id, s]));
+
+    for (let i = 0; i < data.submissions.length; i += 100) {
+      const slice = data.submissions.slice(i, i + 100);
+      const batch = writeBatch(db);
+      let ops = 0;
+      const toMirror: Array<Record<string, unknown>> = [];
+
+      for (const raw of slice) {
+        if (!raw || typeof raw !== 'object') continue;
+        const clean = buildFirestoreSubmissionCreatePayload(raw);
+        const subId = String(clean.id);
+        const current = existingById.get(subId);
+        if (current) {
+          const curConfirmed = current.status === 'confirmed';
+          const newConfirmed = clean.status === 'confirmed';
+          if (curConfirmed && !newConfirmed) {
+            skippedLowerPriority++;
+            continue;
+          }
+          if (
+            curConfirmed === newConfirmed &&
+            String(current.submittedAt || '') > String(clean.submittedAt || '')
+          ) {
+            skippedLowerPriority++;
+            continue;
+          }
+        }
+
+        const subRef = doc(db, 'submissions', subId);
+        const fsExistingSnap = await getDoc(subRef).catch(() => null);
+        if (fsExistingSnap?.exists()) {
+          const updateFields = { ...clean };
+          delete updateFields.id;
+          delete updateFields.createdAt;
+          batch.update(subRef, updateFields);
+        } else {
+          batch.set(subRef, clean);
+        }
+
+        const lookupId = buildSubmissionLookupId(
+          String(clean.className),
+          Number(clean.studentId),
+          String(clean.examId)
+        );
+        batch.set(doc(db, 'submissionLookup', lookupId), {
+          id: lookupId,
+          submissionId: subId,
+          className: String(clean.className),
+          studentId: Number(clean.studentId),
+          examId: String(clean.examId),
+          submittedAt: String(clean.submittedAt),
+          updatedAt: serverTimestamp(),
+        });
+        toMirror.push({ ...raw, id: subId, pendingFirestoreSync: false });
+        ops++;
+        submissionsImported++;
+      }
+
+      if (ops > 0) {
+        try {
+          await batch.commit();
+        } catch (err) {
+          if (!isQuotaOrNetworkFirestoreError(err)) throw err;
+          // If Firestore hits quota mid-import, preserve all entries in Drive with pendingFirestoreSync=true
+          for (const item of toMirror) {
+            item.pendingFirestoreSync = true;
+          }
+        }
+      }
+
+      for (const item of toMirror) {
+        const res = await mirrorSubmissionToDriveServer(item);
+        if (res.ok) submissionsMirroredToDrive++;
+      }
+    }
+  }
+
+  invalidateAdminSubmissionsCache();
+  invalidatePublicStatusCache();
+  await publishPublicCatalogSnapshotFirestore();
+  await writeAuditLog('teacher', getCurrentTeacherLabel(), 'backup_json_imported', 'system', 'backup', {
+    classesImported,
+    studentsImported,
+    examsImported,
+    submissionsImported,
+    skippedLowerPriority,
+  });
+
+  return {
+    classesImported,
+    studentsImported,
+    examsImported,
+    submissionsImported,
+    submissionsMirroredToDrive,
+    skippedLowerPriority,
+  };
+}
+

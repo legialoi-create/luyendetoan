@@ -44,6 +44,14 @@ import {
   evaluateMcqSubmission,
   formatPostSubmissionQuestionLabel,
 } from '../../lib/mcqSubmissionParser.ts';
+import {
+  DEFAULT_GOOGLE_DRIVE_WEBHOOK_URL,
+  isValidGoogleDriveWebhookUrl,
+  loadLocalDriveConfig,
+  mirrorSubmissionToDriveServer,
+  toProxiedDriveFileUrl,
+  uploadPdfToGoogleDrive,
+} from '../../lib/googleDriveStorage.ts';
 
 interface TeacherSubmissionReviewModalProps {
   submissionId: string;
@@ -487,17 +495,89 @@ export function TeacherSubmissionReviewModal({
     }
   }
 
+  async function blobToDataUrl(blob: Blob): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('Không thể đọc dữ liệu PDF đã lưu.'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  async function getOrBuildCachedPackagedPdf(
+    currentDetail: SubmissionDetail
+  ): Promise<StitchedPdfPackageResult> {
+    if (packagedPdf) return packagedPdf;
+
+    // 1. Try reusing pre-packaged PDF stored in Google Drive (_packages)
+    if (currentDetail.packagedPdfUrl) {
+      try {
+        const res = await fetch(currentDetail.packagedPdfUrl);
+        if (res.ok) {
+          const blob = await res.blob();
+          if (blob.size > 1000 && (blob.type.includes('pdf') || !blob.type.includes('html'))) {
+            const safeStudent = currentDetail.studentName.replace(/\s+/g, '_');
+            const cachedPkg: StitchedPdfPackageResult = {
+              blob,
+              dataUrl: await blobToDataUrl(blob),
+              fileName: `${currentDetail.className}_${safeStudent}_tron_bo_bai_lam.pdf`,
+              pageCount: Math.max(1, currentDetail.images.length),
+              photoCount: currentDetail.images.filter((i) => i.mimeType.startsWith('image/')).length,
+              rotatedCount: 0,
+              mergedPdfCount: currentDetail.images.filter((i) => i.mimeType === 'application/pdf').length,
+            };
+            setPackagedPdf(cachedPkg);
+            return cachedPkg;
+          }
+        }
+      } catch {
+        // Fallback to rebuilding locally below
+      }
+    }
+
+    // 2. Build fresh PDF package locally
+    const built = await buildSubmissionPdfPackage(currentDetail, token);
+    setPackagedPdf(built);
+
+    // 3. Persist packaged PDF to Google Drive (_packages) in background for instant future reuse
+    const driveCfg = loadLocalDriveConfig();
+    const webhookUrl = isValidGoogleDriveWebhookUrl(driveCfg.webhookUrl)
+      ? driveCfg.webhookUrl
+      : DEFAULT_GOOGLE_DRIVE_WEBHOOK_URL;
+    if (driveCfg.enabled && built.blob.size > 0 && built.blob.size <= 2_400_000) {
+      void uploadPdfToGoogleDrive({
+        webhookUrl,
+        blob: built.blob,
+        fileName: `${currentDetail.id}_${built.fileName}`,
+        className: '_packages',
+      })
+        .then(async (uploaded) => {
+          const proxiedUrl = toProxiedDriveFileUrl(uploaded.url, webhookUrl);
+          setDetail((prev) => (prev ? { ...prev, packagedPdfUrl: proxiedUrl } : prev));
+          await mirrorSubmissionToDriveServer({
+            id: currentDetail.id,
+            packagedPdfUrl: uploaded.url,
+          });
+        })
+        .catch(() => undefined);
+    }
+
+    return built;
+  }
+
   async function handleDownloadPackagedPdf() {
     if (!detail) return;
     setPackagingPdf(true);
     setBridgeFeedback(null);
     try {
-      const pdfPkg = packagedPdf || (await buildSubmissionPdfPackage(detail, token));
-      setPackagedPdf(pdfPkg);
+      const usedDriveCache = !packagedPdf && Boolean(detail.packagedPdfUrl);
+      const pdfPkg = await getOrBuildCachedPackagedPdf(detail);
       downloadBlobFile(pdfPkg.blob, pdfPkg.fileName);
       setBridgeFeedback({
         tone: 'success',
-        text: `Đã đóng gói và tải xuống 1 tệp PDF trọn bộ (${pdfPkg.pageCount} trang · ${pdfPkg.photoCount} ảnh viết tay${pdfPkg.rotatedCount > 0 ? `, tự xoay thẳng ${pdfPkg.rotatedCount} ảnh` : ''}${pdfPkg.mergedPdfCount > 0 ? ` · gộp ${pdfPkg.mergedPdfCount} PDF học sinh` : ''}).`,
+        text: usedDriveCache
+          ? 'Đã tải ngay tệp PDF trọn bộ đã lưu sẵn trên Google Drive.'
+          : `Đã đóng gói, lưu tạm lên Drive và tải xuống 1 tệp PDF trọn bộ (${pdfPkg.pageCount} trang · ${pdfPkg.photoCount} ảnh viết tay${pdfPkg.rotatedCount > 0 ? `, tự xoay thẳng ${pdfPkg.rotatedCount} ảnh` : ''}${pdfPkg.mergedPdfCount > 0 ? ` · gộp ${pdfPkg.mergedPdfCount} PDF học sinh` : ''}).`,
       });
     } catch (err) {
       setBridgeFeedback({
@@ -521,8 +601,7 @@ export function TeacherSubmissionReviewModal({
         setExtensionReady(isExtReady);
       }
 
-      const pdfPkg = packagedPdf || (await buildSubmissionPdfPackage(detail, token));
-      setPackagedPdf(pdfPkg);
+      const pdfPkg = await getOrBuildCachedPackagedPdf(detail);
 
       const isOutdatedExt = isExtReady && extensionVersion !== '2.0.1';
 
@@ -676,6 +755,12 @@ export function TeacherSubmissionReviewModal({
                     ? formatVnScore(detail.officialScores.total)
                     : 'Chưa xác nhận'}
                 </strong>
+                {detail.packagedPdfUrl && (
+                  <span className="text-emerald-700 font-semibold"> · Đã có PDF lưu Drive</span>
+                )}
+                {detail.pendingFirestoreSync && (
+                  <span className="text-amber-700 font-semibold"> · Đang lưu tạm trên Drive (chờ đồng bộ Firestore)</span>
+                )}
               </p>
             )}
           </div>

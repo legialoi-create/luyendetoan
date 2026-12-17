@@ -274,7 +274,7 @@ export async function apiJson<T>(
 
 export async function downloadProtectedFile(
   url: string,
-  _bearerToken: string,
+  bearerToken: string,
   fallbackFilename: string
 ): Promise<void> {
   if (url.startsWith('/api/teacher/export/excel')) {
@@ -283,6 +283,33 @@ export async function downloadProtectedFile(
   }
   if (url.startsWith('/api/teacher/backup')) {
     await downloadBackupJsonFirestore(fallbackFilename);
+    return;
+  }
+  if (
+    url.startsWith('/api/storage/gdrive-file') ||
+    url.startsWith('/api/storage/gdrive-image') ||
+    url.startsWith('data:') ||
+    url.startsWith('blob:') ||
+    url.startsWith('https://')
+  ) {
+    const res = await fetch(
+      url,
+      bearerToken && !url.startsWith('/api/storage/') && !url.startsWith('data:')
+        ? { headers: { Authorization: `Bearer ${bearerToken}` } }
+        : undefined
+    );
+    if (!res.ok) {
+      throw new Error('Không thể tải tệp bài làm từ kho lưu trữ.');
+    }
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = objectUrl;
+    anchor.download = fallbackFilename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
     return;
   }
   throw new Error('Không hỗ trợ tải đường dẫn này.');

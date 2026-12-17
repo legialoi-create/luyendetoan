@@ -46,6 +46,15 @@
           "type": "array",
           "description": "Bounded list of non-fatal import warnings."
         },
+        "driveStorageEnabled": {
+          "type": "boolean",
+          "description": "Whether student submission images are uploaded to Google Drive instead of Firestore."
+        },
+        "driveWebhookUrl": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Google Apps Script Web App URL used to save student submission photos into the teacher Google Drive folder."
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time",

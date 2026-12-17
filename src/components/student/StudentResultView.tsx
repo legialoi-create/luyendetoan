@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   CheckCircle2,
   Clock,
+  Download,
   Eye,
   FileText,
   Loader2,
@@ -14,7 +15,7 @@ import {
 } from 'lucide-react';
 import type { SubmissionDetail } from '../../types.ts';
 import { QUESTION_DEFINITIONS } from '../../types.ts';
-import { apiJson } from '../../lib/api.ts';
+import { apiJson, downloadProtectedFile } from '../../lib/api.ts';
 import { formatVnDateTime, formatVnScore, type StudentReceiptRecord } from '../../lib/draftDb.ts';
 import { extractIntegrityAlert, isIntegrityWarningText } from '../../lib/geminiManualBridge.ts';
 import { ProtectedImage } from '../common/ProtectedImage.tsx';
@@ -646,23 +647,61 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
                   Bài làm đính kèm trọn đề ({fullFiles.length} ảnh/tệp)
                 </h3>
                 <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
-                  {fullFiles.map((img) => (
-                    <div key={img.id} className="space-y-1">
-                      <p className="text-xs font-medium text-slate-500">Trang {img.pageOrder}</p>
-                      <ProtectedImage
-                        src={img.url}
-                        token={receipt.accessToken}
-                        alt={`Trọn bài – Trang ${img.pageOrder}`}
-                        onClick={() =>
-                          setZoomImgUrl({
-                            src: img.url,
-                            alt: `Trọn bài – Trang ${img.pageOrder}`,
-                          })
-                        }
-                        className="w-full h-56 object-cover rounded-xl border border-slate-200 cursor-pointer hover:opacity-95"
-                      />
-                    </div>
-                  ))}
+                  {fullFiles.map((img) => {
+                    const isImg = (img.mimeType || 'image/jpeg').startsWith('image/');
+                    if (!isImg) {
+                      const isPdf = img.mimeType === 'application/pdf';
+                      const fallbackName =
+                        img.originalName ||
+                        `${submission.studentName}_${submission.examTitle}_trang_${img.pageOrder}.${isPdf ? 'pdf' : 'docx'}`;
+                      return (
+                        <div
+                          key={img.id}
+                          className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-slate-50 border border-slate-200"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <FileText className="w-5 h-5 text-blue-700 shrink-0" />
+                            <div className="min-w-0">
+                              <p className="text-xs font-bold text-slate-900 truncate">
+                                {isPdf ? 'Tệp PDF bài làm' : 'Tệp đính kèm'} (
+                                {Math.max(1, Math.round((img.sizeBytes || 1024) / 1024))} KB)
+                              </p>
+                              <p className="text-xs text-slate-500 truncate">{fallbackName}</p>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void downloadProtectedFile(img.url, receipt.accessToken, fallbackName).catch((err) =>
+                                setError(err instanceof Error ? err.message : 'Không thể tải tệp.')
+                              )
+                            }
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-300 text-xs font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            Tải tệp
+                          </button>
+                        </div>
+                      );
+                    }
+                    return (
+                      <div key={img.id} className="space-y-1">
+                        <p className="text-xs font-medium text-slate-500">Trang {img.pageOrder}</p>
+                        <ProtectedImage
+                          src={img.url}
+                          token={receipt.accessToken}
+                          alt={`Trọn bài – Trang ${img.pageOrder}`}
+                          onClick={() =>
+                            setZoomImgUrl({
+                              src: img.url,
+                              alt: `Trọn bài – Trang ${img.pageOrder}`,
+                            })
+                          }
+                          className="w-full h-56 object-cover rounded-xl border border-slate-200 cursor-pointer hover:opacity-95"
+                        />
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             );
@@ -723,25 +762,63 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
                   <>
                     {qImgs.length > 0 && (
                       <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
-                        {qImgs.map((img) => (
-                          <div key={img.id} className="space-y-1">
-                            <p className="text-xs font-medium text-slate-500">
-                              Trang {img.pageOrder}
-                            </p>
-                            <ProtectedImage
-                              src={img.url}
-                              token={receipt.accessToken}
-                              alt={`${displayDefLabel} – Trang ${img.pageOrder}`}
-                              onClick={() =>
-                                setZoomImgUrl({
-                                  src: img.url,
-                                  alt: `${displayDefLabel} – Trang ${img.pageOrder}`,
-                                })
-                              }
-                              className="w-full h-56 object-cover rounded-xl border border-slate-200 cursor-pointer hover:opacity-95"
-                            />
-                          </div>
-                        ))}
+                        {qImgs.map((img) => {
+                          const isImg = (img.mimeType || 'image/jpeg').startsWith('image/');
+                          if (!isImg) {
+                            const isPdf = img.mimeType === 'application/pdf';
+                            const fallbackName =
+                              img.originalName ||
+                              `${submission.studentName}_${displayDefLabel}.${isPdf ? 'pdf' : 'docx'}`;
+                            return (
+                              <div
+                                key={img.id}
+                                className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-slate-50 border border-slate-200"
+                              >
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  <FileText className="w-5 h-5 text-blue-700 shrink-0" />
+                                  <div className="min-w-0">
+                                    <p className="text-xs font-bold text-slate-900 truncate">
+                                      {isPdf ? 'Tệp PDF bài làm' : 'Tệp đính kèm'} (
+                                      {Math.max(1, Math.round((img.sizeBytes || 1024) / 1024))} KB)
+                                    </p>
+                                    <p className="text-xs text-slate-500 truncate">{fallbackName}</p>
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void downloadProtectedFile(img.url, receipt.accessToken, fallbackName).catch((err) =>
+                                      setError(err instanceof Error ? err.message : 'Không thể tải tệp.')
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-300 text-xs font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                  Tải tệp
+                                </button>
+                              </div>
+                            );
+                          }
+                          return (
+                            <div key={img.id} className="space-y-1">
+                              <p className="text-xs font-medium text-slate-500">
+                                Trang {img.pageOrder}
+                              </p>
+                              <ProtectedImage
+                                src={img.url}
+                                token={receipt.accessToken}
+                                alt={`${displayDefLabel} – Trang ${img.pageOrder}`}
+                                onClick={() =>
+                                  setZoomImgUrl({
+                                    src: img.url,
+                                    alt: `${displayDefLabel} – Trang ${img.pageOrder}`,
+                                  })
+                                }
+                                className="w-full h-56 object-cover rounded-xl border border-slate-200 cursor-pointer hover:opacity-95"
+                              />
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                     {!isMcqOnlySlot && qTyped.trim() && (

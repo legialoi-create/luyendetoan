@@ -88,7 +88,8 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'schoolName', 'schoolYear', 'isActive', 'isPublic',
           'confirmedAt', 'confirmedBy', 'wordFilename',
-          'declaredExamCountInTitle', 'importWarnings', 'updatedAt'
+          'declaredExamCountInTitle', 'importWarnings',
+          'driveStorageEnabled', 'driveWebhookUrl', 'updatedAt'
         ])
         && data.schoolName is string && data.schoolName.size() >= 1 && data.schoolName.size() <= 200
         && data.schoolYear is string && data.schoolYear.size() >= 1 && data.schoolYear.size() <= 50
@@ -99,6 +100,8 @@ service cloud.firestore {
         && (!('wordFilename' in data) || isOptString(data.wordFilename, 255))
         && (!('declaredExamCountInTitle' in data) || data.declaredExamCountInTitle == null || (data.declaredExamCountInTitle is int && data.declaredExamCountInTitle >= 0 && data.declaredExamCountInTitle <= 100))
         && (!('importWarnings' in data) || (data.importWarnings is list && data.importWarnings.size() <= 20 && (data.importWarnings.size() == 0 || (data.importWarnings[0] is string && data.importWarnings[0].size() <= 500))))
+        && (!('driveStorageEnabled' in data) || data.driveStorageEnabled is bool)
+        && (!('driveWebhookUrl' in data) || (data.driveWebhookUrl == null || (data.driveWebhookUrl is string && data.driveWebhookUrl.size() <= 300 && (data.driveWebhookUrl == '' || data.driveWebhookUrl.matches('^https://script\\.google\\.com/macros/s/[a-zA-Z0-9_\\-]+/exec$')))))
         && data.updatedAt == request.time;
     }
 
@@ -302,7 +305,8 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'schoolName', 'schoolYear', 'isActive', 'isPublic',
           'confirmedAt', 'confirmedBy', 'wordFilename',
-          'declaredExamCountInTitle', 'importWarnings', 'updatedAt'
+          'declaredExamCountInTitle', 'importWarnings',
+          'driveStorageEnabled', 'driveWebhookUrl', 'updatedAt'
         ]);
       allow delete: if false;
     }

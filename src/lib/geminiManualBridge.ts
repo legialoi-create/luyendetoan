@@ -11,6 +11,7 @@ import { PDFDocument } from 'pdf-lib';
 import { buildUncompressedZipBlob } from './zipBuilder.ts';
 import { computeContentCropBounds, detectSidewaysRotationAngle } from './imageCropCore.ts';
 import { evaluateMcqSubmission, type McqSubmissionSummary } from './mcqSubmissionParser.ts';
+import { loadLocalDriveConfig, toProxiedDriveImageUrl } from './googleDriveStorage.ts';
 
 const GEMINI_GEM_URL_STORAGE_KEY = 'nguvan_gemini_gem_url_v1';
 const GEMINI_SKILL_CMD_STORAGE_KEY = 'nguvan_gemini_skill_cmd_v1';
@@ -436,7 +437,12 @@ async function loadImageElement(src: string, token: string): Promise<{
   let objectUrl: string | null = null;
 
   if (!src.startsWith('data:') && !src.startsWith('blob:')) {
-    const res = await fetch(src, token ? { headers: { Authorization: `Bearer ${token}` } } : undefined);
+    const resolvedSrc = toProxiedDriveImageUrl(src, loadLocalDriveConfig().webhookUrl);
+    const isDriveProxy = resolvedSrc.startsWith('/api/storage/gdrive-image');
+    const res = await fetch(
+      resolvedSrc,
+      token && !isDriveProxy ? { headers: { Authorization: `Bearer ${token}` } } : undefined
+    );
     if (!res.ok) {
       throw new Error('Không thể tải ảnh gốc để ghép.');
     }

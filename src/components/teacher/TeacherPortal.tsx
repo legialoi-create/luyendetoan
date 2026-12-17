@@ -14,11 +14,13 @@ import {
   Eye,
   FileCheck2,
   FileSpreadsheet,
+  HardDrive,
   LayoutDashboard,
   Loader2,
   LogOut,
   Plus,
   Puzzle,
+  RefreshCw,
   Search,
   ShieldCheck,
   Sparkles,
@@ -33,12 +35,25 @@ import {
   autoPurgeExpiredPendingImagesFirestore,
   backfillSubmissionLookupAdminFirestore,
   checkLocalSeedAvailable,
+  getDriveStorageConfigFirestore,
+  getDualStorageSyncStatusFirestore,
   getExamImageStorageStatsFirestore,
+  importBackupJsonDualStorageFirestore,
   purgeExamPendingImagesAdminFirestore,
+  saveDriveStorageConfigFirestore,
+  syncDualStorageNowFirestore,
   syncLocalSqliteSeedToFirestore,
+  type DualStorageSyncStatus,
   type ExamImageStorageSummary,
   type LocalSeedCheckResult,
 } from '../../lib/firestoreStore.ts';
+import {
+  DEFAULT_GOOGLE_DRIVE_WEBHOOK_URL,
+  GOOGLE_DRIVE_APPS_SCRIPT_CODE,
+  isValidGoogleDriveWebhookUrl,
+  loadLocalDriveConfig,
+  testGoogleDriveWebhook,
+} from '../../lib/googleDriveStorage.ts';
 import { formatVnDateTime, formatVnScore } from '../../lib/draftDb.ts';
 import {
   copyTextToClipboard,
@@ -208,6 +223,29 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
   const [purgingExamImages, setPurgingExamImages] = useState(false);
   const [purgeExamImagesErr, setPurgeExamImagesErr] = useState<string | null>(null);
 
+  // Google Drive image storage configuration (15 GB free via Apps Script Web App)
+  const [driveEnabled, setDriveEnabled] = useState<boolean>(() => loadLocalDriveConfig().enabled);
+  const [driveWebhookInput, setDriveWebhookInput] = useState<string>(
+    () => loadLocalDriveConfig().webhookUrl
+  );
+  const [driveTesting, setDriveTesting] = useState(false);
+  const [driveSaving, setDriveSaving] = useState(false);
+  const [driveFeedback, setDriveFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+  const [copiedAppsScript, setCopiedAppsScript] = useState(false);
+
+  // Dual-storage 2-way sync & legacy backup (.json) import state
+  const [dualSyncStatus, setDualSyncStatus] = useState<DualStorageSyncStatus | null>(null);
+  const [syncingDualStorage, setSyncingDualStorage] = useState(false);
+  const [dualSyncFeedback, setDualSyncFeedback] = useState<{ ok: boolean; message: string } | null>(
+    null
+  );
+  const [importingBackupJson, setImportingBackupJson] = useState(false);
+  const [backupImportFeedback, setBackupImportFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  const backupFileInputRef = useRef<HTMLInputElement | null>(null);
+
   const unmountedRef = useRef(false);
 
   useEffect(() => {
@@ -259,8 +297,31 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
     }
   }, []);
 
+  const loadDriveConfig = useCallback(async () => {
+    try {
+      const cfg = await getDriveStorageConfigFirestore();
+      if (!unmountedRef.current) {
+        setDriveEnabled(cfg.enabled);
+        setDriveWebhookInput(cfg.webhookUrl);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
+  const loadDualSyncStatus = useCallback(async () => {
+    try {
+      const st = await getDualStorageSyncStatusFirestore();
+      if (!unmountedRef.current) setDualSyncStatus(st);
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
   useEffect(() => {
     void refreshCore();
+    void loadDriveConfig();
+    void loadDualSyncStatus();
     checkLocalSeedAvailable()
       .then((info) => setLocalSeedInfo(info))
       .catch(() => setLocalSeedInfo(null));
@@ -280,7 +341,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
     void backfillSubmissionLookupAdminFirestore().catch(() => {
       // Non-fatal
     });
-  }, [refreshCore, loadExamImageStats]);
+  }, [refreshCore, loadExamImageStats, loadDriveConfig, loadDualSyncStatus]);
 
   useEffect(() => {
     if (activeTab === 'submissions') {
@@ -288,10 +349,12 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
       void loadExamImageStats();
     } else if (activeTab === 'security') {
       void loadExamImageStats();
+      void loadDriveConfig();
+      void loadDualSyncStatus();
     } else if (activeTab === 'analytics') {
       void loadAnalytics();
     }
-  }, [activeTab, loadSubmissions, loadAnalytics, loadExamImageStats]);
+  }, [activeTab, loadSubmissions, loadAnalytics, loadExamImageStats, loadDriveConfig, loadDualSyncStatus]);
 
   const ungradedSubmissions = useMemo(
     () =>
@@ -314,6 +377,140 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
       setSyncErr(err instanceof Error ? err.message : 'Không thể đồng bộ dữ liệu lên Firestore.');
     } finally {
       setSyncingSeed(false);
+    }
+  }
+
+  async function handleCopyDriveAppsScript() {
+    try {
+      await copyTextToClipboard(GOOGLE_DRIVE_APPS_SCRIPT_CODE);
+      setCopiedAppsScript(true);
+      setTimeout(() => {
+        if (!unmountedRef.current) setCopiedAppsScript(false);
+      }, 2500);
+    } catch {
+      setCopiedAppsScript(false);
+      setDriveFeedback({
+        ok: false,
+        message: 'Trình duyệt chặn tự động sao chép, cô/thầy vui lòng bấm "Xem / chép thủ công mã" bên dưới.',
+      });
+    }
+  }
+
+  async function handleTestDriveConnection() {
+    setDriveFeedback(null);
+    setDriveTesting(true);
+    try {
+      const res = await testGoogleDriveWebhook(driveWebhookInput);
+      if (res.ok) {
+        const isV2 = Number(res.version || 0) >= 2;
+        setDriveFeedback({
+          ok: true,
+          message: isV2
+            ? `Kết nối Google Drive bản v${res.version} thành công! Thư mục "${res.folderName || 'LuyenThiToan_BaiLam'}" đã sẵn sàng lưu ảnh, PDF và đồng bộ JSON 2 bên.`
+            : `Kết nối Google Drive thành công (thư mục "${res.folderName || 'LuyenThiToan_BaiLam'}" — bản v1). Để lưu trực tiếp danh mục đề & bài làm JSON sang Drive, cô/thầy bấm "Sao chép mã Apps Script" bên trên rồi dán cập nhật & chọn "Triển khai -> Phiên bản mới" trên script.google.com.`,
+        });
+      } else {
+        setDriveFeedback({
+          ok: false,
+          message: res.error || 'Chưa kết nối được Apps Script.',
+        });
+      }
+    } catch (err) {
+      setDriveFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Lỗi kiểm tra kết nối Google Drive.',
+      });
+    } finally {
+      setDriveTesting(false);
+    }
+  }
+
+  async function handleSyncDualStorageNow() {
+    setSyncingDualStorage(true);
+    setDualSyncFeedback(null);
+    try {
+      const res = await syncDualStorageNowFirestore();
+      const parts = [
+        res.catalogSyncedToDrive
+          ? 'Đã đẩy danh mục đề & lớp mới lên Google Drive.'
+          : 'Đã cập nhật bộ nhớ đệm máy chủ (nâng cấp Apps Script v2 để ghi thẳng danh mục lên Drive).',
+      ];
+      if (res.pushedDriveToFirestore > 0) {
+        parts.push(`Đã đẩy ${res.pushedDriveToFirestore} bài/điểm lưu tạm từ Drive lên Firestore.`);
+      }
+      if (res.mirroredFirestoreToDrive > 0) {
+        parts.push(`Đã sao lưu thêm ${res.mirroredFirestoreToDrive} bài từ Firestore sang Drive.`);
+      }
+      if (res.errors.length > 0) {
+        parts.push(`Còn ${res.errors.length} mục chưa đồng bộ hết (có thể thử lại sau 15h).`);
+      }
+      setDualSyncFeedback({
+        ok: res.errors.length === 0,
+        message: parts.join(' '),
+      });
+      await Promise.all([loadDualSyncStatus(), refreshCore()]);
+    } catch (err) {
+      setDualSyncFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Không thể đồng bộ 2 bên lúc này.',
+      });
+    } finally {
+      setSyncingDualStorage(false);
+    }
+  }
+
+  async function handleImportBackupJsonFile(file: File | null) {
+    if (!file) return;
+    setImportingBackupJson(true);
+    setBackupImportFeedback(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const res = await importBackupJsonDualStorageFirestore(parsed);
+      const msg = `Đã nhập dữ liệu từ "${file.name}": ${res.classesImported} lớp, ${res.studentsImported} học sinh, ${res.examsImported} đề thi, ${res.submissionsImported} bài nộp/điểm (sao lưu ${res.submissionsMirroredToDrive} bản sang Drive${res.skippedLowerPriority > 0 ? `, giữ nguyên ${res.skippedLowerPriority} điểm chính thức mới hơn` : ''}).`;
+      setBackupImportFeedback({ ok: true, message: msg });
+      setPortalNotice(msg);
+      await Promise.all([loadDualSyncStatus(), refreshCore()]);
+    } catch (err) {
+      setBackupImportFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Không thể đọc tệp sao lưu .json.',
+      });
+    } finally {
+      setImportingBackupJson(false);
+      if (backupFileInputRef.current) backupFileInputRef.current.value = '';
+    }
+  }
+
+  async function handleSaveDriveConfig(enable: boolean, overrideUrl?: string) {
+    setDriveFeedback(null);
+    setDriveSaving(true);
+    try {
+      const targetUrl = (overrideUrl ?? driveWebhookInput).trim() || DEFAULT_GOOGLE_DRIVE_WEBHOOK_URL;
+      const res = await saveDriveStorageConfigFirestore({
+        enabled: enable,
+        webhookUrl: targetUrl,
+      });
+      setDriveEnabled(res.config.enabled);
+      setDriveWebhookInput(res.config.webhookUrl);
+      setDriveFeedback({
+        ok: true,
+        message: res.config.enabled
+          ? 'Đã bật lưu & đọc ảnh bài làm qua Google Drive (không tốn lượt đọc/ghi cấu hình trên Firestore).'
+          : 'Đã tạm tắt lưu sang Google Drive trên thiết bị này (ảnh mới sẽ lưu tạm trên Firestore).',
+      });
+      setPortalNotice(
+        res.config.enabled
+          ? 'Đã bật kho lưu ảnh Google Drive (15 GB miễn phí).'
+          : 'Đã tạm tắt kho lưu ảnh Google Drive trên trình duyệt này.'
+      );
+    } catch (err) {
+      setDriveFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Không lưu được cấu hình Google Drive.',
+      });
+    } finally {
+      setDriveSaving(false);
     }
   }
 
@@ -1389,6 +1586,110 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
               </div>
             )}
 
+            {/* DUAL-STORAGE 2-WAY SYNC & LEGACY BACKUP IMPORT */}
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="space-y-0.5">
+                  <p className="text-sm font-bold text-slate-900">
+                    Lưu trữ song song 2 bên (Firestore ↔ Google Drive)
+                  </p>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    Đề thi &amp; hướng dẫn chấm lưu trên Firestore; danh mục công khai (ẩn đáp án), ảnh, PDF bài làm và bản sao lưu điểm lưu trên Google Drive để học sinh mở đề nhanh và không mất bài khi quá hạn mức.
+                  </p>
+                </div>
+              </div>
+
+              {dualSyncStatus && (
+                <div className="grid grid-cols-3 gap-2 text-center bg-white border border-slate-200 rounded-xl p-2.5">
+                  <div>
+                    <p className="text-[11px] text-slate-500">Bản sao bài nộp (Drive)</p>
+                    <p className="text-sm font-bold text-slate-900 tabular-nums">
+                      {dualSyncStatus.driveSubmissionCount}
+                    </p>
+                  </div>
+                  <div className="border-x border-slate-100">
+                    <p className="text-[11px] text-slate-500">Chờ đẩy lên Firestore</p>
+                    <p
+                      className={`text-sm font-bold tabular-nums ${
+                        dualSyncStatus.pendingFirestoreCount > 0
+                          ? 'text-amber-700'
+                          : 'text-emerald-700'
+                      }`}
+                    >
+                      {dualSyncStatus.pendingFirestoreCount}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] text-slate-500">Đề đệm cho HS</p>
+                    <p className="text-sm font-bold text-slate-900">
+                      {dualSyncStatus.catalogCachedAvailable ? 'Sẵn sàng' : 'Chưa tạo'}
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {dualSyncFeedback && (
+                <div
+                  className={`p-3 rounded-xl text-xs border ${
+                    dualSyncFeedback.ok
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : 'bg-amber-50 border-amber-200 text-amber-900'
+                  }`}
+                >
+                  {dualSyncFeedback.message}
+                </div>
+              )}
+
+              {backupImportFeedback && (
+                <div
+                  className={`p-3 rounded-xl text-xs border ${
+                    backupImportFeedback.ok
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : 'bg-red-50 border-red-200 text-red-800'
+                  }`}
+                >
+                  {backupImportFeedback.message}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <button
+                  type="button"
+                  disabled={syncingDualStorage || importingBackupJson}
+                  onClick={() => void handleSyncDualStorageNow()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs sm:text-sm font-bold disabled:opacity-60 cursor-pointer"
+                >
+                  {syncingDualStorage ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-4 h-4" />
+                  )}
+                  <span>Đồng bộ 2 bên ngay</span>
+                </button>
+
+                <input
+                  ref={backupFileInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  className="hidden"
+                  onChange={(e) => void handleImportBackupJsonFile(e.target.files?.[0] || null)}
+                />
+                <button
+                  type="button"
+                  disabled={importingBackupJson || syncingDualStorage}
+                  onClick={() => backupFileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs sm:text-sm font-semibold disabled:opacity-60 cursor-pointer"
+                >
+                  {importingBackupJson ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Database className="w-4 h-4 text-slate-600" />
+                  )}
+                  <span>Nhập điểm &amp; dữ liệu cũ (.json)</span>
+                </button>
+              </div>
+            </div>
+
             <div className="pt-1">
               <button
                 type="button"
@@ -1400,6 +1701,161 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
               </button>
             </div>
           </div>
+
+          <div className="space-y-6">
+            {/* GOOGLE DRIVE IMAGE STORAGE CARD */}
+            <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="space-y-1">
+                  <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
+                    <HardDrive className="w-5 h-5 text-emerald-700" />
+                    Kho lưu trữ ảnh Google Drive (15 GB miễn phí)
+                  </h2>
+                  <p className="text-sm text-slate-600 leading-relaxed">
+                    Đường dẫn Google Apps Script mặc định đã được <strong>gắn cứng trực tiếp vào mã nguồn</strong>{' '}
+                    và <strong>bật sẵn</strong> cho toàn bộ học sinh (không cần đọc/ghi cấu hình qua Firestore).
+                    Mọi ảnh bài làm tự luận sẽ lưu thẳng vào Google Drive của cô/thầy để giữ độ nét gốc
+                    và giảm ~99% hạn mức Firestore mỗi ngày.
+                  </p>
+                </div>
+                <span
+                  className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold border ${
+                    driveEnabled && isValidGoogleDriveWebhookUrl(driveWebhookInput)
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : 'bg-amber-50 border-amber-200 text-amber-800'
+                  }`}
+                >
+                  {driveEnabled && isValidGoogleDriveWebhookUrl(driveWebhookInput)
+                    ? 'Đang bật mặc định (Google Drive)'
+                    : 'Đang tạm tắt trên máy này'}
+                </span>
+              </div>
+
+              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs sm:text-sm text-slate-700 space-y-2.5">
+                <p className="font-bold text-slate-900">
+                  Mã Google Apps Script đang kết nối (dành cho trường hợp cần cập nhật lại script):
+                </p>
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyDriveAppsScript()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
+                  >
+                    {copiedAppsScript ? (
+                      <>
+                        <Check className="w-4 h-4 text-emerald-400" />
+                        <span>Đã sao chép mã Apps Script</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-4 h-4" />
+                        <span>Sao chép mã Apps Script</span>
+                      </>
+                    )}
+                  </button>
+                  <a
+                    href="https://script.google.com/home/start"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-semibold"
+                  >
+                    <span>Mở script.google.com</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                </div>
+
+                <details className="pt-1">
+                  <summary className="text-xs font-semibold text-slate-600 hover:text-slate-900 cursor-pointer select-none">
+                    Xem / chép thủ công mã Apps Script
+                  </summary>
+                  <pre className="mt-2 p-3 rounded-lg bg-slate-900 text-slate-100 text-[11px] leading-relaxed overflow-x-auto max-h-56 select-all">
+                    {GOOGLE_DRIVE_APPS_SCRIPT_CODE}
+                  </pre>
+                </details>
+              </div>
+
+              <div className="space-y-2">
+                <label
+                  htmlFor="gdrive-webhook-url"
+                  className="block text-xs font-bold text-slate-700"
+                >
+                  Đường dẫn Web app Google Apps Script (/exec) — Mặc định đã gắn sẵn
+                </label>
+                <input
+                  id="gdrive-webhook-url"
+                  type="url"
+                  value={driveWebhookInput}
+                  onChange={(e) => {
+                    setDriveWebhookInput(e.target.value);
+                    if (driveFeedback) setDriveFeedback(null);
+                  }}
+                  placeholder={DEFAULT_GOOGLE_DRIVE_WEBHOOK_URL}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 font-mono text-xs sm:text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                />
+              </div>
+
+              {driveFeedback && (
+                <div
+                  className={`p-3 rounded-xl text-xs sm:text-sm border ${
+                    driveFeedback.ok
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : 'bg-red-50 border-red-200 text-red-800'
+                  }`}
+                >
+                  {driveFeedback.message}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={driveTesting || driveSaving || !driveWebhookInput.trim()}
+                  onClick={() => void handleTestDriveConnection()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs sm:text-sm font-bold disabled:opacity-50 cursor-pointer"
+                >
+                  {driveTesting ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-700" />
+                  )}
+                  <span>Kiểm tra kết nối</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={driveSaving || driveTesting || !driveWebhookInput.trim()}
+                  onClick={() => void handleSaveDriveConfig(true)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs sm:text-sm font-bold disabled:opacity-50 cursor-pointer"
+                >
+                  {driveSaving ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <CloudUpload className="w-4 h-4" />
+                  )}
+                  <span>Lưu trên máy &amp; Bật Drive</span>
+                </button>
+                {driveWebhookInput.trim() !== DEFAULT_GOOGLE_DRIVE_WEBHOOK_URL && (
+                  <button
+                    type="button"
+                    disabled={driveSaving || driveTesting}
+                    onClick={() => void handleSaveDriveConfig(true, DEFAULT_GOOGLE_DRIVE_WEBHOOK_URL)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold disabled:opacity-50 cursor-pointer"
+                  >
+                    Khôi phục URL mặc định
+                  </button>
+                )}
+                {driveEnabled && (
+                  <button
+                    type="button"
+                    disabled={driveSaving || driveTesting}
+                    onClick={() => void handleSaveDriveConfig(false)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold disabled:opacity-50 cursor-pointer"
+                  >
+                    Tạm tắt
+                  </button>
+                )}
+              </div>
+            </div>
 
           <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
             <div className="space-y-1">
@@ -1482,6 +1938,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                 <ExternalLink className="w-4 h-4" />
               </a>
             </div>
+          </div>
           </div>
         </div>
       )}

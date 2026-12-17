@@ -266,6 +266,8 @@ export interface SubmissionDetail {
   nextAiRetryAt?: string | null;
   lastAiRetryAt?: string | null;
   pendingImageCount?: number;
+  packagedPdfUrl?: string | null;
+  pendingFirestoreSync?: boolean;
   rubricText?: string;
   examFullText?: string;
 }

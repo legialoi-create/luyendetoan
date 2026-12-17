@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { FileCheck2, ImageOff } from 'lucide-react';
+import { loadLocalDriveConfig, toProxiedDriveImageUrl } from '../../lib/googleDriveStorage.ts';
 
 interface ProtectedImageProps {
   src: string;
@@ -11,7 +12,7 @@ interface ProtectedImageProps {
 
 /**
  * Fetches protected submission images with Authorization Bearer header
- * so access tokens never appear in image URLs.
+ * (or proxies Google Drive images cleanly through same-origin backend).
  */
 export function ProtectedImage({ src, token, alt, className, onClick }: ProtectedImageProps) {
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
@@ -33,9 +34,10 @@ export function ProtectedImage({ src, token, alt, className, onClick }: Protecte
     setFailed(false);
     setObjectUrl(null);
 
-    fetch(src, {
-      headers: { Authorization: `Bearer ${token}` },
-    })
+    const resolvedSrc = toProxiedDriveImageUrl(src, loadLocalDriveConfig().webhookUrl);
+    const isDriveProxy = resolvedSrc.startsWith('/api/storage/gdrive-image');
+
+    fetch(resolvedSrc, token && !isDriveProxy ? { headers: { Authorization: `Bearer ${token}` } } : undefined)
       .then((res) => {
         if (!res.ok) throw new Error('Image load failed');
         return res.blob();
