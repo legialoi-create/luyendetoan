@@ -15,6 +15,7 @@ import {
   getPublicStatusFirestore,
   getPublicStudentsByClassFirestore,
   getPublicSubmissionFirestore,
+  getPublicSubmissionLookupFirestore,
   getSubmissionDetailAdminFirestore,
   getTeacherAnalyticsFirestore,
   getTeacherDashboardFirestore,
@@ -80,6 +81,13 @@ export async function apiJson<T>(
       throw new Error('Dữ liệu nộp bài không hợp lệ.');
     }
     return (await submitStudentExamFirestore(options.body)) as T;
+  }
+
+  if (pathname === '/api/public/submission-lookup' && method === 'GET') {
+    const className = qs.get('className') || '';
+    const studentId = Number(qs.get('studentId') || 0);
+    const examId = qs.get('examId') || '';
+    return (await getPublicSubmissionLookupFirestore(className, studentId, examId)) as T;
   }
 
   const publicSubMatch = pathname.match(/^\/api\/public\/submissions\/([^/]+)$/);

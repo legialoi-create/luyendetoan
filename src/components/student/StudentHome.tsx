@@ -12,14 +12,17 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { ClassInfo, PublicExam, StudentRecord } from '../../types.ts';
+import type { ClassInfo, PublicExam, StudentRecord, SubmissionStatus } from '../../types.ts';
 import { apiJson } from '../../lib/api.ts';
 import {
   clearStudentDraft,
   formatVnDateTime,
+  formatVnScore,
+  saveSubmissionReceipt,
   type StudentDraft,
   type StudentReceiptRecord,
 } from '../../lib/draftDb.ts';
+import type { PublicSubmissionLookupResult } from '../../lib/firestoreStore.ts';
 import mathStudyBanner from '../../assets/images/math_geometry_notebook_study_1797510599233.jpg';
 
 interface PublicStatusResponse {
@@ -88,6 +91,14 @@ export function StudentHome({
 
   const [selectedExamId, setSelectedExamId] = useState('');
   const [starting, setStarting] = useState(false);
+  const [openingSubmission, setOpeningSubmission] = useState(false);
+  const [checkingSubmission, setCheckingSubmission] = useState(false);
+  const [matchedSubmission, setMatchedSubmission] = useState<{
+    submissionId: string;
+    status?: SubmissionStatus;
+    submittedAt?: string;
+    officialTotal?: number | null;
+  } | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [bannerFailed, setBannerFailed] = useState(false);
 
@@ -235,6 +246,84 @@ export function StudentHome({
     [examsInGrade, selectedExamId]
   );
 
+  // Look up whether the selected student already submitted the selected exam (Firestore cross-device + local IndexedDB fallback)
+  useEffect(() => {
+    if (!selectedClass || !selectedStudent || !selectedExamId || !status?.isActive) {
+      setMatchedSubmission(null);
+      setCheckingSubmission(false);
+      return;
+    }
+
+    let active = true;
+    const normStudent = normalizeVietnamese(selectedStudent.fullName);
+    const localMatch =
+      receipts.find(
+        (r) =>
+          r.examId === selectedExamId &&
+          r.className.toUpperCase() === selectedClass.toUpperCase() &&
+          normalizeVietnamese(r.studentName) === normStudent
+      ) || null;
+
+    if (localMatch) {
+      setMatchedSubmission({
+        submissionId: localMatch.submissionId,
+        submittedAt: localMatch.submittedAt,
+      });
+    } else {
+      setMatchedSubmission(null);
+    }
+
+    setCheckingSubmission(true);
+    const qs = new URLSearchParams({
+      className: selectedClass,
+      studentId: String(selectedStudent.id),
+      examId: selectedExamId,
+    });
+    apiJson<PublicSubmissionLookupResult>(`/api/public/submission-lookup?${qs.toString()}`)
+      .then((res) => {
+        if (!active) return;
+        if (res.found && res.submissionId) {
+          setMatchedSubmission({
+            submissionId: res.submissionId,
+            status: res.status,
+            submittedAt: res.submittedAt,
+            officialTotal: res.officialTotal ?? null,
+          });
+        } else if (localMatch) {
+          apiJson<{
+            submission: {
+              id: string;
+              status: SubmissionStatus;
+              submittedAt: string;
+              officialScores: { total: number | null };
+            };
+          }>(`/api/public/submissions/${encodeURIComponent(localMatch.submissionId)}`)
+            .then((subRes) => {
+              if (!active) return;
+              setMatchedSubmission({
+                submissionId: subRes.submission.id,
+                status: subRes.submission.status,
+                submittedAt: subRes.submission.submittedAt,
+                officialTotal: subRes.submission.officialScores?.total ?? null,
+              });
+            })
+            .catch(() => {
+              // Keep local match info
+            });
+        }
+      })
+      .catch(() => {
+        // Keep local match if any
+      })
+      .finally(() => {
+        if (active) setCheckingSubmission(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [selectedClass, selectedStudent, selectedExamId, status?.isActive, receipts]);
+
   const isGuestPracticeMode = !loadingStudents && students.length === 0 && examsInGrade.length > 0;
   const canStart = Boolean(
     selectedExamId && !starting && ((selectedClass && selectedStudent) || isGuestPracticeMode)
@@ -285,6 +374,86 @@ export function StudentHome({
   function handleFormSubmit(e: React.FormEvent) {
     e.preventDefault();
     void triggerStartExam();
+  }
+
+  async function handleViewSubmittedExam() {
+    setFormError(null);
+    if (!selectedClass) {
+      setFormError('Em hãy chọn khối và lớp ở Bước 1 & Bước 2 để xem bài đã làm.');
+      return;
+    }
+    if (!selectedStudent) {
+      setFormError('Em hãy chọn đúng họ và tên trong danh sách lớp để xem bài đã làm.');
+      setPickerOpen(true);
+      return;
+    }
+    if (!selectedExamId) {
+      setFormError('Em hãy chọn đề thi cần xem kết quả ở Bước 4.');
+      return;
+    }
+
+    setOpeningSubmission(true);
+    try {
+      let targetSubmissionId = matchedSubmission?.submissionId || '';
+      let targetSubmittedAt = matchedSubmission?.submittedAt || new Date().toISOString();
+
+      if (!targetSubmissionId) {
+        const qs = new URLSearchParams({
+          className: selectedClass,
+          studentId: String(selectedStudent.id),
+          examId: selectedExamId,
+        });
+        const lookup = await apiJson<PublicSubmissionLookupResult>(
+          `/api/public/submission-lookup?${qs.toString()}`
+        );
+        if (lookup.found && lookup.submissionId) {
+          targetSubmissionId = lookup.submissionId;
+          targetSubmittedAt = lookup.submittedAt || targetSubmittedAt;
+        }
+      }
+
+      if (!targetSubmissionId) {
+        const normStudent = normalizeVietnamese(selectedStudent.fullName);
+        const localMatch = receipts.find(
+          (r) =>
+            r.examId === selectedExamId &&
+            r.className.toUpperCase() === selectedClass.toUpperCase() &&
+            normalizeVietnamese(r.studentName) === normStudent
+        );
+        if (localMatch) {
+          onOpenReceipt(localMatch);
+          return;
+        }
+        setFormError(
+          `Chưa tìm thấy bài đã nộp của ${selectedStudent.fullName} cho đề này. Nếu em đã nộp từ trước và giáo viên vừa chấm xong, hãy kiểm tra lại đúng họ tên/đề hoặc nhờ giáo viên mở lại cổng quản trị một lần để đồng bộ.`
+        );
+        return;
+      }
+
+      const receiptRecord: StudentReceiptRecord = {
+        submissionId: targetSubmissionId,
+        accessToken: targetSubmissionId,
+        className: selectedClass,
+        studentName: selectedStudent.fullName,
+        examId: selectedExamId,
+        examTitle:
+          selectedExamMeta?.title ||
+          `Đề ${String(selectedExamMeta?.examNumber || 1).padStart(2, '0')}`,
+        submittedAt: targetSubmittedAt,
+      };
+      try {
+        await saveSubmissionReceipt(receiptRecord);
+      } catch {
+        // Non-fatal if IndexedDB is unavailable
+      }
+      onOpenReceipt(receiptRecord);
+    } catch (err) {
+      setFormError(
+        err instanceof Error ? err.message : 'Không thể mở bài đã làm lúc này.'
+      );
+    } finally {
+      setOpeningSubmission(false);
+    }
   }
 
   async function handleResume() {
@@ -582,37 +751,88 @@ export function StudentHome({
                   </div>
                 )}
 
-                {/* Enter Exam Action Row */}
-                <div className="pt-1 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <p className="text-sm italic text-slate-600 truncate">
-                    {selectedStudent && selectedExamMeta
-                      ? `${selectedStudent.fullName} · Lớp ${selectedClass} · Đề ${String(
-                          selectedExamMeta.examNumber
-                        ).padStart(2, '0')}`
-                      : isGuestPracticeMode && selectedExamMeta
-                        ? `Chế độ xem & làm thử Đề ${String(
+                {/* Enter Exam & View Graded Submission Action Row (Focus Mode Target) */}
+                <div className="pt-1 flex flex-col gap-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-sm italic text-slate-600 truncate min-w-0">
+                      {selectedStudent && selectedExamMeta
+                        ? `${selectedStudent.fullName} · Lớp ${selectedClass} · Đề ${String(
                             selectedExamMeta.examNumber
-                          ).padStart(2, '0')} (chưa có DS lớp)`
-                        : 'Chọn đủ lớp, tên và đề rồi bấm Vào làm bài.'}
-                  </p>
-
-                  <button
-                    type="submit"
-                    disabled={!canStart}
-                    className="w-full sm:w-auto min-h-[48px] inline-flex items-center justify-center gap-2 px-7 py-2.5 rounded-xl bg-blue-800 hover:bg-blue-900 active:scale-[0.99] text-white text-base font-bold disabled:opacity-45 disabled:cursor-not-allowed transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
-                  >
-                    {starting ? (
-                      <>
-                        <Loader2 className="w-5 h-5 animate-spin" />
-                        <span>Đang mở đề...</span>
-                      </>
-                    ) : (
-                      <>
-                        <span>Vào làm bài</span>
-                        <ArrowRight className="w-5 h-5" />
-                      </>
+                          ).padStart(2, '0')}`
+                        : isGuestPracticeMode && selectedExamMeta
+                          ? `Chế độ xem & làm thử Đề ${String(
+                              selectedExamMeta.examNumber
+                            ).padStart(2, '0')} (chưa có DS lớp)`
+                          : 'Chọn đủ lớp, tên và đề rồi bấm Vào làm bài hoặc Xem bài đã làm.'}
+                    </p>
+                    {selectedStudent && selectedExamId && (
+                      <span className="text-xs font-semibold shrink-0">
+                        {checkingSubmission ? (
+                          <span className="text-slate-500">Đang kiểm tra bài đã nộp...</span>
+                        ) : matchedSubmission?.status === 'confirmed' ? (
+                          <span className="text-emerald-700">
+                            {matchedSubmission.officialTotal != null
+                              ? `Đã chấm xong: ${formatVnScore(matchedSubmission.officialTotal)} điểm`
+                              : 'Giáo viên đã chấm xong'}
+                          </span>
+                        ) : matchedSubmission ? (
+                          <span className="text-blue-700">Đã nộp · Chờ GV chấm điểm</span>
+                        ) : null}
+                      </span>
                     )}
-                  </button>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-end gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleViewSubmittedExam()}
+                      disabled={openingSubmission}
+                      className={`w-full sm:w-auto min-h-[48px] inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl border-2 text-[15px] font-bold transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
+                        matchedSubmission
+                          ? 'border-emerald-600 bg-emerald-50 hover:bg-emerald-100 text-emerald-950 shadow-xs'
+                          : 'border-slate-300 bg-white hover:bg-slate-50 text-slate-800'
+                      }`}
+                    >
+                      {openingSubmission ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin text-emerald-700" />
+                          <span>Đang mở bài...</span>
+                        </>
+                      ) : (
+                        <>
+                          <FileCheck2
+                            className={`w-4 h-4 ${
+                              matchedSubmission ? 'text-emerald-700' : 'text-slate-600'
+                            }`}
+                          />
+                          <span>
+                            {matchedSubmission?.status === 'confirmed' &&
+                            matchedSubmission.officialTotal != null
+                              ? `Xem bài đã làm (${formatVnScore(matchedSubmission.officialTotal)} đ)`
+                              : 'Xem bài đã làm'}
+                          </span>
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="submit"
+                      disabled={!canStart}
+                      className="w-full sm:w-auto min-h-[48px] inline-flex items-center justify-center gap-2 px-7 py-2.5 rounded-xl bg-blue-800 hover:bg-blue-900 active:scale-[0.99] text-white text-base font-bold disabled:opacity-45 disabled:cursor-not-allowed transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
+                    >
+                      {starting ? (
+                        <>
+                          <Loader2 className="w-5 h-5 animate-spin" />
+                          <span>Đang mở đề...</span>
+                        </>
+                      ) : (
+                        <>
+                          <span>Vào làm bài</span>
+                          <ArrowRight className="w-5 h-5" />
+                        </>
+                      )}
+                    </button>
+                  </div>
                 </div>
               </form>
             )}
@@ -693,35 +913,58 @@ export function StudentHome({
 
       {/* Mobile Sticky Bottom CTA Bar (< lg, 64px height = ~8% of phone screen; hidden while picker open) */}
       {status?.isActive && !pickerOpen && (
-        <div className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 px-4 pt-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))]">
-          <div className="flex items-center justify-between gap-3">
-            <div className="min-w-0">
+        <div className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 px-3.5 pt-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))]">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0 flex-1">
               <p className="text-xs font-bold text-slate-900 truncate">
                 {selectedStudent
                   ? `${selectedStudent.fullName} · ${selectedClass}`
                   : `Lớp ${selectedClass || '—'} · Chưa chọn tên`}
               </p>
               <p className="text-xs text-slate-500 truncate">
-                {selectedExamMeta
-                  ? `Đề ${String(selectedExamMeta.examNumber).padStart(2, '0')}`
-                  : 'Chưa chọn đề'}
+                {matchedSubmission?.status === 'confirmed' && matchedSubmission.officialTotal != null
+                  ? `Đã chấm: ${formatVnScore(matchedSubmission.officialTotal)} đ`
+                  : selectedExamMeta
+                    ? `Đề ${String(selectedExamMeta.examNumber).padStart(2, '0')}`
+                    : 'Chưa chọn đề'}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => void triggerStartExam()}
-              disabled={starting}
-              className="min-h-[46px] inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-xl bg-blue-800 hover:bg-blue-900 active:scale-[0.99] text-white text-[15px] font-bold disabled:opacity-50 transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
-            >
-              {starting ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <>
-                  <span>Vào làm bài</span>
-                  <ArrowRight className="w-4 h-4" />
-                </>
-              )}
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleViewSubmittedExam()}
+                disabled={openingSubmission}
+                className={`min-h-[46px] inline-flex items-center justify-center gap-1 px-3 py-2 rounded-xl border text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer ${
+                  matchedSubmission
+                    ? 'border-emerald-600 bg-emerald-50 text-emerald-950'
+                    : 'border-slate-300 bg-white text-slate-800'
+                }`}
+              >
+                {openingSubmission ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <>
+                    <FileCheck2 className="w-4 h-4 text-emerald-700" />
+                    <span>Xem bài</span>
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => void triggerStartExam()}
+                disabled={starting}
+                className="min-h-[46px] inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-blue-800 hover:bg-blue-900 active:scale-[0.99] text-white text-sm font-bold disabled:opacity-50 transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
+              >
+                {starting ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <>
+                    <span>Làm bài</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </>
+                )}
+              </button>
+            </div>
           </div>
         </div>
       )}

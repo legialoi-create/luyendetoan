@@ -729,6 +729,64 @@
         "action",
         "createdAt"
       ]
+    },
+    "SubmissionLookup": {
+      "title": "SubmissionLookup",
+      "description": "Deterministic lookup pointer mapping (className, studentId, examId) to the latest submissionId.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Deterministic lookup key className__studentId__examId."
+        },
+        "submissionId": {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Latest submission document ID for this student and exam."
+        },
+        "className": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_\\-]+$",
+          "description": "Class code."
+        },
+        "studentId": {
+          "type": "integer",
+          "description": "Numeric student ID."
+        },
+        "examId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Referenced Exam ID."
+        },
+        "submittedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp of the latest submission."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "id",
+        "submissionId",
+        "className",
+        "studentId",
+        "examId",
+        "submittedAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -767,6 +825,10 @@
     "/submissions/{submissionId}/pendingImages/{imageId}": {
       "schema": { "$ref": "#/entities/SubmissionPendingImage" },
       "description": "Temporary compressed photos for congested submissions pending AI retry; teacher-read/delete only."
+    },
+    "/submissionLookup/{lookupId}": {
+      "schema": { "$ref": "#/entities/SubmissionLookup" },
+      "description": "Deterministic pointer enabling students to view their graded submission from any device."
     },
     "/gradeHistory/{entryId}": {
       "schema": { "$ref": "#/entities/GradeHistoryEntry" },

@@ -913,6 +913,22 @@ export async function submitStudentExamFirestore(
     handleFirestoreError(err, OperationType.CREATE, `submissions/${submissionId}`);
   }
 
+  // Record deterministic lookup pointer so the student can view their graded paper from any device
+  const lookupId = buildSubmissionLookupId(className, safeStudentNumericId, examSnap.id);
+  try {
+    await setDoc(doc(db, 'submissionLookup', lookupId), {
+      id: lookupId,
+      submissionId,
+      className,
+      studentId: safeStudentNumericId,
+      examId: examSnap.id,
+      submittedAt: nowIso,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (lookupErr) {
+    console.warn('Could not update submissionLookup:', lookupErr);
+  }
+
   // Save temporary compressed photos sequentially until teacher confirms official scores
   if (pendingImagesToSave.length > 0) {
     for (const pImg of pendingImagesToSave) {
@@ -933,6 +949,73 @@ export async function submitStudentExamFirestore(
   }
 
   return { submissionId, accessToken: submissionId };
+}
+
+export function buildSubmissionLookupId(
+  className: string,
+  studentId: number,
+  examId: string
+): string {
+  const cleanClass = normalizeClassCode(className);
+  const safeSid = Math.max(1, Math.round(Number(studentId) || 1));
+  const safeExam = String(examId || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 64);
+  return `${cleanClass}__${safeSid}__${safeExam}`.slice(0, 128);
+}
+
+export interface PublicSubmissionLookupResult {
+  found: boolean;
+  submissionId?: string;
+  status?: SubmissionStatus;
+  submittedAt?: string;
+  confirmedAt?: string | null;
+  officialTotal?: number | null;
+  aiTotal?: number | null;
+}
+
+export async function getPublicSubmissionLookupFirestore(
+  className: string,
+  studentId: number,
+  examId: string
+): Promise<PublicSubmissionLookupResult> {
+  const cleanClass = normalizeClassCode(className);
+  const safeSid = Math.max(1, Math.round(Number(studentId) || 0));
+  const cleanExamId = String(examId || '').trim();
+  if (!cleanClass || safeSid < 1 || !cleanExamId) {
+    return { found: false };
+  }
+  const lookupId = buildSubmissionLookupId(cleanClass, safeSid, cleanExamId);
+  try {
+    const lookupSnap = await getDoc(doc(db, 'submissionLookup', lookupId));
+    if (!lookupSnap.exists()) {
+      return { found: false };
+    }
+    const lookupData = lookupSnap.data() as {
+      submissionId?: string;
+      submittedAt?: string;
+    };
+    if (!lookupData.submissionId) {
+      return { found: false };
+    }
+    const subSnap = await getDoc(doc(db, 'submissions', lookupData.submissionId));
+    if (!subSnap.exists()) {
+      return { found: false };
+    }
+    const subData = subSnap.data() as FirestoreSubmissionDoc;
+    return {
+      found: true,
+      submissionId: subData.id,
+      status: subData.status,
+      submittedAt: subData.submittedAt,
+      confirmedAt: subData.confirmedAt ?? null,
+      officialTotal: subData.officialScores?.total ?? null,
+      aiTotal: subData.aiScores?.total ?? null,
+    };
+  } catch {
+    return { found: false };
+  }
 }
 
 export async function getPublicSubmissionFirestore(
@@ -2127,6 +2210,21 @@ export async function confirmSubmissionAdminFirestore(
       createdAt: serverTimestamp(),
     });
 
+    const lookupId = buildSubmissionLookupId(
+      current.className,
+      Number(current.studentId) || 1,
+      current.examId
+    );
+    batch.set(doc(db, 'submissionLookup', lookupId), {
+      id: lookupId,
+      submissionId,
+      className: normalizeClassCode(current.className),
+      studentId: Math.max(1, Math.round(Number(current.studentId) || 1)),
+      examId: current.examId,
+      submittedAt: current.submittedAt || nowIso,
+      updatedAt: serverTimestamp(),
+    });
+
     await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `submissions/${submissionId}`);
@@ -2531,21 +2629,102 @@ export async function regradeSubmissionAdminFirestore(
 
 export async function deleteSubmissionAdminFirestore(submissionId: string): Promise<{ ok: boolean }> {
   try {
-    const pendingSnap = await getDocs(
-      query(collection(db, 'submissions', submissionId, 'pendingImages'), limit(25))
-    );
+    const subRef = doc(db, 'submissions', submissionId);
+    const [subSnap, pendingSnap] = await Promise.all([
+      getDoc(subRef),
+      getDocs(query(collection(db, 'submissions', submissionId, 'pendingImages'), limit(25))),
+    ]);
+    let matchingLookupRef: ReturnType<typeof doc> | null = null;
+    if (subSnap.exists()) {
+      const subData = subSnap.data() as FirestoreSubmissionDoc;
+      const lookupId = buildSubmissionLookupId(subData.className, subData.studentId, subData.examId);
+      const lRef = doc(db, 'submissionLookup', lookupId);
+      const lSnap = await getDoc(lRef);
+      if (lSnap.exists() && (lSnap.data() as { submissionId?: string }).submissionId === submissionId) {
+        matchingLookupRef = lRef;
+      }
+    }
     const batch = writeBatch(db);
     for (const pDoc of pendingSnap.docs) {
       batch.delete(pDoc.ref);
     }
     batch.delete(doc(db, 'submissions', submissionId, 'private', 'teacher'));
-    batch.delete(doc(db, 'submissions', submissionId));
+    if (matchingLookupRef) {
+      batch.delete(matchingLookupRef);
+    }
+    batch.delete(subRef);
     await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `submissions/${submissionId}`);
   }
   await writeAuditLog('teacher', getCurrentTeacherLabel(), 'submission_deleted', 'submission', submissionId);
   return { ok: true };
+}
+
+const LOOKUP_BACKFILL_FLAG_KEY = 'math_submission_lookup_backfill_v1';
+
+export async function backfillSubmissionLookupAdminFirestore(): Promise<{ synced: number }> {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage.getItem(LOOKUP_BACKFILL_FLAG_KEY) === '1') {
+      return { synced: 0 };
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+
+  const allSubs = await fetchAllAdminSubmissions();
+  if (allSubs.length === 0) {
+    try {
+      if (typeof window !== 'undefined') window.localStorage.setItem(LOOKUP_BACKFILL_FLAG_KEY, '1');
+    } catch {
+      // ignore
+    }
+    return { synced: 0 };
+  }
+
+  const bestByKey = new Map<string, FirestoreSubmissionDoc>();
+  for (const sub of allSubs) {
+    const key = buildSubmissionLookupId(sub.className, sub.studentId, sub.examId);
+    const prev = bestByKey.get(key);
+    if (!prev) {
+      bestByKey.set(key, sub);
+      continue;
+    }
+    const prevConfirmed = prev.status === 'confirmed';
+    const currConfirmed = sub.status === 'confirmed';
+    if (currConfirmed && !prevConfirmed) {
+      bestByKey.set(key, sub);
+    } else if (currConfirmed === prevConfirmed && (sub.submittedAt || '') > (prev.submittedAt || '')) {
+      bestByKey.set(key, sub);
+    }
+  }
+
+  const entries = Array.from(bestByKey.entries());
+  let synced = 0;
+  for (let i = 0; i < entries.length; i += 350) {
+    const slice = entries.slice(i, i + 350);
+    const batch = writeBatch(db);
+    for (const [lookupId, sub] of slice) {
+      batch.set(doc(db, 'submissionLookup', lookupId), {
+        id: lookupId,
+        submissionId: sub.id,
+        className: normalizeClassCode(sub.className),
+        studentId: Math.max(1, Math.round(Number(sub.studentId) || 1)),
+        examId: sub.examId,
+        submittedAt: sub.submittedAt || new Date().toISOString(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+    synced += slice.length;
+  }
+
+  try {
+    if (typeof window !== 'undefined') window.localStorage.setItem(LOOKUP_BACKFILL_FLAG_KEY, '1');
+  } catch {
+    // ignore
+  }
+  return { synced };
 }
 
 // ============================================================================

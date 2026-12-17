@@ -247,6 +247,18 @@ service cloud.firestore {
         && data.createdAt == request.time;
     }
 
+    function isValidSubmissionLookup(data, lookupId) {
+      return data.keys().hasAll(['id', 'submissionId', 'className', 'studentId', 'examId', 'submittedAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'submissionId', 'className', 'studentId', 'examId', 'submittedAt', 'updatedAt'])
+        && isValidId(data.id) && data.id == lookupId && data.id.size() <= 128
+        && isValidId(data.submissionId) && data.submissionId.size() >= 20 && data.submissionId.size() <= 64
+        && isValidClassCode(data.className)
+        && data.studentId is int && data.studentId >= 1 && data.studentId <= 999999999999
+        && isValidId(data.examId) && data.examId.size() <= 64
+        && data.submittedAt is string && data.submittedAt.size() >= 1 && data.submittedAt.size() <= 64
+        && data.updatedAt == request.time;
+    }
+
     function isValidGradeHistory(data) {
       return data.keys().hasAll(['numericId', 'submissionId', 'action', 'actor', 'createdAt'])
         && data.keys().hasOnly([
@@ -416,6 +428,37 @@ service cloud.firestore {
         allow create: if true;
         allow update: if false;
       }
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /submissionLookup/{lookupId}
+    // -------------------------------------------------------------------------
+    match /submissionLookup/{lookupId} {
+      allow get: if isValidId(lookupId);
+      allow list: if isAdmin();
+      allow create: if isValidId(lookupId)
+        && isValidSubmissionLookup(incoming(), lookupId)
+        && exists(/databases/$(database)/documents/submissions/$(incoming().submissionId))
+        && get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.className == incoming().className
+        && get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.studentId == incoming().studentId
+        && get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.examId == incoming().examId;
+      allow update: if isValidId(lookupId)
+        && isValidSubmissionLookup(incoming(), lookupId)
+        && incoming().id == existing().id
+        && incoming().className == existing().className
+        && incoming().studentId == existing().studentId
+        && incoming().examId == existing().examId
+        && (
+          isAdmin() ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['submissionId', 'submittedAt', 'updatedAt'])
+            && exists(/databases/$(database)/documents/submissions/$(incoming().submissionId))
+            && get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.className == incoming().className
+            && get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.studentId == incoming().studentId
+            && get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.examId == incoming().examId
+          )
+        );
+      allow delete: if isAdmin() && isValidId(lookupId);
     }
 
     // -------------------------------------------------------------------------

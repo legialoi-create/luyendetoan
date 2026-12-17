@@ -31,6 +31,7 @@ import { GRADE_LEVELS } from '../../types.ts';
 import { apiJson } from '../../lib/api.ts';
 import {
   autoPurgeExpiredPendingImagesFirestore,
+  backfillSubmissionLookupAdminFirestore,
   checkLocalSeedAvailable,
   getExamImageStorageStatsFirestore,
   purgeExamPendingImagesAdminFirestore,
@@ -276,6 +277,9 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
       .catch(() => {
         // Non-fatal
       });
+    void backfillSubmissionLookupAdminFirestore().catch(() => {
+      // Non-fatal
+    });
   }, [refreshCore, loadExamImageStats]);
 
   useEffect(() => {
