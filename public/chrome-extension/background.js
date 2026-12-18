@@ -396,6 +396,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         examTitle: payload.examTitle || '',
         targetUrl,
         skillCommand: normalizeSkillCommand(payload.skillCommand),
+        gradingSkillPrompt: payload.gradingSkillPrompt || '',
         promptText: payload.promptText || '',
         attachmentDataUrl,
         attachmentFileName,

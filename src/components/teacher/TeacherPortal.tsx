@@ -2162,7 +2162,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                 Chấm bài bằng Skill trên Google Gemini
               </h2>
               <p className="text-sm text-slate-600 leading-relaxed">
-                Mọi bài học sinh nộp đều chờ giáo viên chấm. Khi mở từng bài, bấm nút <strong>AI chấm</strong> để hệ thống đóng gói 1 tệp PDF trọn bộ (Đề + Đáp án + Bảng 16 câu Trắc nghiệm + Ảnh viết tay đã xoay thẳng &amp; cắt lề trống), Tiện ích Chrome bản {REQUIRED_EXTENSION_VERSION} tự xếp hàng trên 1 tab Gemini, tải thẳng PDF lên, gọi <strong>{skillCmdInput}</strong> và kéo kết quả <code>&lt;GRADING_JSON&gt;</code> về cho giáo viên duyệt.
+                Mọi bài học sinh nộp đều chờ giáo viên chấm. Khi mở từng bài, bấm nút <strong>Chấm bằng AI</strong> để hệ thống gom Đề + Đáp án + Bài trắc nghiệm + Bài viết tay sang 1 tệp PDF lưu vào bộ nhớ tạm, tự gọi Gemini đưa Skill (<strong>{skillCmdInput}</strong>) + PDF để chấm và tự động lấy kết quả về trạng thái <strong>Chờ giáo viên xác nhận</strong>.
               </p>
             </div>
 
@@ -2481,8 +2481,8 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                     </p>
                     <p className="text-xs text-blue-900 mt-0.5">
                       {extensionReady
-                        ? `Trạng thái: Đã phát hiện tiện ích (v${extensionVersion || 'cũ'})! ${extensionVersion === REQUIRED_EXTENSION_VERSION ? `Sẵn sàng mở Gemini, tải thẳng PDF trọn bộ, gọi ${skillCmdInput} và kéo điểm về.` : `Hãy cập nhật lên bản ${REQUIRED_EXTENSION_VERSION} bên phải.`}`
-                        : `Trạng thái: Chưa phát hiện tiện ích trên trình duyệt này. Tải về bản ${REQUIRED_EXTENSION_VERSION} để bấm AI chấm gửi thẳng PDF sang Gemini.`}
+                        ? `Trạng thái: Đã phát hiện tiện ích (v${extensionVersion || 'đã cài'})! Sẵn sàng mở Gemini, gửi Skill & PDF lưu tạm và tự lấy kết quả về Chờ xác nhận.${extensionVersion && extensionVersion !== REQUIRED_EXTENSION_VERSION ? ` (Có bản mới ${REQUIRED_EXTENSION_VERSION} bên phải nếu cần cập nhật)` : ''}`
+                        : `Trạng thái: Chưa phát hiện tiện ích trên trình duyệt này. Tải về bản ${REQUIRED_EXTENSION_VERSION} để bấm Chấm bằng AI gửi thẳng PDF sang Gemini.`}
                     </p>
                   </div>
                   <button

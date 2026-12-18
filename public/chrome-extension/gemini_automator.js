@@ -523,7 +523,7 @@
     const cleanNeedle = String(skillCmd || '')
       .replace(/^[@/]+/, '')
       .toLowerCase();
-    if (!cleanNeedle) return;
+    if (!cleanNeedle) return false;
 
     for (let attempt = 0; attempt < 6; attempt++) {
       const options = Array.from(
@@ -536,10 +536,11 @@
       if (match) {
         match.click();
         await sleep(350);
-        return;
+        return true;
       }
       await sleep(200);
     }
+    return false;
   }
 
   async function runAutomation(job) {
@@ -629,14 +630,28 @@
 
       showOverlay(`Đang điền lệnh gọi skill ${skillCmd}...`, { onCancel });
 
-      // Idempotent guard: insert skill command ONCE per jobId and only if not already in composer
+      // Idempotent guard: insert skill command / full Skill prompt ONCE per jobId
       if (!TYPED_JOBS.has(job.jobId)) {
         TYPED_JOBS.add(job.jobId);
         const existingText = getComposerText(composer).trim();
         if (!existingText.includes(skillCmd)) {
           insertTextIntoComposer(composer, `${skillCmd} `);
           await sleep(500);
-          await selectMatchingSkillSuggestionIfOpen(skillCmd);
+          const matchedGem = await selectMatchingSkillSuggestionIfOpen(skillCmd);
+          const fallbackSkill = String(job.gradingSkillPrompt || job.promptText || '').trim();
+          if (!matchedGem && fallbackSkill) {
+            insertTextIntoComposer(
+              composer,
+              `\nChấm bài trong tệp PDF đính kèm theo đúng Skill dưới đây và xuất <GRADING_JSON>:\n${fallbackSkill}`
+            );
+            await sleep(300);
+          } else {
+            insertTextIntoComposer(
+              composer,
+              'Hãy chấm toàn bộ bài làm trong tệp PDF đính kèm theo đúng Skill và xuất khối <GRADING_JSON>...</GRADING_JSON> ở cuối.'
+            );
+            await sleep(200);
+          }
         }
       }
 

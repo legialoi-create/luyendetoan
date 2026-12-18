@@ -1451,9 +1451,14 @@ export async function buildSubmissionPdfPackage(
   let mergedPdfCount = 0;
   for (const pdfMeta of orderedPdfs) {
     try {
-      const res = await fetch(
+      const resolvedPdfUrl = toProxiedDriveImageUrl(
         pdfMeta.url,
-        token ? { headers: { Authorization: `Bearer ${token}` } } : undefined
+        loadLocalDriveConfig().webhookUrl
+      );
+      const isDriveProxy = resolvedPdfUrl.startsWith('/api/storage/gdrive-image');
+      const res = await fetch(
+        resolvedPdfUrl,
+        token && !isDriveProxy ? { headers: { Authorization: `Bearer ${token}` } } : undefined
       );
       if (!res.ok) continue;
       const srcBytes = await res.arrayBuffer();
