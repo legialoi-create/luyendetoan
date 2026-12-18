@@ -1,5 +1,6 @@
 import {
   addStudentFirestore,
+  batchConfirmHighConfidenceSubmissionsFirestore,
   confirmIntegrityFirestore,
   confirmSubmissionAdminFirestore,
   createClassFirestore,
@@ -11,6 +12,7 @@ import {
   downloadGradebookExcelFirestore,
   getClassExamGradebookFirestore,
   getClassSummaryGradebookFirestore,
+  getDualStorageSyncStatusFirestore,
   getPublicExamDetailFirestore,
   getPublicStatusFirestore,
   getPublicStudentsByClassFirestore,
@@ -20,14 +22,17 @@ import {
   getTeacherAnalyticsFirestore,
   getTeacherDashboardFirestore,
   importExamsDocxFirestore,
+  importOfflineEmergencyZipFirestore,
   importStudentsExcelFirestore,
   listAuditLogsFirestore,
   listClassStudentsAdminFirestore,
   listSubmissionsAdminFirestore,
   listTeacherExamsFirestore,
   regradeSubmissionAdminFirestore,
+  saveAiGradingPendingReviewFirestore,
   saveManualExamFirestore,
   submitStudentExamFirestore,
+  syncDualStorageNowFirestore,
   updateStudentFirestore,
 } from './firestoreStore.ts';
 
@@ -195,6 +200,42 @@ export async function apiJson<T>(
       decodeURIComponent(teacherSubConfirmMatch[1]),
       body as Parameters<typeof confirmSubmissionAdminFirestore>[1]
     )) as T;
+  }
+
+  const teacherSubAiGradeMatch = pathname.match(/^\/api\/teacher\/submissions\/([^/]+)\/ai-grade$/);
+  if (teacherSubAiGradeMatch && (method === 'PUT' || method === 'POST')) {
+    const body = parseBodyJson(options.body);
+    return (await saveAiGradingPendingReviewFirestore(
+      decodeURIComponent(teacherSubAiGradeMatch[1]),
+      body as Parameters<typeof saveAiGradingPendingReviewFirestore>[1]
+    )) as T;
+  }
+
+  if (pathname === '/api/teacher/submissions/batch-confirm' && method === 'POST') {
+    const body = parseBodyJson(options.body);
+    const targetIds = Array.isArray(body.submissionIds)
+      ? body.submissionIds.map((x) => String(x))
+      : undefined;
+    return (await batchConfirmHighConfidenceSubmissionsFirestore(targetIds)) as T;
+  }
+
+  if (pathname === '/api/teacher/dual-storage/status' && method === 'GET') {
+    return (await getDualStorageSyncStatusFirestore()) as T;
+  }
+
+  if (pathname === '/api/teacher/dual-storage/sync' && method === 'POST') {
+    return (await syncDualStorageNowFirestore()) as T;
+  }
+
+  if (pathname === '/api/teacher/offline-zip/import' && method === 'POST') {
+    if (!(options.body instanceof FormData)) {
+      throw new Error('Thiếu tệp gói nộp bài ngoại tuyến (.zip).');
+    }
+    const zipFile = options.body.get('file');
+    if (!(zipFile instanceof File)) {
+      throw new Error('Tệp gói nộp bài ngoại tuyến (.zip) không hợp lệ.');
+    }
+    return (await importOfflineEmergencyZipFirestore(zipFile)) as T;
   }
 
   const teacherSubRegradeMatch = pathname.match(/^\/api\/teacher\/submissions\/([^/]+)\/regrade$/);

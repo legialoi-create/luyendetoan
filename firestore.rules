@@ -60,6 +60,14 @@ service cloud.firestore {
       return val == null || ((val is int || val is float) && val >= minVal && val <= maxVal);
     }
 
+    function isValidWebhookUrl(val) {
+      return val == null || (
+        val is string &&
+        val.size() <= 300 &&
+        (val == '' || val.matches('^https://script\\.google\\.com/macros/s/[a-zA-Z0-9_\\-]+/exec$'))
+      );
+    }
+
     function isValidScoreSummary(s) {
       return s is map
         && s.keys().hasAll(['reading', 'paragraph', 'essay', 'total'])
@@ -89,7 +97,8 @@ service cloud.firestore {
           'schoolName', 'schoolYear', 'isActive', 'isPublic',
           'confirmedAt', 'confirmedBy', 'wordFilename',
           'declaredExamCountInTitle', 'importWarnings',
-          'driveStorageEnabled', 'driveWebhookUrl', 'updatedAt'
+          'driveStorageEnabled', 'driveWebhookUrl', 'driveBackupWebhookUrl',
+          'catalogVersion', 'updatedAt'
         ])
         && data.schoolName is string && data.schoolName.size() >= 1 && data.schoolName.size() <= 200
         && data.schoolYear is string && data.schoolYear.size() >= 1 && data.schoolYear.size() <= 50
@@ -101,7 +110,43 @@ service cloud.firestore {
         && (!('declaredExamCountInTitle' in data) || data.declaredExamCountInTitle == null || (data.declaredExamCountInTitle is int && data.declaredExamCountInTitle >= 0 && data.declaredExamCountInTitle <= 100))
         && (!('importWarnings' in data) || (data.importWarnings is list && data.importWarnings.size() <= 20 && (data.importWarnings.size() == 0 || (data.importWarnings[0] is string && data.importWarnings[0].size() <= 500))))
         && (!('driveStorageEnabled' in data) || data.driveStorageEnabled is bool)
-        && (!('driveWebhookUrl' in data) || (data.driveWebhookUrl == null || (data.driveWebhookUrl is string && data.driveWebhookUrl.size() <= 300 && (data.driveWebhookUrl == '' || data.driveWebhookUrl.matches('^https://script\\.google\\.com/macros/s/[a-zA-Z0-9_\\-]+/exec$')))))
+        && (!('driveWebhookUrl' in data) || isValidWebhookUrl(data.driveWebhookUrl))
+        && (!('driveBackupWebhookUrl' in data) || isValidWebhookUrl(data.driveBackupWebhookUrl))
+        && (!('catalogVersion' in data) || (data.catalogVersion is int && data.catalogVersion >= 0))
+        && data.updatedAt == request.time;
+    }
+
+    function isValidSettingsMeta(data) {
+      return data.keys().hasAll(['catalogVersion', 'isActive', 'activeExamIds', 'updatedAt'])
+        && data.keys().hasOnly(['catalogVersion', 'isActive', 'activeExamIds', 'updatedAt'])
+        && data.catalogVersion is int && data.catalogVersion >= 0
+        && data.isActive is bool
+        && data.activeExamIds is list && data.activeExamIds.size() <= 100
+        && (data.activeExamIds.size() == 0 || (data.activeExamIds[0] is string && data.activeExamIds[0].size() <= 64))
+        && data.updatedAt == request.time;
+    }
+
+    function isValidPublicCatalog(data, catalogId) {
+      return catalogId == 'v1'
+        && data.keys().hasAll(['catalogVersion', 'schoolName', 'schoolYear', 'isActive', 'classes', 'exams', 'updatedAt'])
+        && data.keys().hasOnly(['catalogVersion', 'schoolName', 'schoolYear', 'isActive', 'classes', 'exams', 'updatedAt'])
+        && data.catalogVersion is int && data.catalogVersion >= 0
+        && data.schoolName is string && data.schoolName.size() >= 1 && data.schoolName.size() <= 200
+        && data.schoolYear is string && data.schoolYear.size() >= 1 && data.schoolYear.size() <= 50
+        && data.isActive is bool
+        && data.classes is list && data.classes.size() <= 100
+        && data.exams is list && data.exams.size() <= 100
+        && data.updatedAt == request.time;
+    }
+
+    function isValidStudentsByClass(data, classId) {
+      return isValidClassCode(classId)
+        && data.keys().hasAll(['className', 'gradeLevel', 'catalogVersion', 'students', 'updatedAt'])
+        && data.keys().hasOnly(['className', 'gradeLevel', 'catalogVersion', 'students', 'updatedAt'])
+        && data.className == classId
+        && isValidGradeLevel(data.gradeLevel)
+        && data.catalogVersion is int && data.catalogVersion >= 0
+        && data.students is list && data.students.size() <= 200
         && data.updatedAt == request.time;
     }
 
@@ -150,6 +195,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'id', 'gradeLevel', 'examNumber', 'title', 'fullText', 'readingPassage',
           'questions', 'isValid', 'hasRubric', 'encryptedRubric', 'sourceFilename',
+          'durationMinutes', 'mcqCount', 'essayCount',
           'isPublished', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.id) && data.id == examId && data.id.size() <= 64
@@ -163,6 +209,9 @@ service cloud.firestore {
         && data.hasRubric is bool
         && data.encryptedRubric is string && data.encryptedRubric.size() <= 90000
         && data.sourceFilename is string && data.sourceFilename.size() <= 255
+        && (!('durationMinutes' in data) || (data.durationMinutes is int && data.durationMinutes >= 5 && data.durationMinutes <= 300))
+        && (!('mcqCount' in data) || (data.mcqCount is int && data.mcqCount >= 0 && data.mcqCount <= 100))
+        && (!('essayCount' in data) || (data.essayCount is int && data.essayCount >= 0 && data.essayCount <= 50))
         && data.isPublished is bool
         && data.createdAt is timestamp
         && data.updatedAt == request.time;
@@ -170,11 +219,12 @@ service cloud.firestore {
 
     function isValidExamRubric(data, examId) {
       return data.keys().hasAll(['examId', 'gradeLevel', 'examNumber', 'rubricText', 'sourceFilename', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['examId', 'gradeLevel', 'examNumber', 'rubricText', 'sourceFilename', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['examId', 'gradeLevel', 'examNumber', 'rubricText', 'skillPrompt', 'sourceFilename', 'createdAt', 'updatedAt'])
         && isValidId(data.examId) && data.examId == examId && data.examId.size() <= 64
         && isValidGradeLevel(data.gradeLevel)
         && data.examNumber is int && data.examNumber >= 1 && data.examNumber <= 50
         && data.rubricText is string && data.rubricText.size() <= 60000
+        && (!('skillPrompt' in data) || isOptString(data.skillPrompt, 20000))
         && data.sourceFilename is string && data.sourceFilename.size() <= 255
         && data.createdAt is timestamp
         && data.updatedAt == request.time;
@@ -188,38 +238,66 @@ service cloud.firestore {
           'aiScores', 'officialScores', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'id', 'studentDocId', 'studentId', 'gradeLevel', 'className', 'studentName',
+          'id', 'clientSubmissionKey', 'studentDocId', 'studentId', 'orderIndex',
+          'gradeLevel', 'className', 'studentName',
           'examId', 'examTitle', 'status', 'progressStep', 'progressMessage',
-          'submittedAt', 'durationUsedSec', 'typedAnswers', 'images',
-          'ocrResult', 'aiResult', 'teacherAdjustedResult',
+          'submittedAt', 'durationUsedSec', 'typedAnswers',
+          'mcqAnswers', 'mcqScore', 'mcqDetail',
+          'aiEssayScore', 'aiTotalScore', 'finalEssayScore', 'finalTotalScore',
+          'storageProvider', 'driveFolderId', 'driveFiles',
+          'images', 'ocrResult', 'aiResult', 'aiFeedback', 'teacherAdjustedResult',
           'aiScores', 'officialScores', 'confirmedBy', 'confirmedAt',
+          'teacherConfirmedBy', 'teacherConfirmedAt',
+          'needsTeacherReview', 'reviewReason',
           'adjustmentReason', 'errorMessage',
           'aiRetryPending', 'aiRetryCount', 'nextAiRetryAt', 'lastAiRetryAt', 'pendingImageCount',
+          'packagedPdfUrl', 'pendingFirestoreSync',
           'createdAt', 'updatedAt'
         ])
         && isValidId(data.id) && data.id == submissionId && data.id.size() >= 20 && data.id.size() <= 64
+        && (!('clientSubmissionKey' in data) || isOptString(data.clientSubmissionKey, 128))
         && isValidId(data.studentDocId) && data.studentDocId.size() <= 64
         && data.studentId is int && data.studentId >= 1 && data.studentId <= 999999999999
+        && (!('orderIndex' in data) || (data.orderIndex is int && data.orderIndex >= 0 && data.orderIndex <= 500))
         && isValidGradeLevel(data.gradeLevel)
         && isValidClassCode(data.className)
         && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 180
         && isValidId(data.examId) && data.examId.size() <= 64
         && data.examTitle is string && data.examTitle.size() >= 1 && data.examTitle.size() <= 400
-        && data.status is string && data.status in ['awaiting_confirmation', 'needs_teacher_review', 'confirmed', 'error']
+        && data.status is string && data.status in [
+          'submitted', 'pending_media_sync', 'ai_graded_pending_review', 'confirmed_published',
+          'pending_ocr', 'ocr_processing', 'reconstructing', 'grading', 'generating_feedback',
+          'awaiting_confirmation', 'needs_teacher_review', 'confirmed', 'error'
+        ]
         && data.progressStep is int && data.progressStep >= 0 && data.progressStep <= 5
         && data.progressMessage is string && data.progressMessage.size() <= 500
         && data.submittedAt is string && data.submittedAt.size() >= 1 && data.submittedAt.size() <= 64
         && data.durationUsedSec is int && data.durationUsedSec >= 0 && data.durationUsedSec <= 86400
         && data.typedAnswers is map
         && data.typedAnswers.keys().hasOnly(['reading_1', 'reading_2', 'reading_3', 'reading_4', 'writing_paragraph', 'writing_essay'])
+        && (!('mcqAnswers' in data) || data.mcqAnswers == null || data.mcqAnswers is map)
+        && (!('mcqScore' in data) || isOptNumber(data.mcqScore, 0, 10))
+        && (!('mcqDetail' in data) || data.mcqDetail == null || data.mcqDetail is map)
+        && (!('aiEssayScore' in data) || isOptNumber(data.aiEssayScore, 0, 10))
+        && (!('aiTotalScore' in data) || isOptNumber(data.aiTotalScore, 0, 10))
+        && (!('finalEssayScore' in data) || isOptNumber(data.finalEssayScore, 0, 10))
+        && (!('finalTotalScore' in data) || isOptNumber(data.finalTotalScore, 0, 10))
+        && (!('storageProvider' in data) || (data.storageProvider is string && data.storageProvider in ['gdrive', 'firestore', 'outbox', 'offline_zip']))
+        && (!('driveFolderId' in data) || isOptString(data.driveFolderId, 160))
+        && (!('driveFiles' in data) || (data.driveFiles is list && data.driveFiles.size() <= 20))
         && data.images is list && data.images.size() <= 20 && (data.images.size() == 0 || data.images[0] is map)
         && (!('ocrResult' in data) || data.ocrResult == null || data.ocrResult is map)
         && (!('aiResult' in data) || data.aiResult == null || data.aiResult is map)
+        && (!('aiFeedback' in data) || data.aiFeedback == null || data.aiFeedback is map)
         && (!('teacherAdjustedResult' in data) || data.teacherAdjustedResult == null || data.teacherAdjustedResult is map)
         && isValidScoreSummary(data.aiScores)
         && isValidScoreSummary(data.officialScores)
         && (!('confirmedBy' in data) || isOptString(data.confirmedBy, 180))
         && (!('confirmedAt' in data) || isOptString(data.confirmedAt, 64))
+        && (!('teacherConfirmedBy' in data) || isOptString(data.teacherConfirmedBy, 180))
+        && (!('teacherConfirmedAt' in data) || isOptString(data.teacherConfirmedAt, 64))
+        && (!('needsTeacherReview' in data) || data.needsTeacherReview is bool)
+        && (!('reviewReason' in data) || isOptString(data.reviewReason, 1500))
         && (!('adjustmentReason' in data) || isOptString(data.adjustmentReason, 1500))
         && (!('errorMessage' in data) || isOptString(data.errorMessage, 1500))
         && (!('aiRetryPending' in data) || data.aiRetryPending is bool)
@@ -227,6 +305,8 @@ service cloud.firestore {
         && (!('nextAiRetryAt' in data) || isOptString(data.nextAiRetryAt, 64))
         && (!('lastAiRetryAt' in data) || isOptString(data.lastAiRetryAt, 64))
         && (!('pendingImageCount' in data) || (data.pendingImageCount is int && data.pendingImageCount >= 0 && data.pendingImageCount <= 20))
+        && (!('packagedPdfUrl' in data) || isOptString(data.packagedPdfUrl, 500))
+        && (!('pendingFirestoreSync' in data) || data.pendingFirestoreSync is bool)
         && data.createdAt is timestamp
         && data.updatedAt == request.time;
     }
@@ -236,18 +316,6 @@ service cloud.firestore {
         && data.keys().hasOnly(['teacherPrivateNote', 'updatedAt'])
         && data.teacherPrivateNote is string && data.teacherPrivateNote.size() <= 4000
         && data.updatedAt == request.time;
-    }
-
-    function isValidPendingImage(data, imageId) {
-      return data.keys().hasAll(['id', 'questionId', 'pageOrder', 'mimeType', 'originalName', 'base64Data', 'createdAt'])
-        && data.keys().hasOnly(['id', 'questionId', 'pageOrder', 'mimeType', 'originalName', 'base64Data', 'createdAt'])
-        && isValidId(data.id) && data.id == imageId && data.id.size() <= 64
-        && data.questionId is string && data.questionId in ['reading_1', 'reading_2', 'reading_3', 'reading_4', 'writing_paragraph', 'writing_essay', 'full_submission']
-        && data.pageOrder is int && data.pageOrder >= 1 && data.pageOrder <= 30
-        && data.mimeType is string && data.mimeType in ['image/jpeg', 'image/png', 'image/webp']
-        && data.originalName is string && data.originalName.size() >= 1 && data.originalName.size() <= 300
-        && data.base64Data is string && data.base64Data.size() >= 10 && data.base64Data.size() <= 750000
-        && data.createdAt == request.time;
     }
 
     function isValidSubmissionLookup(data, lookupId) {
@@ -296,19 +364,52 @@ service cloud.firestore {
     // Collection: /settings/{settingId}
     // -------------------------------------------------------------------------
     match /settings/{settingId} {
-      allow get: if settingId == 'public' || isAdmin();
+      allow get: if settingId in ['public', 'meta'] || isAdmin();
       allow list: if isAdmin();
-      allow create: if isAdmin() && settingId == 'public' && isValidPublicSettings(incoming());
-      allow update: if isAdmin()
-        && settingId == 'public'
-        && isValidPublicSettings(incoming())
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'schoolName', 'schoolYear', 'isActive', 'isPublic',
-          'confirmedAt', 'confirmedBy', 'wordFilename',
-          'declaredExamCountInTitle', 'importWarnings',
-          'driveStorageEnabled', 'driveWebhookUrl', 'updatedAt'
-        ]);
+      allow create: if isAdmin() && (
+        (settingId == 'public' && isValidPublicSettings(incoming())) ||
+        (settingId == 'meta' && isValidSettingsMeta(incoming()))
+      );
+      allow update: if isAdmin() && (
+        (
+          settingId == 'public'
+          && isValidPublicSettings(incoming())
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'schoolName', 'schoolYear', 'isActive', 'isPublic',
+            'confirmedAt', 'confirmedBy', 'wordFilename',
+            'declaredExamCountInTitle', 'importWarnings',
+            'driveStorageEnabled', 'driveWebhookUrl', 'driveBackupWebhookUrl',
+            'catalogVersion', 'updatedAt'
+          ])
+        ) || (
+          settingId == 'meta'
+          && isValidSettingsMeta(incoming())
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'catalogVersion', 'isActive', 'activeExamIds', 'updatedAt'
+          ])
+        )
+      );
       allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /publicCatalog/{catalogId} (Fast-Read Public Catalog)
+    // -------------------------------------------------------------------------
+    match /publicCatalog/{catalogId} {
+      allow get: if catalogId == 'v1' || isAdmin();
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && catalogId == 'v1' && isValidPublicCatalog(incoming(), catalogId);
+      allow delete: if isAdmin() && catalogId == 'v1';
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /studentsByClass/{classId} (Fast-Read Class Roster)
+    // -------------------------------------------------------------------------
+    match /studentsByClass/{classId} {
+      allow get: if isValidClassCode(classId);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidClassCode(classId) && isValidStudentsByClass(incoming(), classId);
+      allow delete: if isAdmin() && isValidClassCode(classId);
     }
 
     // -------------------------------------------------------------------------
@@ -385,6 +486,7 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'gradeLevel', 'examNumber', 'title', 'fullText', 'readingPassage',
           'questions', 'isValid', 'hasRubric', 'encryptedRubric', 'sourceFilename',
+          'durationMinutes', 'mcqCount', 'essayCount',
           'isPublished', 'updatedAt'
         ]);
       allow delete: if isAdmin() && isValidId(examId);
@@ -406,7 +508,7 @@ service cloud.firestore {
         && incoming().examId == existing().examId
         && incoming().createdAt == existing().createdAt
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'gradeLevel', 'examNumber', 'rubricText', 'sourceFilename', 'updatedAt'
+          'gradeLevel', 'examNumber', 'rubricText', 'skillPrompt', 'sourceFilename', 'updatedAt'
         ]);
       allow delete: if isAdmin() && isValidId(examId);
     }
@@ -415,9 +517,62 @@ service cloud.firestore {
     // Collection: /submissions/{submissionId}
     // -------------------------------------------------------------------------
     match /submissions/{submissionId} {
-      // Minimal friction for student submission & result lookup; teacher actions remain admin-gated.
-      allow get, create: if true;
-      allow list, update, delete: if isAdmin();
+      allow get: if isValidId(submissionId);
+      allow list: if isAdmin();
+      allow create: if isValidId(submissionId)
+        && isValidSubmission(incoming(), submissionId)
+        && incoming().createdAt == request.time
+        && (
+          isAdmin() || (
+            incoming().status in ['submitted', 'pending_media_sync', 'awaiting_confirmation', 'needs_teacher_review']
+            && isNullScoreSummary(incoming().officialScores)
+            && incoming().confirmedBy == null
+            && incoming().confirmedAt == null
+            && (!('finalEssayScore' in incoming()) || incoming().finalEssayScore == null)
+            && (!('finalTotalScore' in incoming()) || incoming().finalTotalScore == null)
+            && (!('teacherConfirmedBy' in incoming()) || incoming().teacherConfirmedBy == null)
+            && (!('teacherConfirmedAt' in incoming()) || incoming().teacherConfirmedAt == null)
+            && (!('aiEssayScore' in incoming()) || incoming().aiEssayScore == null)
+            && (!('aiTotalScore' in incoming()) || incoming().aiTotalScore == null)
+            && exists(/databases/$(database)/documents/exams/$(incoming().examId))
+            && get(/databases/$(database)/documents/exams/$(incoming().examId)).data.gradeLevel == incoming().gradeLevel
+          )
+        );
+      allow update: if isValidId(submissionId)
+        && isValidSubmission(incoming(), submissionId)
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && (
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'progressStep', 'progressMessage',
+              'mcqAnswers', 'mcqScore', 'mcqDetail',
+              'aiEssayScore', 'aiTotalScore', 'finalEssayScore', 'finalTotalScore',
+              'storageProvider', 'driveFolderId', 'driveFiles',
+              'images', 'ocrResult', 'aiResult', 'aiFeedback', 'teacherAdjustedResult',
+              'aiScores', 'officialScores', 'confirmedBy', 'confirmedAt',
+              'teacherConfirmedBy', 'teacherConfirmedAt',
+              'needsTeacherReview', 'reviewReason',
+              'adjustmentReason', 'errorMessage',
+              'aiRetryPending', 'aiRetryCount', 'nextAiRetryAt', 'lastAiRetryAt', 'pendingImageCount',
+              'packagedPdfUrl', 'pendingFirestoreSync', 'updatedAt'
+            ])
+          ) || (
+            existing().status == 'pending_media_sync'
+            && ('clientSubmissionKey' in existing())
+            && existing().clientSubmissionKey is string
+            && existing().clientSubmissionKey.size() >= 8
+            && incoming().clientSubmissionKey == existing().clientSubmissionKey
+            && incoming().status == 'submitted'
+            && incoming().officialScores == existing().officialScores
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'storageProvider', 'driveFolderId', 'driveFiles',
+              'images', 'pendingImageCount', 'progressStep', 'progressMessage', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(submissionId);
 
       // Subcollection: /submissions/{submissionId}/private/{docId} (Teacher-Only)
       match /private/{docId} {
@@ -427,10 +582,10 @@ service cloud.firestore {
       }
 
       // Subcollection: /submissions/{submissionId}/pendingImages/{imageId}
+      // Strictly deprecated: student photos MUST be stored on Google Drive, never base64 in Firestore.
       match /pendingImages/{imageId} {
         allow get, list, delete: if isAdmin();
-        allow create: if true;
-        allow update: if false;
+        allow create, update: if false;
       }
     }
 

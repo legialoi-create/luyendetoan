@@ -2068,7 +2068,7 @@ app.get('/api/teacher/backup', requireTeacherAuth(), (req: AuthenticatedTeacherR
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader(
     'Content-Disposition',
-    `attachment; filename="SaoLuu_NguVan7_${new Date().toISOString().slice(0, 10)}.json"`
+    `attachment; filename="SaoLuu_LuyenThiToan_${new Date().toISOString().slice(0, 10)}.json"`
   );
   res.send(JSON.stringify(backup, null, 2));
 });
@@ -2464,11 +2464,15 @@ app.get('/api/local-seed-export', (_req, res) => {
 const GDRIVE_WEBHOOK_RE = /^https:\/\/script\.google\.com\/macros\/s\/[a-zA-Z0-9_-]{10,200}\/exec$/;
 const GDRIVE_FILE_ID_RE = /^[a-zA-Z0-9_-]{10,120}$/;
 const DEFAULT_GDRIVE_WEBHOOK_URL =
-  'https://script.google.com/macros/s/AKfycbzonVbzrFztpMYPwsRGA8WGFHdEGi1zyUfoDb_l4fua4-obu1emQEObg7xcyTO5CqOa/exec';
+  'https://script.google.com/macros/s/AKfycbx1WqwU6yAR75qS0Eiu1I8vpFjLz92pTFBcabzpBwnr3YxvyTqckDEVTVoVofBdh6_i/exec';
+const LEGACY_GDRIVE_WEBHOOK_URLS = new Set([
+  'https://script.google.com/macros/s/AKfycbzci82ozrdh2YOL1xFzwQVo-RD6kPWXDcS0oGDbyUNwMr6TWqF0_4_XVJqP9z75q0mxjw/exec',
+  'https://script.google.com/macros/s/AKfycbzonVbzrFztpMYPwsRGA8WGFHdEGi1zyUfoDb_l4fua4-obu1emQEObg7xcyTO5CqOa/exec',
+]);
 
 function parseValidDriveWebhook(raw: unknown): string | null {
   const s = typeof raw === 'string' ? raw.trim() : '';
-  if (!s) return DEFAULT_GDRIVE_WEBHOOK_URL;
+  if (!s || LEGACY_GDRIVE_WEBHOOK_URLS.has(s)) return DEFAULT_GDRIVE_WEBHOOK_URL;
   return GDRIVE_WEBHOOK_RE.test(s) ? s : null;
 }
 
@@ -3120,7 +3124,7 @@ app.get('/api/storage/drive-submissions', async (req, res) => {
 
   let driveCount = 0;
   if (webhookUrl) {
-    const driveItems = await driveListJsonSafe(webhookUrl, '_submissions', 120);
+    const driveItems = await driveListJsonSafe(webhookUrl, '_submissions', 500);
     driveCount = driveItems.length;
     for (const item of driveItems) {
       const id = typeof item.id === 'string' ? item.id : '';
@@ -3222,7 +3226,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Ngu Van 7 AI Grading server listening on http://0.0.0.0:${PORT}`);
+    console.log(`Luyen Thi Toan THCS AI Grading server listening on http://0.0.0.0:${PORT}`);
   });
 }
 

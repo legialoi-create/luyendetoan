@@ -14,7 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import type { SubmissionDetail } from '../../types.ts';
-import { QUESTION_DEFINITIONS } from '../../types.ts';
+import { isSubmissionConfirmedStatus, QUESTION_DEFINITIONS } from '../../types.ts';
 import { apiJson, downloadProtectedFile } from '../../lib/api.ts';
 import { formatVnDateTime, formatVnScore, type StudentReceiptRecord } from '../../lib/draftDb.ts';
 import { extractIntegrityAlert, isIntegrityWarningText } from '../../lib/geminiManualBridge.ts';
@@ -60,7 +60,8 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
         );
         if (!active) return;
         setSubmission(res.submission);
-        if (!res.submission.teacherAdjustedResult && !res.submission.aiResult) {
+        const confirmed = isSubmissionConfirmedStatus(res.submission.status);
+        if (!confirmed || (!res.submission.teacherAdjustedResult && !res.submission.aiResult)) {
           setActiveTab('submission');
         } else {
           setActiveTab((prev) => (prev === 'submission' ? 'feedback' : prev));
@@ -199,17 +200,21 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
     );
   }
 
-  const activeGrading = submission.teacherAdjustedResult || submission.aiResult;
-  const isConfirmed = submission.status === 'confirmed';
+  const isConfirmed = isSubmissionConfirmedStatus(submission.status);
+  const activeGrading = isConfirmed
+    ? submission.teacherAdjustedResult || submission.aiResult
+    : null;
 
-  const integrityAlert = extractIntegrityAlert({
-    ocrWarnings: [
-      ...(submission.ocrResult?.warnings || []),
-      ...(activeGrading?.ocr?.warnings || []),
-    ],
-    mistakes: activeGrading?.summary?.mistakes,
-    questionImprovements: activeGrading?.questions?.map((q) => q.improvements),
-  });
+  const integrityAlert = isConfirmed
+    ? extractIntegrityAlert({
+        ocrWarnings: [
+          ...(submission.ocrResult?.warnings || []),
+          ...(activeGrading?.ocr?.warnings || []),
+        ],
+        mistakes: activeGrading?.summary?.mistakes,
+        questionImprovements: activeGrading?.questions?.map((q) => q.improvements),
+      })
+    : { hasAlert: false, hasAiAlert: false, isHardViolation: false, title: '', shortLabel: '', reasons: [] };
 
   const dynamicMaxScores = (() => {
     const qs = activeGrading?.questions || [];
@@ -299,18 +304,18 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
         </div>
 
         {/* Status notice */}
-        {!isConfirmed && !activeGrading ? (
+        {!isConfirmed ? (
           <div className="p-4 sm:p-5 rounded-xl bg-blue-50 border border-blue-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-sm text-blue-950">
             <div className="flex items-start gap-3">
               <Clock className="w-5 h-5 text-blue-700 shrink-0 mt-0.5" />
               <div className="space-y-1">
                 <p className="font-bold">
-                  Bài làm đã nộp thành công – Đang chờ giáo viên chấm điểm!
+                  Đã nộp — Giáo viên đang kiểm duyệt điểm
                 </p>
                 <p className="text-xs sm:text-sm text-blue-900 leading-relaxed">
-                  Bài làm của em đã được lưu an toàn trên hệ thống và khóa chỉnh sửa. Em{' '}
-                  <strong>không cần nộp lại</strong> và có thể mở lại mục{' '}
-                  <em>Bài đã nộp trên máy này</em> sau khi giáo viên chấm và xác nhận điểm chính thức.
+                  {submission.status === 'pending_media_sync'
+                    ? 'Phiếu nộp bài đã được lưu. Ảnh bài làm đang nằm trong hàng đợi trình duyệt và sẽ tự động đồng bộ lên Google Drive khi kết nối ổn định.'
+                    : 'Bài làm của em đã được lưu an toàn trên hệ thống và khóa chỉnh sửa. Em không cần nộp lại và có thể mở lại mục Bài đã nộp trên máy này sau khi giáo viên kiểm duyệt và công bố điểm chính thức.'}
                 </p>
               </div>
             </div>
@@ -323,30 +328,12 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
               Kiểm tra kết quả
             </button>
           </div>
-        ) : !isConfirmed ? (
-          <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 flex items-start gap-3 text-sm text-amber-950">
-            <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
-            <div className="space-y-1">
-              <p className="font-semibold">
-                Bài đang chờ giáo viên kiểm tra và xác nhận điểm chính thức.
-              </p>
-              {submission.errorMessage && (
-                <p className="text-xs text-amber-900">{submission.errorMessage}</p>
-              )}
-              {activeGrading?.ocr.needsTeacherImageCheck && (
-                <p className="text-xs text-amber-900">
-                  Lưu ý: Có một vài chỗ chữ viết trong ảnh chưa thật rõ, giáo viên sẽ xem trực tiếp
-                  ảnh gốc trước khi chốt điểm chính thức.
-                </p>
-              )}
-            </div>
-          </div>
         ) : (
           <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center gap-3 text-sm text-emerald-950">
             <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0" />
             <span>
-              <strong>Giáo viên đã xác nhận điểm chính thức</strong> lúc{' '}
-              {formatVnDateTime(submission.confirmedAt)}.
+              <strong>Giáo viên đã xác nhận & công bố điểm chính thức</strong> lúc{' '}
+              {formatVnDateTime(submission.teacherConfirmedAt || submission.confirmedAt)}.
             </span>
           </div>
         )}
@@ -454,7 +441,7 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
             <Eye className="w-4 h-4" />
             XEM LẠI BÀI LÀM
           </button>
-          {submission.ocrResult && (
+          {isConfirmed && submission.ocrResult && (
             <button
               type="button"
               onClick={() => setActiveTab('ocr')}
@@ -834,8 +821,8 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
         </section>
       )}
 
-      {/* TAB 3: AI OCR Transcription */}
-      {activeTab === 'ocr' && (
+      {/* TAB 3: AI OCR Transcription (Only after teacher confirms) */}
+      {activeTab === 'ocr' && isConfirmed && (
         <section className="space-y-4">
           {submission.ocrResult?.warnings && submission.ocrResult.warnings.length > 0 && (() => {
             const hasRedOcrAlert = submission.ocrResult.warnings.some((w) => isIntegrityWarningText(w));

@@ -44,7 +44,7 @@
     box.innerHTML = '';
     const title = document.createElement('div');
     title.style.cssText = 'font-weight:700;margin-bottom:4px;color:#93c5fd;';
-    title.textContent = opts.title || 'Toán THCS · Tự động chấm Skill (v2.0.1)';
+    title.textContent = opts.title || 'Toán THCS · Tự động chấm Skill (v3.0.0)';
     box.appendChild(title);
 
     const body = document.createElement('div');
@@ -268,18 +268,27 @@
     return chunks.join('');
   }
 
+  function repairLatexBackslashes(str) {
+    return str.replace(/\\(?!["\\/bfnrt]|u[0-9a-fA-F]{4})/g, '\\\\');
+  }
+
   function tryParseGradeJsonSnippet(snippet) {
     if (!snippet || snippet.length < 20) return null;
     const cleaned = snippet
+      .replace(/^\s*```(?:json)?\s*/i, '')
+      .replace(/\s*```\s*$/i, '')
       .replace(/[\u201C\u201D]/g, '"')
       .replace(/[\u00A0\u200B\uFEFF]/g, ' ')
       .replace(/^\s*\/\/.*$/gm, '')
       .trim();
+    const latexEscaped = repairLatexBackslashes(cleaned);
 
     const attempts = [
       cleaned,
       cleaned.replace(/,\s*([}\]])/g, '$1'),
-      cleaned
+      latexEscaped,
+      latexEscaped.replace(/,\s*([}\]])/g, '$1'),
+      latexEscaped
         .replace(/:\s*(\d+),(\d+)(\s*[,}\]])/g, ': $1.$2$3')
         .replace(/,\s*([}\]])/g, '$1'),
     ];
@@ -341,6 +350,19 @@
     if (!text || text.length < 30) return null;
     if (!text.includes('"questions"') && !text.includes('"scores"')) return null;
 
+    // 1. Prioritize <GRADING_JSON>...</GRADING_JSON> tags first
+    const tagMatches = [];
+    const tagRegex = /<GRADING_JSON>\s*([\s\S]*?)<\/GRADING_JSON>/gi;
+    let tm;
+    while ((tm = tagRegex.exec(text)) !== null) {
+      if (tm[1]) tagMatches.push(tm[1].trim());
+    }
+    for (let i = tagMatches.length - 1; i >= 0; i--) {
+      const parsed = tryParseGradeJsonSnippet(tagMatches[i]);
+      if (parsed) return parsed;
+    }
+
+    // 2. Fallback to ```json ... ``` blocks
     const fenceMatches = [];
     const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
     let m;
@@ -352,6 +374,7 @@
       if (parsed) return parsed;
     }
 
+    // 3. Fallback to balanced brace spans
     const spans = extractBalancedBraceSpans(text);
     for (let i = spans.length - 1; i >= 0; i--) {
       if (!spans[i].includes('"questions"') && !spans[i].includes('"scores"')) continue;
@@ -536,14 +559,28 @@
     };
 
     const deliverParsedResult = async (parsedObj) => {
-      const normalizedFencedPayload = `\`\`\`json\n${JSON.stringify(parsedObj, null, 2)}\n\`\`\``;
+      if (parsedObj && Array.isArray(parsedObj.questions)) {
+        const sumQ = parsedObj.questions.reduce(
+          (acc, q) => acc + (typeof q?.score === 'number' ? q.score : Number(q?.score) || 0),
+          0
+        );
+        const rounded = Math.min(10, Math.round(sumQ * 4) / 4);
+        if (!parsedObj.scores || typeof parsedObj.scores !== 'object') {
+          parsedObj.scores = {};
+        }
+        parsedObj.scores.rawTotal = Math.round(sumQ * 100) / 100;
+        if (typeof parsedObj.scores.total !== 'number') {
+          parsedObj.scores.total = rounded;
+        }
+      }
+      const wrappedPayload = `<GRADING_JSON>\n${JSON.stringify(parsedObj, null, 2)}\n</GRADING_JSON>`;
       showOverlay('Đã nhận đủ điểm JSON! Đang tự động đổ về sổ điểm...', {
         title: 'Hoàn tất chấm bài',
       });
       await chrome.runtime.sendMessage({
         type: 'GEMINI_RESULT_READY',
         jobId: job.jobId,
-        rawText: normalizedFencedPayload,
+        rawText: wrappedPayload,
       });
       removeOverlay(2500);
     };
@@ -673,7 +710,7 @@
           stableTextTicks = 0;
         }
 
-        if (latestText.length > 30 && ((!streaming && stableTextTicks >= 1) || stableTextTicks >= 5)) {
+        if (latestText.length > 30 && ((!streaming && stableTextTicks >= 3) || stableTextTicks >= 6)) {
           const found = findValidGradeFromResponseOrPage(latestEl);
           if (found) {
             settledTicks += 1;
@@ -683,10 +720,10 @@
             }
           } else {
             settledTicks = 0;
-            if (!noJsonWarningShown && stableTextTicks >= 7) {
+            if (!noJsonWarningShown && stableTextTicks >= 8) {
               noJsonWarningShown = true;
               showOverlay(
-                'Gemini đã trả lời xong nhưng chưa thấy khối ```json ... ```. Cô/thầy bấm nút dưới để tự nhắc Gemini xuất khối JSON theo đúng skill:',
+                'Gemini đã trả lời xong nhưng chưa thấy thẻ <GRADING_JSON>...</GRADING_JSON>. Cô/thầy bấm nút dưới để tự nhắc Gemini xuất khối JSON theo đúng skill:',
                 {
                   onCancel,
                   actions: [
@@ -698,11 +735,11 @@
                         stableTextTicks = 0;
                         settledTicks = 0;
                         showOverlay(
-                          'Đang gửi yêu cầu xuất khối JSON theo đúng biểu điểm bài này...',
+                          'Đang gửi yêu cầu xuất <GRADING_JSON> theo đúng biểu điểm bài này...',
                           { onCancel }
                         );
                         await submitFollowUpMessage(
-                          'Hãy xuất kết quả chấm trên thành DUY NHẤT 1 khối ```json ... ``` đúng mẫu của skill (gồm ocr, scores, đủ 6 mã reading_1..4, writing_paragraph, writing_essay với criteria từng câu, summary) để hệ thống lấy điểm về.'
+                          'Hãy xuất kết quả chấm trên thành DUY NHẤT 1 khối bọc trong <GRADING_JSON>...</GRADING_JSON> đúng mẫu của skill (gồm ocr, scores, đủ 6 mã reading_1..4, writing_paragraph, writing_essay với criteria từng câu, summary; thoát dấu \\\\ nếu viết LaTeX, tổng tối đa 10 làm tròn 0.25) để hệ thống lấy điểm về.'
                         );
                       },
                     },

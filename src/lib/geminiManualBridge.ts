@@ -13,8 +13,11 @@ import { computeContentCropBounds, detectSidewaysRotationAngle } from './imageCr
 import { evaluateMcqSubmission, type McqSubmissionSummary } from './mcqSubmissionParser.ts';
 import { loadLocalDriveConfig, toProxiedDriveImageUrl } from './googleDriveStorage.ts';
 
-const GEMINI_GEM_URL_STORAGE_KEY = 'nguvan_gemini_gem_url_v1';
-const GEMINI_SKILL_CMD_STORAGE_KEY = 'nguvan_gemini_skill_cmd_v1';
+const GEMINI_GEM_URL_STORAGE_KEY = 'toan_thcs_gemini_gem_url_v1';
+const GEMINI_SKILL_CMD_STORAGE_KEY = 'toan_thcs_gemini_skill_cmd_v1';
+const LEGACY_GEMINI_GEM_URL_STORAGE_KEY = 'nguvan_gemini_gem_url_v1';
+const LEGACY_GEMINI_SKILL_CMD_STORAGE_KEY = 'nguvan_gemini_skill_cmd_v1';
+export const REQUIRED_EXTENSION_VERSION = '3.0.0';
 export const DEFAULT_GEMINI_GEM_URL = 'https://gemini.google.com/app';
 export const DEFAULT_GEMINI_SKILL_COMMAND = '@cham-toan-thcs';
 
@@ -59,12 +62,13 @@ NGUYÊN TẮC CỐT LÕI (BÁM SÁT CẤU TRÚC 16 CÂU TRẮC NGHIỆM + 4 Đ�
 
 ĐỊNH DẠNG ĐẦU RA BẮT BUỘC (TRẢ LỜI TRỰC TIẾP TRONG CHAT, KHÔNG MỞ CANVAS):
 - **Phần đầu (ngắn gọn 8–14 dòng):** Nêu (1) tình trạng nguồn đề, (2) kết quả đối chiếu 16 câu Trắc nghiệm, (3) bảng tóm tắt điểm từng câu Tự luận (Câu 17 → Câu 20/21) & cảnh báo vi phạm nếu có.
-- **Phần cuối (BẮT BUỘC ĐẦY ĐỦ, KHÔNG BỊ CẮT NGANG):** Kết thúc bằng **DUY NHẤT 1 khối \`\`\`json ... \`\`\` hoàn chỉnh** đúng cú pháp JSON:
-  - Số thập phân dùng dấu chấm (\`0.25\`, \`1.5\`).
+- **Phần cuối (BẮT BUỘC ĐẦY ĐỦ, KHÔNG BỊ CẮT NGANG):** Kết thúc bằng **DUY NHẤT 1 khối bọc trong cặp thẻ \`<GRADING_JSON>\` và \`</GRADING_JSON>\`** đúng cú pháp JSON:
+  - Số thập phân dùng dấu chấm (\`0.25\`, \`1.5\`). Tổng điểm tối đa \`10.0\` và làm tròn theo bước \`0.25\`.
+  - Nếu dùng công thức LaTeX trong chuỗi JSON, phải thoát dấu gạch chéo ngược thành \`\\\\\` (VD: \`\\\\frac{1}{2}\`, \`\\\\sqrt{x}\`).
   - Trong chuỗi JSON (\`"..."\`), dùng dấu nháy đơn \`'...'\` hoặc thoát \`\\"\`, **KHÔNG dùng \`"\` trần chưa thoát**, không xuống dòng thô trong chuỗi, không dấu phẩy thừa.
   - Bắt buộc đủ 6 mã \`reading_1\`, \`reading_2\`, \`reading_3\`, \`reading_4\`, \`writing_paragraph\`, \`writing_essay\`. \`scores.reading\` = tổng \`reading_1..4\`; \`scores.paragraph\` = \`writing_paragraph\`; \`scores.essay\` = \`writing_essay\`; \`scores.rawTotal\` = tổng thực; \`scores.total\` = làm tròn \`0.25\` gần nhất.
 
-\`\`\`json
+<GRADING_JSON>
 {
   "ocr": {
     "status": "ok",
@@ -156,7 +160,7 @@ NGUYÊN TẮC CỐT LÕI (BÁM SÁT CẤU TRÚC 16 CÂU TRẮC NGHIỆM + 4 Đ�
     "encouragement": ""
   }
 }
-\`\`\``;
+</GRADING_JSON>`;
 
 export function sanitizeGeminiGemUrl(raw: string | null | undefined): string {
   const trimmed = (raw || '').trim();
@@ -178,7 +182,15 @@ export function sanitizeGeminiGemUrl(raw: string | null | undefined): string {
 export function getSavedGeminiGemUrl(): string {
   if (typeof window === 'undefined') return DEFAULT_GEMINI_GEM_URL;
   try {
-    return sanitizeGeminiGemUrl(window.localStorage.getItem(GEMINI_GEM_URL_STORAGE_KEY));
+    const current = window.localStorage.getItem(GEMINI_GEM_URL_STORAGE_KEY);
+    if (current) return sanitizeGeminiGemUrl(current);
+    const legacy = window.localStorage.getItem(LEGACY_GEMINI_GEM_URL_STORAGE_KEY);
+    if (legacy) {
+      const safe = sanitizeGeminiGemUrl(legacy);
+      window.localStorage.setItem(GEMINI_GEM_URL_STORAGE_KEY, safe);
+      return safe;
+    }
+    return DEFAULT_GEMINI_GEM_URL;
   } catch {
     return DEFAULT_GEMINI_GEM_URL;
   }
@@ -199,12 +211,17 @@ export function saveGeminiGemUrl(url: string): string {
 export function getSavedGeminiSkillCommand(): string {
   if (typeof window === 'undefined') return DEFAULT_GEMINI_SKILL_COMMAND;
   try {
-    const saved = (window.localStorage.getItem(GEMINI_SKILL_CMD_STORAGE_KEY) || '').trim();
+    const saved = (
+      window.localStorage.getItem(GEMINI_SKILL_CMD_STORAGE_KEY) ||
+      window.localStorage.getItem(LEGACY_GEMINI_SKILL_CMD_STORAGE_KEY) ||
+      ''
+    ).trim();
     if (!saved || saved === '@@cham-ngu-van-thcs' || saved === '@cham-ngu-van-thcs') {
-      if (saved === '@@cham-ngu-van-thcs' || saved === '@cham-ngu-van-thcs') {
-        window.localStorage.setItem(GEMINI_SKILL_CMD_STORAGE_KEY, DEFAULT_GEMINI_SKILL_COMMAND);
-      }
+      window.localStorage.setItem(GEMINI_SKILL_CMD_STORAGE_KEY, DEFAULT_GEMINI_SKILL_COMMAND);
       return DEFAULT_GEMINI_SKILL_COMMAND;
+    }
+    if (!window.localStorage.getItem(GEMINI_SKILL_CMD_STORAGE_KEY)) {
+      window.localStorage.setItem(GEMINI_SKILL_CMD_STORAGE_KEY, saved);
     }
     return saved;
   } catch {
@@ -228,17 +245,27 @@ export function saveGeminiSkillCommand(cmd: string): string {
   return normalized;
 }
 
-export function probeGeminiExtension(timeoutMs = 700): Promise<boolean> {
-  if (typeof window === 'undefined') return Promise.resolve(false);
+export function probeGeminiExtensionInfo(
+  timeoutMs = 700
+): Promise<{ ready: boolean; version: string | null }> {
+  if (typeof window === 'undefined') return Promise.resolve({ ready: false, version: null });
   return new Promise((resolve) => {
     let done = false;
     const onMsg = (event: MessageEvent) => {
       if (event.source !== window) return;
       const d = event.data;
-      if (d && typeof d === 'object' && d.source === 'NGU_VAN_EXT' && d.type === 'EXTENSION_READY') {
+      if (
+        d &&
+        typeof d === 'object' &&
+        (d.source === 'NGU_VAN_EXT' || d.source === 'TOAN_THCS_EXT') &&
+        d.type === 'EXTENSION_READY'
+      ) {
         done = true;
         window.removeEventListener('message', onMsg);
-        resolve(true);
+        resolve({
+          ready: true,
+          version: typeof d.version === 'string' && d.version.trim() ? d.version.trim() : null,
+        });
       }
     };
     window.addEventListener('message', onMsg);
@@ -246,10 +273,15 @@ export function probeGeminiExtension(timeoutMs = 700): Promise<boolean> {
     setTimeout(() => {
       if (!done) {
         window.removeEventListener('message', onMsg);
-        resolve(false);
+        resolve({ ready: false, version: null });
       }
     }, timeoutMs);
   });
+}
+
+export async function probeGeminiExtension(timeoutMs = 700): Promise<boolean> {
+  const info = await probeGeminiExtensionInfo(timeoutMs);
+  return info.ready;
 }
 
 const EXTENSION_FILENAMES = [
@@ -269,13 +301,13 @@ export async function downloadChromeExtensionZip(): Promise<void> {
       }
       const bytes = new Uint8Array(await res.arrayBuffer());
       return {
-        name: `toan_thcs_gemini_skill_extension_v2_0_1/${filename}`,
+        name: `toan_thcs_gemini_skill_extension_v3_0_0/${filename}`,
         content: bytes,
       };
     })
   );
   const zipBlob = buildUncompressedZipBlob(entries);
-  downloadBlobFile(zipBlob, 'toan_thcs_gemini_skill_extension_v2_0_1.zip');
+  downloadBlobFile(zipBlob, 'toan_thcs_gemini_skill_extension_v3_0_0.zip');
 }
 
 function formatScientificMcqPromptBlock(summary: McqSubmissionSummary): string {
@@ -347,7 +379,7 @@ export function buildGeminiManualSubmissionPrompt(detail: SubmissionDetail): str
     );
 
   const parts: string[] = [
-    'Chấm bài Toán THCS theo ĐÚNG Đề bài & Biểu điểm riêng của bài này và xuất khối ```json ... ``` ở cuối câu trả lời.',
+    'Chấm bài Toán THCS theo ĐÚNG Đề bài & Biểu điểm riêng của bài này và bọc JSON cuối câu trả lời trong cặp thẻ <GRADING_JSON>...</GRADING_JSON>.',
     '',
     '=== 1. THÔNG TIN HỌC SINH ===',
     `Học sinh: ${detail.studentName} | Lớp: ${detail.className} | Đề: ${detail.examTitle}`,
@@ -376,7 +408,7 @@ export function buildGeminiManualSubmissionPrompt(detail: SubmissionDetail): str
   parts.push(
     '',
     '=== 6. YÊU CẦU KIỂM TRA & ĐẦU RA JSON BẮT BUỘC ===',
-    '1) Trước khi chấm: Dò xem đề đã có trên mạng chưa. 2) Lấy đúng maxScore từng câu theo đề/biểu điểm bài này (Phần I gộp vào reading_1..reading_4 theo nhóm 4 câu). 3) Phần II Tự luận (writing_paragraph, writing_essay) BẮT BUỘC phải viết tay trên giấy — nếu đánh máy (gõ trực tiếp ở Mục 4 hoặc ảnh chữ đánh máy/chụp màn hình) thì BỎ KHÔNG CHẤM và cho 0 điểm câu đó. 4) Ảnh đánh máy/chụp màn hình có dấu hiệu AI rõ rệt -> 0 điểm toàn bài; nghi vấn -> chấm kèm cảnh báo. 5) Sau khi chấm: Dò chép bài giải mẫu trên mạng — nếu > 80% thì cảnh báo nổi bật và cho 0 điểm phần/bài vi phạm. 6) Tự thẩm định ngầm 05 lần / 01 câu, hiệu chỉnh nhận xét rồi mới kết luận (viết phần đầu thật ngắn gọn 8-12 dòng, không mở Canvas). Kết thúc bằng DUY NHẤT 1 khối ```json ... ``` chuẩn cú pháp (dùng dấu nháy đơn \'...\' nếu trích dẫn trong chuỗi JSON, số thập phân dùng dấu chấm) gồm: ocr (status, warnings, needsTeacherImageCheck), scores (reading, paragraph, essay, rawTotal, total), questions (mã: reading_1, reading_2, reading_3, reading_4, writing_paragraph, writing_essay; mỗi câu ghi đúng maxScore, score, criteria, strengths, improvements, suggestion) và summary (strengths, mistakes, studySuggestions, encouragement).'
+    '1) Trước khi chấm: Dò xem đề đã có trên mạng chưa. 2) Lấy đúng maxScore từng câu theo đề/biểu điểm bài này (Phần I gộp vào reading_1..reading_4 theo nhóm 4 câu). 3) Phần II Tự luận (writing_paragraph, writing_essay) BẮT BUỘC phải viết tay trên giấy — nếu đánh máy (gõ trực tiếp ở Mục 4 hoặc ảnh chữ đánh máy/chụp màn hình) thì BỎ KHÔNG CHẤM và cho 0 điểm câu đó. 4) Ảnh đánh máy/chụp màn hình có dấu hiệu AI rõ rệt -> 0 điểm toàn bài; nghi vấn -> chấm kèm cảnh báo. 5) Sau khi chấm: Dò chép bài giải mẫu trên mạng — nếu > 80% thì cảnh báo nổi bật và cho 0 điểm phần/bài vi phạm. 6) Tự thẩm định ngầm 05 lần / 01 câu, hiệu chỉnh nhận xét rồi mới kết luận (viết phần đầu thật ngắn gọn 8-12 dòng, không mở Canvas). Kết thúc bằng DUY NHẤT 1 khối <GRADING_JSON>...</GRADING_JSON> chuẩn cú pháp (nếu viết LaTeX trong JSON phải thoát \\\\, dùng dấu nháy đơn \'...\' nếu trích dẫn trong chuỗi JSON, số thập phân dùng dấu chấm, tổng tối đa 10 làm tròn 0.25) gồm: ocr (status, warnings, needsTeacherImageCheck), scores (reading, paragraph, essay, rawTotal, total), questions (mã: reading_1, reading_2, reading_3, reading_4, writing_paragraph, writing_essay; mỗi câu ghi đúng maxScore, score, criteria, strengths, improvements, suggestion) và summary (strengths, mistakes, studySuggestions, encouragement).'
   );
 
   return parts.join('\n');
@@ -611,7 +643,7 @@ function buildTextSectionsForComposite(
   const sections: RenderTextSection[] = [
     {
       title: `HỒ SƠ BÀI LÀM · ${detail.studentName.toUpperCase()} · LỚP ${detail.className}`,
-      body: `Đề: ${detail.examTitle}\nYêu cầu Gemini: (1) Trước khi chấm: Dò xem đề đã có sẵn trên mạng chưa. (2) Đọc Mục 1–4; tự lấy thang điểm & maxScore từng câu theo ĐÚNG Đề và Biểu điểm riêng của bài này (Phần I trắc nghiệm gộp reading_1..reading_4 theo từng nhóm câu). (3) Phần II Tự luận (writing_paragraph, writing_essay) BẮT BUỘC viết tay trên giấy — nếu đánh máy thì BỎ KHÔNG CHẤM, cho 0 điểm. (4) Ảnh chữ đánh máy/chụp màn hình có dấu hiệu AI rõ rệt -> KHÔNG chấm, cho 0 điểm; nghi vấn -> chấm kèm cảnh báo. (5) Sau khi chấm: Dò chép bài giải mẫu trên mạng (> 80% -> cảnh báo & cho 0 điểm); không suy diễn chỗ [KHÔNG ĐỌC RÕ]. (6) Thẩm định ngầm 05 lần / 01 câu rồi mới kết luận (viết phần đầu thật ngắn gọn, không mở Canvas). Kết thúc bằng DUY NHẤT 1 khối \`\`\`json ... \`\`\` hoàn chỉnh, hợp lệ (dùng \'...\' khi trích dẫn trong chuỗi JSON).`,
+      body: `Đề: ${detail.examTitle}\nYêu cầu Gemini: (1) Trước khi chấm: Dò xem đề đã có sẵn trên mạng chưa. (2) Đọc Mục 1–4; tự lấy thang điểm & maxScore từng câu theo ĐÚNG Đề và Biểu điểm riêng của bài này (Phần I trắc nghiệm gộp reading_1..reading_4 theo từng nhóm câu). (3) Phần II Tự luận (writing_paragraph, writing_essay) BẮT BUỘC viết tay trên giấy — nếu đánh máy thì BỎ KHÔNG CHẤM, cho 0 điểm. (4) Ảnh chữ đánh máy/chụp màn hình có dấu hiệu AI rõ rệt -> KHÔNG chấm, cho 0 điểm; nghi vấn -> chấm kèm cảnh báo. (5) Sau khi chấm: Dò chép bài giải mẫu trên mạng (> 80% -> cảnh báo & cho 0 điểm); không suy diễn chỗ [KHÔNG ĐỌC RÕ]. (6) Thẩm định ngầm 05 lần / 01 câu rồi mới kết luận (viết phần đầu thật ngắn gọn, không mở Canvas). Kết thúc bằng DUY NHẤT 1 khối bọc trong cặp thẻ <GRADING_JSON>...</GRADING_JSON> hoàn chỉnh, hợp lệ (thoát dấu \\\\ nếu viết LaTeX, dùng \'...\' khi trích dẫn trong chuỗi JSON, tổng tối đa 10 làm tròn 0.25).`,
     },
     {
       title: '1. ĐỀ BÀI CHÍNH THỨC',
@@ -1550,18 +1582,39 @@ function extractBalancedBraceSpans(text: string): string[] {
   return spans;
 }
 
+function repairUnescapedLatexBackslashes(jsonStr: string): string {
+  // Replace unescaped single backslashes (e.g. \frac, \sqrt, \times) inside JSON strings with \\
+  return jsonStr.replace(/\\(?!["\\/bfnrt]|u[0-9a-fA-F]{4})/g, '\\\\');
+}
+
 function extractCandidateJsonObjects(rawText: string): Record<string, unknown>[] {
   const candidates: string[] = [];
 
+  // 1. Prioritize <GRADING_JSON>...</GRADING_JSON> wrapper (latest first)
+  const gradingTagRegex = /<GRADING_JSON>\s*([\s\S]*?)<\/GRADING_JSON>/gi;
+  const tagMatches: string[] = [];
+  let tagMatch: RegExpExecArray | null;
+  while ((tagMatch = gradingTagRegex.exec(rawText)) !== null) {
+    if (tagMatch[1]?.trim()) {
+      tagMatches.push(tagMatch[1].trim());
+    }
+  }
+  tagMatches.reverse();
+  candidates.push(...tagMatches);
+
+  // 2. Fallback to ```json ... ``` fenced blocks
   const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
+  const fenceMatches: string[] = [];
   let match: RegExpExecArray | null;
   while ((match = fenceRegex.exec(rawText)) !== null) {
     if (match[1]?.trim()) {
-      candidates.push(match[1].trim());
+      fenceMatches.push(match[1].trim());
     }
   }
-  candidates.reverse();
+  fenceMatches.reverse();
+  candidates.push(...fenceMatches);
 
+  // 3. Fallback to balanced brace spans
   const braceSpans = extractBalancedBraceSpans(rawText);
   for (let i = braceSpans.length - 1; i >= 0; i--) {
     candidates.push(braceSpans[i].trim());
@@ -1570,13 +1623,18 @@ function extractCandidateJsonObjects(rawText: string): Record<string, unknown>[]
   const parsedObjects: Record<string, unknown>[] = [];
   for (const snippet of candidates) {
     const cleaned = snippet
+      .replace(/^\s*```(?:json)?\s*/i, '')
+      .replace(/\s*```\s*$/i, '')
       .replace(/[\u201C\u201D]/g, '"')
       .replace(/[\u00A0\u200B\uFEFF]/g, ' ')
       .replace(/^\s*\/\/.*$/gm, '');
+    const escapedLatex = repairUnescapedLatexBackslashes(cleaned);
     const attempts = [
       cleaned,
       cleaned.replace(/,\s*([}\]])/g, '$1'),
-      cleaned
+      escapedLatex,
+      escapedLatex.replace(/,\s*([}\]])/g, '$1'),
+      escapedLatex
         .replace(/:\s*(\d+),(\d+)(\s*[,}\]])/g, ': $1.$2$3')
         .replace(/,\s*([}\]])/g, '$1'),
     ];
@@ -1613,6 +1671,8 @@ export interface ParsedGeminiManualGrade {
     total: number;
   };
   ocrWarnings: string[];
+  needsTeacherReview: boolean;
+  reviewReason: string | null;
 }
 
 const AI_ALERT_PATTERN =
@@ -1829,10 +1889,33 @@ export function parseGeminiManualResultJson(rawText: string): ParsedGeminiManual
     ? rawOcr.warnings.map((w) => String(w || '').trim()).filter(Boolean)
     : [];
 
+  const rawReportedScores =
+    payload.scores && typeof payload.scores === 'object'
+      ? (payload.scores as Record<string, unknown>)
+      : {};
+  const reportedTotal = parseFlexibleScore(rawReportedScores.total);
+  const scoreMismatch =
+    reportedTotal !== null && Math.abs(reportedTotal - total) >= 0.5;
+  const exceedsTen = rawTotal > maxTotal + 0.01 || total > 10;
+  const reviewReasons: string[] = [];
+  if (scoreMismatch) {
+    reviewReasons.push(
+      `Tổng điểm cộng lại (${total.toFixed(2)}) lệch đáng kể so với scores.total Gemini báo (${reportedTotal?.toFixed(2)})`
+    );
+  }
+  if (exceedsTen) {
+    reviewReasons.push('Tổng điểm thành phần vượt ngưỡng thang điểm');
+  }
+  if (rawOcr.needsTeacherImageCheck === true || ocrWarnings.length > 0) {
+    reviewReasons.push(ocrWarnings[0] || 'Cần giáo viên đối chiếu ảnh gốc');
+  }
+
+  const needsTeacherReview = reviewReasons.length > 0;
+
   return {
     questions,
     summary,
-    scores: { reading, paragraph, essay, rawTotal, total },
+    scores: { reading, paragraph, essay, rawTotal, total: Math.min(10, total) },
     maxScores: {
       reading: maxReading,
       paragraph: maxParagraph,
@@ -1840,5 +1923,7 @@ export function parseGeminiManualResultJson(rawText: string): ParsedGeminiManual
       total: maxTotal,
     },
     ocrWarnings,
+    needsTeacherReview,
+    reviewReason: needsTeacherReview ? reviewReasons.join(' | ') : null,
   };
 }

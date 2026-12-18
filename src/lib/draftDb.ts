@@ -1,5 +1,5 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
-import type { ClassName, QuestionId } from '../types.ts';
+import type { ClassName, QuestionId, SubmissionAttachmentScope } from '../types.ts';
 
 export interface DraftImageItem {
   id: string;
@@ -48,7 +48,43 @@ export interface StudentReceiptRecord {
   submittedAt: string;
 }
 
-interface NguVan7DB extends DBSchema {
+export interface OutboxUploadFileItem {
+  id: string;
+  blob: Blob;
+  name: string;
+  mimeType: string;
+  pageOrder: number;
+  questionId: SubmissionAttachmentScope;
+}
+
+export interface OutboxUploadRecord {
+  submissionId: string;
+  clientSubmissionKey: string;
+  className: ClassName;
+  orderIndex: number;
+  studentId: number;
+  studentName: string;
+  examId: string;
+  examTitle: string;
+  submittedAt: string;
+  files: OutboxUploadFileItem[];
+  retryCount: number;
+  lastError?: string | null;
+  updatedAt: string;
+}
+
+export interface TempGradingPdfRecord {
+  submissionId: string;
+  fileName: string;
+  blob: Blob;
+  pageCount: number;
+  photoCount: number;
+  rotatedCount: number;
+  mergedPdfCount: number;
+  lastAccessedAt: string;
+}
+
+interface ToanThcsDB extends DBSchema {
   drafts: {
     key: string;
     value: StudentDraft;
@@ -57,13 +93,56 @@ interface NguVan7DB extends DBSchema {
     key: string;
     value: StudentReceiptRecord;
   };
+  outbox_uploads: {
+    key: string;
+    value: OutboxUploadRecord;
+  };
+  temp_grading_pdfs: {
+    key: string;
+    value: TempGradingPdfRecord;
+  };
 }
 
-let dbPromise: Promise<IDBPDatabase<NguVan7DB>> | null = null;
+const DB_NAME = 'toan_thcs_store';
+const LEGACY_DB_NAME = 'nguvan7_student_store';
+const MAX_TEMP_GRADING_PDFS = 5;
 
-function getDraftDb(): Promise<IDBPDatabase<NguVan7DB>> {
+let dbPromise: Promise<IDBPDatabase<ToanThcsDB>> | null = null;
+let legacyMigrated = false;
+
+async function migrateLegacyStoreIfNeeded(targetDb: IDBPDatabase<ToanThcsDB>): Promise<void> {
+  if (legacyMigrated || typeof indexedDB === 'undefined') return;
+  legacyMigrated = true;
+  try {
+    const existingDraft = await targetDb.get('drafts', 'current');
+    const existingReceipts = await targetDb.getAll('receipts');
+    if (existingDraft || existingReceipts.length > 0) return;
+
+    const legacyDb = await openDB(LEGACY_DB_NAME, 1);
+    try {
+      if (legacyDb.objectStoreNames.contains('drafts')) {
+        const oldDraft = (await legacyDb.get('drafts', 'current')) as StudentDraft | undefined;
+        if (oldDraft) {
+          await targetDb.put('drafts', oldDraft);
+        }
+      }
+      if (legacyDb.objectStoreNames.contains('receipts')) {
+        const oldReceipts = (await legacyDb.getAll('receipts')) as StudentReceiptRecord[];
+        for (const rec of oldReceipts) {
+          await targetDb.put('receipts', rec);
+        }
+      }
+    } finally {
+      legacyDb.close();
+    }
+  } catch {
+    // Legacy DB does not exist or cannot be opened; ignore safely.
+  }
+}
+
+function getDraftDb(): Promise<IDBPDatabase<ToanThcsDB>> {
   if (!dbPromise) {
-    dbPromise = openDB<NguVan7DB>('nguvan7_student_store', 1, {
+    dbPromise = openDB<ToanThcsDB>(DB_NAME, 1, {
       upgrade(db) {
         if (!db.objectStoreNames.contains('drafts')) {
           db.createObjectStore('drafts', { keyPath: 'key' });
@@ -71,7 +150,16 @@ function getDraftDb(): Promise<IDBPDatabase<NguVan7DB>> {
         if (!db.objectStoreNames.contains('receipts')) {
           db.createObjectStore('receipts', { keyPath: 'submissionId' });
         }
+        if (!db.objectStoreNames.contains('outbox_uploads')) {
+          db.createObjectStore('outbox_uploads', { keyPath: 'submissionId' });
+        }
+        if (!db.objectStoreNames.contains('temp_grading_pdfs')) {
+          db.createObjectStore('temp_grading_pdfs', { keyPath: 'submissionId' });
+        }
       },
+    }).then(async (db) => {
+      await migrateLegacyStoreIfNeeded(db);
+      return db;
     });
   }
   return dbPromise;
@@ -102,6 +190,69 @@ export async function listSubmissionReceipts(): Promise<StudentReceiptRecord[]> 
   const db = await getDraftDb();
   const all = await db.getAll('receipts');
   return all.sort((a, b) => b.submittedAt.localeCompare(a.submittedAt));
+}
+
+export async function saveOutboxUpload(record: OutboxUploadRecord): Promise<void> {
+  const db = await getDraftDb();
+  await db.put('outbox_uploads', {
+    ...record,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+export async function listOutboxUploads(): Promise<OutboxUploadRecord[]> {
+  const db = await getDraftDb();
+  const all = await db.getAll('outbox_uploads');
+  return all.sort((a, b) => a.submittedAt.localeCompare(b.submittedAt));
+}
+
+export async function deleteOutboxUpload(submissionId: string): Promise<void> {
+  const db = await getDraftDb();
+  await db.delete('outbox_uploads', submissionId);
+}
+
+export async function saveTempGradingPdf(
+  record: Omit<TempGradingPdfRecord, 'lastAccessedAt'>
+): Promise<void> {
+  const db = await getDraftDb();
+  const nowIso = new Date().toISOString();
+  await db.put('temp_grading_pdfs', {
+    ...record,
+    lastAccessedAt: nowIso,
+  });
+  // Enforce LRU cap of max 5 temp grading PDFs in browser memory/IndexedDB
+  const all = await db.getAll('temp_grading_pdfs');
+  if (all.length > MAX_TEMP_GRADING_PDFS) {
+    const sortedOldestFirst = [...all].sort((a, b) =>
+      a.lastAccessedAt.localeCompare(b.lastAccessedAt)
+    );
+    const excess = sortedOldestFirst.slice(0, all.length - MAX_TEMP_GRADING_PDFS);
+    for (const item of excess) {
+      await db.delete('temp_grading_pdfs', item.submissionId);
+    }
+  }
+}
+
+export async function getTempGradingPdf(submissionId: string): Promise<TempGradingPdfRecord | null> {
+  const db = await getDraftDb();
+  const found = await db.get('temp_grading_pdfs', submissionId);
+  if (!found) return null;
+  const refreshed: TempGradingPdfRecord = {
+    ...found,
+    lastAccessedAt: new Date().toISOString(),
+  };
+  await db.put('temp_grading_pdfs', refreshed);
+  return refreshed;
+}
+
+export async function deleteTempGradingPdf(submissionId: string): Promise<void> {
+  const db = await getDraftDb();
+  await db.delete('temp_grading_pdfs', submissionId);
+}
+
+export async function clearAllTempGradingPdfs(): Promise<void> {
+  const db = await getDraftDb();
+  await db.clear('temp_grading_pdfs');
 }
 
 export function createEmptyTypedAnswers(): Record<QuestionId, string> {
@@ -147,6 +298,114 @@ const ALLOWED_TYPES = new Set([
   'image/heif',
 ]);
 
+export async function blobToBase64Strict(blob: Blob): Promise<string> {
+  return await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = String(reader.result || '');
+      const comma = res.indexOf(',');
+      resolve(comma >= 0 ? res.slice(comma + 1) : res);
+    };
+    reader.onerror = () => reject(new Error('Không thể đọc dữ liệu nhị phân tệp.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function compressImageForBatchUpload(
+  blob: Blob,
+  maxLongEdge = 1600,
+  quality = 0.8
+): Promise<{
+  blob: Blob;
+  base64Data: string;
+  mimeType: 'image/jpeg';
+  width: number;
+  height: number;
+  sizeBytes: number;
+}> {
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Không đọc được tệp ảnh để nén.'));
+      el.src = url;
+    });
+    const origW = img.naturalWidth || img.width || 1200;
+    const origH = img.naturalHeight || img.height || 1200;
+    let targetW = origW;
+    let targetH = origH;
+    if (origW > maxLongEdge || origH > maxLongEdge) {
+      const ratio = Math.min(maxLongEdge / origW, maxLongEdge / origH);
+      targetW = Math.max(120, Math.round(origW * ratio));
+      targetH = Math.max(120, Math.round(origH * ratio));
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      const base64Data = await blobToBase64Strict(blob);
+      return {
+        blob,
+        base64Data,
+        mimeType: 'image/jpeg',
+        width: origW,
+        height: origH,
+        sizeBytes: blob.size,
+      };
+    }
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, targetW, targetH);
+    ctx.drawImage(img, 0, 0, targetW, targetH);
+
+    const compressedBlob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (out) => {
+          if (out) resolve(out);
+          else reject(new Error('Không thể nén ảnh JPEG.'));
+        },
+        'image/jpeg',
+        quality
+      );
+    });
+    const base64Data = await blobToBase64Strict(compressedBlob);
+    return {
+      blob: compressedBlob,
+      base64Data,
+      mimeType: 'image/jpeg',
+      width: targetW,
+      height: targetH,
+      sizeBytes: compressedBlob.size,
+    };
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+export async function computeSha256Hex(input: Uint8Array | string): Promise<string> {
+  const bytes =
+    typeof input === 'string' ? new TextEncoder().encode(input) : input;
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const buffer = bytes.buffer.slice(
+      bytes.byteOffset,
+      bytes.byteOffset + bytes.byteLength
+    ) as ArrayBuffer;
+    const digest = await crypto.subtle.digest('SHA-256', buffer);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  // Lightweight deterministic fallback hash if WebCrypto subtle is unavailable
+  let h1 = 0x811c9dc5;
+  for (let i = 0; i < bytes.length; i += 1) {
+    h1 ^= bytes[i];
+    h1 = Math.imul(h1, 0x01000193);
+  }
+  return `fallback-${(h1 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
 export async function validateAndPrepareImage(file: File | Blob, fallbackName = 'anh-bai-lam.jpg'): Promise<{
   ok: boolean;
   error?: string;
@@ -169,8 +428,8 @@ export async function validateAndPrepareImage(file: File | Blob, fallbackName = 
     };
   }
 
-  // Verify dimensions and automatically compress large phone camera photos so they stay
-  // crisp for handwriting OCR while staying well under Vercel's 4.5MB upload payload limit.
+  // Resize long edge <= 1600px and JPEG quality 0.80 so photos stay crisp for Math OCR
+  // while transferring reliably in 4-photo batches directly to Google Drive.
   const prepared = await new Promise<{
     blob: Blob;
     mimeType: string;
@@ -188,10 +447,10 @@ export async function validateAndPrepareImage(file: File | Blob, fallbackName = 
         return;
       }
 
-      const maxDim = 2560;
+      const maxDim = 1600;
       const needsResize = origW > maxDim || origH > maxDim;
-      const needsCompress = file.size > 1200 * 1024;
-      if (!needsResize && !needsCompress) {
+      const needsCompress = file.size > 480 * 1024;
+      if (!needsResize && !needsCompress && mime === 'image/jpeg') {
         URL.revokeObjectURL(url);
         resolve({ blob: file, mimeType: mime, width: origW, height: origH });
         return;
@@ -219,30 +478,22 @@ export async function validateAndPrepareImage(file: File | Blob, fallbackName = 
       ctx.drawImage(img, 0, 0, targetW, targetH);
       URL.revokeObjectURL(url);
 
-      const tryQuality = (qList: number[], idx: number) => {
-        const q = qList[idx];
-        canvas.toBlob(
-          (compressedBlob) => {
-            if (!compressedBlob) {
-              resolve({ blob: file, mimeType: mime, width: origW, height: origH });
-              return;
-            }
-            if (compressedBlob.size <= 950 * 1024 || idx >= qList.length - 1) {
-              resolve({
-                blob: compressedBlob,
-                mimeType: 'image/jpeg',
-                width: targetW,
-                height: targetH,
-              });
-            } else {
-              tryQuality(qList, idx + 1);
-            }
-          },
-          'image/jpeg',
-          q
-        );
-      };
-      tryQuality([0.92, 0.86, 0.78], 0);
+      canvas.toBlob(
+        (compressedBlob) => {
+          if (!compressedBlob) {
+            resolve({ blob: file, mimeType: mime, width: origW, height: origH });
+            return;
+          }
+          resolve({
+            blob: compressedBlob,
+            mimeType: 'image/jpeg',
+            width: targetW,
+            height: targetH,
+          });
+        },
+        'image/jpeg',
+        0.8
+      );
     };
     img.onerror = () => {
       URL.revokeObjectURL(url);

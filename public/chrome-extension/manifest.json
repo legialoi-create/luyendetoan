@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Toán THCS – Trợ lý chấm Skill Gemini (v2.0.1)",
-  "version": "2.0.1",
-  "description": "Tự động mở Google Gemini, tải lên 1 tệp PDF trọn bộ bài làm (chuẩn upload PDF/kéo-thả), gọi skill @cham-toan-thcs và gửi điểm JSON về sổ điểm Toán THCS.",
+  "name": "Toán THCS – Trợ lý chấm Skill Gemini (v3.0.0)",
+  "version": "3.0.0",
+  "description": "Tự động mở Google Gemini theo hàng đợi tuần tự 1 tab, đính kèm PDF trọn bộ, gọi skill @cham-toan-thcs và gửi kết quả <GRADING_JSON> về sổ điểm Toán THCS.",
   "permissions": ["tabs", "storage", "unlimitedStorage", "scripting"],
   "host_permissions": [
     "https://gemini.google.com/*",

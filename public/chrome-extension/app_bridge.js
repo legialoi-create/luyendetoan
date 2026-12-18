@@ -1,4 +1,4 @@
-const EXT_VERSION = '2.0.1';
+const EXT_VERSION = '3.0.0';
 
 function postToPage(type, extra = {}) {
   window.postMessage(
@@ -27,7 +27,9 @@ if (isRuntimeAvailable()) {
 window.addEventListener('message', (event) => {
   if (event.source !== window) return;
   const data = event.data;
-  if (!data || typeof data !== 'object' || data.source !== 'NGU_VAN_APP') return;
+  if (!data || typeof data !== 'object' || (data.source !== 'NGU_VAN_APP' && data.source !== 'TOAN_THCS_APP')) {
+    return;
+  }
 
   if (data.type === 'PING_EXTENSION') {
     if (isRuntimeAvailable()) {
@@ -48,7 +50,7 @@ window.addEventListener('message', (event) => {
       return;
     }
 
-    const attachmentDataUrl = data.attachmentDataUrl || data.imageDataUrl || '';
+    const attachmentDataUrl = data.gradingPdfBase64 || data.attachmentDataUrl || data.imageDataUrl || '';
     const attachmentFileName = data.attachmentFileName || data.imageFileName || 'bai_lam_tron_bo.pdf';
     const attachmentMimeType =
       data.attachmentMimeType ||
@@ -62,8 +64,12 @@ window.addEventListener('message', (event) => {
             jobId: data.jobId,
             submissionId: data.submissionId,
             studentName: data.studentName,
+            examTitle: data.examTitle || '',
+            mcqScore: data.mcqScore ?? null,
+            mcqSummary: data.mcqSummary ?? null,
             geminiUrl: data.geminiUrl,
             skillCommand: data.skillCommand || '@cham-toan-thcs',
+            gradingSkillPrompt: data.gradingSkillPrompt || '',
             promptText: data.promptText,
             attachmentDataUrl,
             attachmentFileName,
@@ -82,7 +88,11 @@ window.addEventListener('message', (event) => {
                 'Không thể khởi động tiện ích Chrome.',
             });
           } else {
-            postToPage('JOB_STARTED', { jobId: data.jobId });
+            postToPage('JOB_STARTED', {
+              jobId: data.jobId,
+              queued: Boolean(response?.queued),
+              queuePosition: response?.queuePosition || 0,
+            });
           }
         }
       );

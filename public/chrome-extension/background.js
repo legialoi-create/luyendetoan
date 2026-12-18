@@ -1,6 +1,16 @@
-const JOB_STORAGE_KEY = 'nguvan_active_gemini_job';
+const JOB_STORAGE_KEY = 'toan_thcs_gemini_job_queue';
 const JOB_TTL_MS = 10 * 60 * 1000;
 let inMemoryJob = null;
+const pendingJobQueue = [];
+
+function stripHeavyAttachmentFields(job) {
+  if (!job) return job;
+  const copy = { ...job };
+  delete copy.attachmentDataUrl;
+  delete copy.imageDataUrl;
+  delete copy.gradingPdfBase64;
+  return copy;
+}
 
 function normalizeSkillCommand(raw) {
   const s = String(raw || '').trim();
@@ -44,6 +54,42 @@ async function getActiveJob() {
     return job;
   } catch {
     return inMemoryJob;
+  }
+}
+
+async function openOrReuseGeminiTab(targetUrl) {
+  try {
+    const existingTabs = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
+    if (existingTabs && existingTabs.length > 0 && existingTabs[0].id) {
+      const tabId = existingTabs[0].id;
+      await chrome.tabs.update(tabId, { url: targetUrl, active: true });
+      return tabId;
+    }
+  } catch {
+    // Fallback to creating a new tab
+  }
+  const createdTab = await chrome.tabs.create({ url: targetUrl, active: true });
+  return createdTab.id;
+}
+
+async function launchJob(job) {
+  inMemoryJob = job;
+  const tabId = await openOrReuseGeminiTab(job.targetUrl || 'https://gemini.google.com/app');
+  job.geminiTabId = tabId;
+  job.stage = 'awaiting_automation';
+  await saveActiveJob(job);
+  return tabId;
+}
+
+async function startNextQueuedJobIfAny() {
+  if (pendingJobQueue.length === 0) return;
+  const nextJob = pendingJobQueue.shift();
+  if (nextJob) {
+    try {
+      await launchJob(nextJob);
+    } catch (err) {
+      console.warn('Failed to start queued Gemini job:', err);
+    }
   }
 }
 
@@ -336,7 +382,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           ? payload.geminiUrl
           : 'https://gemini.google.com/app';
 
-      const attachmentDataUrl = payload.attachmentDataUrl || payload.imageDataUrl || '';
+      const attachmentDataUrl = payload.gradingPdfBase64 || payload.attachmentDataUrl || payload.imageDataUrl || '';
       const attachmentFileName =
         payload.attachmentFileName || payload.imageFileName || 'bai_lam_tron_bo.pdf';
       const attachmentMimeType =
@@ -347,6 +393,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         jobId: payload.jobId,
         submissionId: payload.submissionId,
         studentName: payload.studentName || '',
+        examTitle: payload.examTitle || '',
+        targetUrl,
         skillCommand: normalizeSkillCommand(payload.skillCommand),
         promptText: payload.promptText || '',
         attachmentDataUrl,
@@ -357,22 +405,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sourceTabId,
         sourceFrameId,
         geminiTabId: null,
-        stage: 'opening_tab',
+        stage: 'queued',
         createdAt: Date.now(),
       };
 
-      inMemoryJob = job;
+      const currentActive = await getActiveJob();
+      if (currentActive && currentActive.stage !== 'completed') {
+        pendingJobQueue.push(job);
+        sendResponse({ ok: true, queued: true, queuePosition: pendingJobQueue.length });
+        return;
+      }
 
-      const createdTab = await chrome.tabs.create({
-        url: targetUrl,
-        active: true,
-      });
-
-      job.geminiTabId = createdTab.id;
-      job.stage = 'awaiting_automation';
-      await saveActiveJob(job);
-
-      sendResponse({ ok: true, geminiTabId: createdTab.id });
+      const tabId = await launchJob(job);
+      sendResponse({ ok: true, queued: false, geminiTabId: tabId });
     })().catch((err) => {
       sendResponse({ ok: false, error: err?.message || 'Không thể mở tab Gemini.' });
     });
@@ -462,6 +507,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       await clearActiveJob();
+      await startNextQueuedJobIfAny();
       sendResponse({ ok: true });
     })();
     return true;
@@ -488,6 +534,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           }
         }
         await clearActiveJob();
+        await startNextQueuedJobIfAny();
       }
       sendResponse({ ok: true });
     })();
@@ -510,6 +557,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       const outcome = await attachFileInMainWorld(tabId, dataUrl, fileName, mimeType);
+      // Immediately drop bulky base64 PDF payload from RAM and chrome.storage.local after attaching
+      const active = await getActiveJob();
+      if (active && outcome?.attached) {
+        await saveActiveJob(stripHeavyAttachmentFields(active));
+      }
       sendResponse({ ok: true, ...outcome });
     })().catch((err) => {
       sendResponse({ ok: false, attached: false, error: err?.message || 'exec_failed' });

@@ -29,7 +29,11 @@ import {
   X,
 } from 'lucide-react';
 import type { AnalyticsSummary, ClassInfo, IntegrityReport, TeacherExam } from '../../types.ts';
-import { GRADE_LEVELS } from '../../types.ts';
+import {
+  GRADE_LEVELS,
+  isSubmissionConfirmedStatus,
+  isSubmissionPendingReviewStatus,
+} from '../../types.ts';
 import { apiJson } from '../../lib/api.ts';
 import {
   autoPurgeExpiredPendingImagesFirestore,
@@ -39,6 +43,7 @@ import {
   getDualStorageSyncStatusFirestore,
   getExamImageStorageStatsFirestore,
   importBackupJsonDualStorageFirestore,
+  publishPublicCatalogSnapshotFirestore,
   purgeExamPendingImagesAdminFirestore,
   saveDriveStorageConfigFirestore,
   syncDualStorageNowFirestore,
@@ -63,7 +68,8 @@ import {
   GEMINI_CUSTOM_GEM_SKILL,
   getSavedGeminiGemUrl,
   getSavedGeminiSkillCommand,
-  probeGeminiExtension,
+  probeGeminiExtensionInfo,
+  REQUIRED_EXTENSION_VERSION,
   saveGeminiGemUrl,
   saveGeminiSkillCommand,
 } from '../../lib/geminiManualBridge.ts';
@@ -85,6 +91,9 @@ interface UngradedSubmissionRow {
   confirmed_at: string | null;
   pending_image_count: number;
   error_message: string | null;
+  needs_teacher_review?: boolean;
+  review_reason?: string | null;
+  confidence?: string | null;
   has_ai_alert?: boolean;
   integrity_alert_label?: string | null;
 }
@@ -119,6 +128,9 @@ interface DashboardData {
     next_ai_retry_at?: string | null;
     pending_image_count?: number;
     error_message?: string | null;
+    needs_teacher_review?: boolean;
+    review_reason?: string | null;
+    confidence?: string | null;
     has_ai_alert?: boolean;
     integrity_alert_label?: string | null;
   }>;
@@ -140,6 +152,9 @@ interface SubmissionRow {
   last_ai_retry_at?: string | null;
   pending_image_count?: number;
   error_message?: string | null;
+  needs_teacher_review?: boolean;
+  review_reason?: string | null;
+  confidence?: string | null;
   has_ai_alert?: boolean;
   integrity_alert_label?: string | null;
 }
@@ -161,9 +176,14 @@ type TeacherTab =
 function statusVietnamese(status: string): string {
   switch (status) {
     case 'confirmed':
-      return 'Đã chấm & xác nhận';
+    case 'confirmed_published':
+      return 'Đã chấm & công bố';
     case 'awaiting_confirmation':
-      return 'Đã có điểm tạm · Chờ xác nhận';
+    case 'ai_graded_pending_review':
+      return 'AI đã chấm · Chờ xác nhận';
+    case 'pending_media_sync':
+      return 'Đã nộp · Đang đồng bộ ảnh Drive';
+    case 'submitted':
     case 'needs_teacher_review':
     case 'error':
     default:
@@ -213,6 +233,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
   const [gemUrlInput, setGemUrlInput] = useState(() => getSavedGeminiGemUrl());
   const [skillCmdInput, setSkillCmdInput] = useState(() => getSavedGeminiSkillCommand());
   const [extensionReady, setExtensionReady] = useState(false);
+  const [extensionVersion, setExtensionVersion] = useState<string | null>(null);
   const [downloadingExtZip, setDownloadingExtZip] = useState(false);
   const [copiedGemSkill, setCopiedGemSkill] = useState(false);
   const [gemSetupFeedback, setGemSetupFeedback] = useState<string | null>(null);
@@ -228,23 +249,30 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
   const [driveWebhookInput, setDriveWebhookInput] = useState<string>(
     () => loadLocalDriveConfig().webhookUrl
   );
+  const [driveBackupWebhookInput, setDriveBackupWebhookInput] = useState<string>(
+    () => loadLocalDriveConfig().backupWebhookUrl || ''
+  );
   const [driveTesting, setDriveTesting] = useState(false);
   const [driveSaving, setDriveSaving] = useState(false);
   const [driveFeedback, setDriveFeedback] = useState<{ ok: boolean; message: string } | null>(null);
   const [copiedAppsScript, setCopiedAppsScript] = useState(false);
 
-  // Dual-storage 2-way sync & legacy backup (.json) import state
+  // Dual-storage 2-way sync, catalog publish, batch-confirm & offline zip / legacy backup import state
   const [dualSyncStatus, setDualSyncStatus] = useState<DualStorageSyncStatus | null>(null);
   const [syncingDualStorage, setSyncingDualStorage] = useState(false);
+  const [publishingCatalog, setPublishingCatalog] = useState(false);
+  const [batchConfirming, setBatchConfirming] = useState(false);
   const [dualSyncFeedback, setDualSyncFeedback] = useState<{ ok: boolean; message: string } | null>(
     null
   );
   const [importingBackupJson, setImportingBackupJson] = useState(false);
+  const [importingOfflineZip, setImportingOfflineZip] = useState(false);
   const [backupImportFeedback, setBackupImportFeedback] = useState<{
     ok: boolean;
     message: string;
   } | null>(null);
   const backupFileInputRef = useRef<HTMLInputElement | null>(null);
+  const offlineZipInputRef = useRef<HTMLInputElement | null>(null);
 
   const unmountedRef = useRef(false);
 
@@ -303,6 +331,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
       if (!unmountedRef.current) {
         setDriveEnabled(cfg.enabled);
         setDriveWebhookInput(cfg.webhookUrl);
+        setDriveBackupWebhookInput(cfg.backupWebhookUrl || '');
       }
     } catch {
       // Non-fatal
@@ -325,7 +354,10 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
     checkLocalSeedAvailable()
       .then((info) => setLocalSeedInfo(info))
       .catch(() => setLocalSeedInfo(null));
-    void probeGeminiExtension(800).then((ok) => setExtensionReady(ok));
+    void probeGeminiExtensionInfo(800).then((info) => {
+      setExtensionReady(info.ready);
+      if (info.version) setExtensionVersion(info.version);
+    });
     void autoPurgeExpiredPendingImagesFirestore(30)
       .then((res) => {
         if (res.clearedImages > 0 && !unmountedRef.current) {
@@ -359,10 +391,13 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
   const ungradedSubmissions = useMemo(
     () =>
       dashboard?.ungradedSubmissions ??
-      (dashboard?.recentSubmissions || []).filter((s) => s.status !== 'confirmed'),
+      (dashboard?.recentSubmissions || []).filter((s) => !isSubmissionConfirmedStatus(s.status)),
     [dashboard?.ungradedSubmissions, dashboard?.recentSubmissions]
   );
   const ungradedCount = dashboard?.kpis.ungradedCount ?? ungradedSubmissions.length;
+  const awaitingConfirmationCount =
+    dashboard?.kpis.awaitingConfirmationCount ??
+    ungradedSubmissions.filter((s) => isSubmissionPendingReviewStatus(s.status)).length;
 
   async function handleSyncLocalSeedToFirestore() {
     setSyncErr(null);
@@ -482,6 +517,84 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
     }
   }
 
+  async function handlePublishPublicCatalog() {
+    setPublishingCatalog(true);
+    setDualSyncFeedback(null);
+    try {
+      const res = await publishPublicCatalogSnapshotFirestore();
+      setDualSyncFeedback({
+        ok: res.ok,
+        message: res.ok
+          ? `Đã xuất bản lại danh mục công khai v${res.catalogVersion} lên Firestore${res.syncedToDrive ? ' & Google Drive' : ''} — học sinh mở trang sẽ thấy đề mới ngay (<300ms).`
+          : 'Chưa thể xuất bản danh mục nhanh lúc này.',
+      });
+      await loadDualSyncStatus();
+    } catch (err) {
+      setDualSyncFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Không thể xuất bản danh mục nhanh.',
+      });
+    } finally {
+      setPublishingCatalog(false);
+    }
+  }
+
+  async function handleBatchConfirmHighConfidence() {
+    setBatchConfirming(true);
+    try {
+      const res = await apiJson<{ confirmedCount: number; skippedCount: number }>(
+        '/api/teacher/submissions/batch-confirm',
+        { method: 'POST', body: JSON.stringify({}) },
+        token
+      );
+      if (res.confirmedCount > 0) {
+        setPortalNotice(
+          `Đã xác nhận & công bố hàng loạt ${res.confirmedCount} bài chấm AI đạt độ tin cậy cao (${res.skippedCount} bài giữ lại để GV xem trực tiếp).`
+        );
+      } else {
+        setPortalNotice(
+          'Chưa có bài "Chờ xác nhận" nào đủ điều kiện xác nhận hàng loạt (các bài có cảnh báo hoặc cần GV xem vẫn cần mở kiểm tra từng bài).'
+        );
+      }
+      await Promise.all([refreshCore(), loadSubmissions()]);
+    } catch (err) {
+      setPortalNotice(
+        err instanceof Error ? err.message : 'Không thể xác nhận hàng loạt lúc này.'
+      );
+    } finally {
+      setBatchConfirming(false);
+    }
+  }
+
+  async function handleImportOfflineZipFile(file: File | null) {
+    if (!file) return;
+    setImportingOfflineZip(true);
+    setBackupImportFeedback(null);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      const res = await apiJson<{
+        submissionId: string;
+        studentName: string;
+        className: string;
+        examTitle: string;
+        imageCount: number;
+      }>('/api/teacher/offline-zip/import', { method: 'POST', body: fd }, token);
+      const msg = `Đã nhập gói nộp bài ngoại tuyến "${file.name}": Học sinh ${res.studentName} (${res.className}) · ${res.examTitle} (${res.imageCount} ảnh/tệp).`;
+      setBackupImportFeedback({ ok: true, message: msg });
+      setPortalNotice(msg);
+      await Promise.all([loadDualSyncStatus(), refreshCore(), loadSubmissions()]);
+    } catch (err) {
+      setBackupImportFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Không thể đọc gói bài nộp Offline (.zip).',
+      });
+    } finally {
+      setImportingOfflineZip(false);
+      if (offlineZipInputRef.current) offlineZipInputRef.current.value = '';
+    }
+  }
+
   async function handleSaveDriveConfig(enable: boolean, overrideUrl?: string) {
     setDriveFeedback(null);
     setDriveSaving(true);
@@ -490,18 +603,20 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
       const res = await saveDriveStorageConfigFirestore({
         enabled: enable,
         webhookUrl: targetUrl,
+        backupWebhookUrl: driveBackupWebhookInput.trim(),
       });
       setDriveEnabled(res.config.enabled);
       setDriveWebhookInput(res.config.webhookUrl);
+      setDriveBackupWebhookInput(res.config.backupWebhookUrl || '');
       setDriveFeedback({
         ok: true,
         message: res.config.enabled
-          ? 'Đã bật lưu & đọc ảnh bài làm qua Google Drive (không tốn lượt đọc/ghi cấu hình trên Firestore).'
-          : 'Đã tạm tắt lưu sang Google Drive trên thiết bị này (ảnh mới sẽ lưu tạm trên Firestore).',
+          ? 'Đã lưu cấu hình Google Drive (Apps Script chính + dự phòng) để lưu ảnh bài làm và Sheets sổ điểm.'
+          : 'Đã tạm tắt lưu sang Google Drive trên thiết bị này (ảnh mới sẽ lưu tạm trong outbox trình duyệt).',
       });
       setPortalNotice(
         res.config.enabled
-          ? 'Đã bật kho lưu ảnh Google Drive (15 GB miễn phí).'
+          ? 'Đã bật kho lưu ảnh & sao lưu Google Drive (15 GB miễn phí).'
           : 'Đã tạm tắt kho lưu ảnh Google Drive trên trình duyệt này.'
       );
     } catch (err) {
@@ -704,6 +819,46 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
         </div>
       </div>
 
+      {/* Compact System Health Strip */}
+      <div className="bg-white border border-slate-200 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="font-semibold text-slate-700">Trạng thái 2 kho:</span>
+          <span
+            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border font-semibold ${
+              dualSyncStatus?.firestoreReachable !== false
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                : 'bg-amber-50 border-amber-200 text-amber-800'
+            }`}
+          >
+            Firestore: {dualSyncStatus?.firestoreReachable !== false ? 'Sẵn sàng' : 'Đang chờ'}
+          </span>
+          <span
+            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border font-semibold ${
+              dualSyncStatus?.driveReachable
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                : 'bg-slate-100 border-slate-200 text-slate-700'
+            }`}
+          >
+            Google Drive:{' '}
+            {dualSyncStatus?.driveReachable
+              ? `Hoạt động (v${dualSyncStatus.appsScriptVersion || 3})`
+              : 'Chưa kiểm tra'}
+          </span>
+          {(dualSyncStatus?.pendingFirestoreCount ?? 0) > 0 && (
+            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md border bg-amber-50 border-amber-200 text-amber-900 font-bold tabular-nums">
+              {dualSyncStatus?.pendingFirestoreCount} bài chờ đẩy từ Drive → Firestore
+            </span>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={() => setActiveTab('security')}
+          className="text-blue-700 hover:underline font-semibold cursor-pointer"
+        >
+          Đồng bộ &amp; cấu hình →
+        </button>
+      </div>
+
       {portalNotice && (
         <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-3 text-sm text-emerald-900">
           <span>{portalNotice}</span>
@@ -895,6 +1050,16 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                             <Clock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
                             <span>{statusVietnamese(item.status)}</span>
                           </span>
+                          {item.needs_teacher_review && (
+                            <span className="mt-1 ml-1.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 border border-amber-300 text-amber-900 text-[11px] font-bold">
+                              Cần GV xem
+                            </span>
+                          )}
+                          {item.review_reason && (
+                            <p className="text-[11px] font-normal text-amber-800 mt-0.5">
+                              {item.review_reason}
+                            </p>
+                          )}
                           {item.has_ai_alert && (
                             <span className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-100 border border-red-300 text-red-800 text-[11px] font-bold">
                               {item.integrity_alert_label || 'Cảnh báo sử dụng AI'}
@@ -908,7 +1073,11 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
                           >
                             <BookOpenCheck className="w-3.5 h-3.5" />
-                            <span>Chấm bài ngay</span>
+                            <span>
+                              {isSubmissionPendingReviewStatus(item.status)
+                                ? 'Duyệt điểm AI'
+                                : 'Chấm bài ngay'}
+                            </span>
                           </button>
                         </td>
                       </tr>
@@ -1053,7 +1222,8 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                     </tr>
                   ) : (
                     dashboard.recentSubmissions.map((s) => {
-                      const isUngraded = s.status !== 'confirmed';
+                      const isUngraded = !isSubmissionConfirmedStatus(s.status);
+                      const isPendingReview = isSubmissionPendingReviewStatus(s.status);
                       return (
                         <tr
                           key={s.id}
@@ -1077,9 +1247,22 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                               : '—'}
                           </td>
                           <td className="py-2.5 px-4 text-xs font-semibold text-slate-700">
-                            <span className={isUngraded ? 'text-red-700 font-bold' : 'text-emerald-700'}>
+                            <span
+                              className={
+                                !isUngraded
+                                  ? 'text-emerald-700'
+                                  : isPendingReview
+                                    ? 'text-amber-800 font-bold'
+                                    : 'text-red-700 font-bold'
+                              }
+                            >
                               {statusVietnamese(s.status)}
                             </span>
+                            {s.needs_teacher_review && (
+                              <span className="mt-1 ml-1.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 border border-amber-300 text-amber-900 text-[11px] font-bold">
+                                Cần GV xem
+                              </span>
+                            )}
                             {s.has_ai_alert && (
                               <span className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-100 border border-red-300 text-red-800 text-[11px] font-bold">
                                 {s.integrity_alert_label || 'Cảnh báo sử dụng AI'}
@@ -1097,7 +1280,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                               }`}
                             >
                               <Eye className="w-3.5 h-3.5" />
-                              {isUngraded ? 'Chấm bài' : 'Mở bài'}
+                              {isPendingReview ? 'Duyệt AI' : isUngraded ? 'Chấm bài' : 'Mở bài'}
                             </button>
                           </td>
                         </tr>
@@ -1147,6 +1330,36 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                 <button
                   type="button"
                   onClick={() =>
+                    setSubStatusFilter((prev) =>
+                      prev === 'ai_graded_pending_review' ? '' : 'ai_graded_pending_review'
+                    )
+                  }
+                  className={`px-3.5 py-2 rounded-xl border text-xs font-bold whitespace-nowrap cursor-pointer ${
+                    subStatusFilter === 'ai_graded_pending_review'
+                      ? 'bg-amber-700 border-amber-800 text-white'
+                      : 'bg-white border-amber-300 text-amber-900 hover:bg-amber-100'
+                  }`}
+                >
+                  Chờ xác nhận ({awaitingConfirmationCount})
+                </button>
+                {awaitingConfirmationCount > 0 && (
+                  <button
+                    type="button"
+                    disabled={batchConfirming}
+                    onClick={() => void handleBatchConfirmHighConfidence()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold whitespace-nowrap disabled:opacity-60 cursor-pointer"
+                  >
+                    {batchConfirming ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                    )}
+                    <span>Xác nhận hàng loạt</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
                     setSubStatusFilter((prev) => (prev === 'ungraded' ? '' : 'ungraded'))
                   }
                   className={`px-3.5 py-2 rounded-xl border text-xs font-bold whitespace-nowrap cursor-pointer ${
@@ -1155,7 +1368,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                       : 'bg-white border-red-300 text-red-800 hover:bg-red-100'
                   }`}
                 >
-                  {subStatusFilter === 'ungraded' ? 'Hiện tất cả bài nộp' : `Chỉ xem bài chưa chấm (${ungradedCount})`}
+                  {subStatusFilter === 'ungraded' ? 'Hiện tất cả bài nộp' : `Chỉ xem bài chưa công bố (${ungradedCount})`}
                 </button>
               </div>
             </div>
@@ -1194,10 +1407,11 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
               className="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
             >
               <option value="">Tất cả trạng thái</option>
-              <option value="ungraded">Chưa chấm (Chờ GV chấm)</option>
-              <option value="needs_teacher_review">Mới nộp · Chờ GV chấm</option>
-              <option value="awaiting_confirmation">Đã có điểm tạm · Chờ xác nhận</option>
-              <option value="confirmed">Đã chấm &amp; xác nhận</option>
+              <option value="ungraded">Chưa công bố (Chờ chấm / Chờ xác nhận)</option>
+              <option value="ai_graded_pending_review">AI đã chấm · Chờ xác nhận</option>
+              <option value="needs_teacher_review_flag">Cần GV xem xét kỹ</option>
+              <option value="submitted">Mới nộp · Chưa chấm</option>
+              <option value="confirmed_published">Đã xác nhận &amp; công bố</option>
             </select>
 
             <input
@@ -1285,7 +1499,8 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                     </tr>
                   ) : (
                     submissions.map((s, idx) => {
-                      const isUngraded = s.status !== 'confirmed';
+                      const isUngraded = !isSubmissionConfirmedStatus(s.status);
+                      const isPendingReview = isSubmissionPendingReviewStatus(s.status);
                       return (
                         <tr
                           key={s.id}
@@ -1310,9 +1525,27 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                             {s.ai_score_total !== null ? formatVnScore(s.ai_score_total) : '—'}
                           </td>
                           <td className="py-3 px-4 text-xs font-semibold text-slate-700">
-                            <p className={isUngraded ? 'text-red-700 font-bold' : 'text-emerald-700'}>
+                            <p
+                              className={
+                                !isUngraded
+                                  ? 'text-emerald-700'
+                                  : isPendingReview
+                                    ? 'text-amber-800 font-bold'
+                                    : 'text-red-700 font-bold'
+                              }
+                            >
                               {statusVietnamese(s.status)}
                             </p>
+                            {s.needs_teacher_review && (
+                              <span className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 border border-amber-300 text-amber-900 text-[11px] font-bold">
+                                Cần GV xem
+                              </span>
+                            )}
+                            {s.review_reason && (
+                              <p className="text-[11px] font-normal text-amber-800 mt-0.5">
+                                {s.review_reason}
+                              </p>
+                            )}
                             {s.has_ai_alert && (
                               <span className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-100 border border-red-300 text-red-800 text-[11px] font-bold">
                                 {s.integrity_alert_label || 'Cảnh báo sử dụng AI'}
@@ -1325,13 +1558,15 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                                 type="button"
                                 onClick={() => setReviewingSubmissionId(s.id)}
                                 className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap cursor-pointer ${
-                                  isUngraded
-                                    ? 'bg-red-600 hover:bg-red-700 text-white font-bold'
-                                    : 'bg-blue-50 hover:bg-blue-100 text-blue-800'
+                                  isPendingReview
+                                    ? 'bg-amber-600 hover:bg-amber-700 text-white font-bold'
+                                    : isUngraded
+                                      ? 'bg-red-600 hover:bg-red-700 text-white font-bold'
+                                      : 'bg-blue-50 hover:bg-blue-100 text-blue-800'
                                 }`}
                               >
                                 <BookOpenCheck className="w-3.5 h-3.5" />
-                                {isUngraded ? 'Chấm bài' : 'Xem lại'}
+                                {isPendingReview ? 'Duyệt & Công bố' : isUngraded ? 'Chấm bài' : 'Xem lại'}
                               </button>
                             </div>
                           </td>
@@ -1594,7 +1829,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                     Lưu trữ song song 2 bên (Firestore ↔ Google Drive)
                   </p>
                   <p className="text-xs text-slate-600 leading-relaxed">
-                    Đề thi &amp; hướng dẫn chấm lưu trên Firestore; danh mục công khai (ẩn đáp án), ảnh, PDF bài làm và bản sao lưu điểm lưu trên Google Drive để học sinh mở đề nhanh và không mất bài khi quá hạn mức.
+                    Thao tác giáo viên, đề thi, hướng dẫn chấm &amp; điểm đã xác nhận lưu trên Firestore; toàn bộ ảnh chụp và bài nộp của học sinh lưu thẳng sang Google Drive + Google Sheets (không ghi bài nộp mới vào Firestore để chống chạm trần hạn mức).
                   </p>
                 </div>
               </div>
@@ -1655,7 +1890,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
               <div className="flex flex-wrap items-center gap-2 pt-0.5">
                 <button
                   type="button"
-                  disabled={syncingDualStorage || importingBackupJson}
+                  disabled={syncingDualStorage || importingBackupJson || publishingCatalog || importingOfflineZip}
                   onClick={() => void handleSyncDualStorageNow()}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs sm:text-sm font-bold disabled:opacity-60 cursor-pointer"
                 >
@@ -1664,7 +1899,42 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                   ) : (
                     <RefreshCw className="w-4 h-4" />
                   )}
-                  <span>Đồng bộ 2 bên ngay</span>
+                  <span>Đồng bộ bài từ Drive về Firestore</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={publishingCatalog || syncingDualStorage}
+                  onClick={() => void handlePublishPublicCatalog()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-900 text-xs sm:text-sm font-bold disabled:opacity-60 cursor-pointer"
+                >
+                  {publishingCatalog ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-4 h-4 text-blue-700" />
+                  )}
+                  <span>Xuất bản lại danh mục nhanh</span>
+                </button>
+
+                <input
+                  ref={offlineZipInputRef}
+                  type="file"
+                  accept=".zip,application/zip"
+                  className="hidden"
+                  onChange={(e) => void handleImportOfflineZipFile(e.target.files?.[0] || null)}
+                />
+                <button
+                  type="button"
+                  disabled={importingOfflineZip || syncingDualStorage}
+                  onClick={() => offlineZipInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-950 text-xs sm:text-sm font-semibold disabled:opacity-60 cursor-pointer"
+                >
+                  {importingOfflineZip ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <CloudUpload className="w-4 h-4 text-amber-700" />
+                  )}
+                  <span>Nhập gói bài nộp Offline (.zip)</span>
                 </button>
 
                 <input
@@ -1733,7 +2003,13 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
 
               <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs sm:text-sm text-slate-700 space-y-2.5">
                 <p className="font-bold text-slate-900">
-                  Mã Google Apps Script đang kết nối (dành cho trường hợp cần cập nhật lại script):
+                  Mã Google Apps Script v3 (Drive + Google Sheets 03_SoDiem_DuPhong):
+                </p>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Khi dán mã mới lên <strong>script.google.com</strong>, cô/thầy chọn hàm{' '}
+                  <code className="px-1 py-0.5 bg-white rounded border border-slate-200">authorizePermissions_</code>{' '}
+                  bấm <strong>Run</strong> 1 lần để cấp quyền Google Drive + Google Sheets, rồi bấm{' '}
+                  <strong>Deploy → Manage deployments → Edit → New version → Anyone</strong>.
                 </p>
 
                 <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -1745,12 +2021,12 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                     {copiedAppsScript ? (
                       <>
                         <Check className="w-4 h-4 text-emerald-400" />
-                        <span>Đã sao chép mã Apps Script</span>
+                        <span>Đã sao chép mã Apps Script v3</span>
                       </>
                     ) : (
                       <>
                         <Copy className="w-4 h-4" />
-                        <span>Sao chép mã Apps Script</span>
+                        <span>Sao chép mã Apps Script v3</span>
                       </>
                     )}
                   </button>
@@ -1767,7 +2043,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
 
                 <details className="pt-1">
                   <summary className="text-xs font-semibold text-slate-600 hover:text-slate-900 cursor-pointer select-none">
-                    Xem / chép thủ công mã Apps Script
+                    Xem / chép thủ công mã Apps Script v3
                   </summary>
                   <pre className="mt-2 p-3 rounded-lg bg-slate-900 text-slate-100 text-[11px] leading-relaxed overflow-x-auto max-h-56 select-all">
                     {GOOGLE_DRIVE_APPS_SCRIPT_CODE}
@@ -1775,24 +2051,46 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                 </details>
               </div>
 
-              <div className="space-y-2">
-                <label
-                  htmlFor="gdrive-webhook-url"
-                  className="block text-xs font-bold text-slate-700"
-                >
-                  Đường dẫn Web app Google Apps Script (/exec) — Mặc định đã gắn sẵn
-                </label>
-                <input
-                  id="gdrive-webhook-url"
-                  type="url"
-                  value={driveWebhookInput}
-                  onChange={(e) => {
-                    setDriveWebhookInput(e.target.value);
-                    if (driveFeedback) setDriveFeedback(null);
-                  }}
-                  placeholder={DEFAULT_GOOGLE_DRIVE_WEBHOOK_URL}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 font-mono text-xs sm:text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600"
-                />
+              <div className="space-y-3">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="gdrive-webhook-url"
+                    className="block text-xs font-bold text-slate-700"
+                  >
+                    Đường dẫn Web app Google Apps Script chính (/exec)
+                  </label>
+                  <input
+                    id="gdrive-webhook-url"
+                    type="url"
+                    value={driveWebhookInput}
+                    onChange={(e) => {
+                      setDriveWebhookInput(e.target.value);
+                      if (driveFeedback) setDriveFeedback(null);
+                    }}
+                    placeholder={DEFAULT_GOOGLE_DRIVE_WEBHOOK_URL}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 font-mono text-xs sm:text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="gdrive-backup-webhook-url"
+                    className="block text-xs font-bold text-slate-700"
+                  >
+                    Đường dẫn Web app dự phòng (/exec — tùy chọn tự động chuyển khi kho chính quá tải)
+                  </label>
+                  <input
+                    id="gdrive-backup-webhook-url"
+                    type="url"
+                    value={driveBackupWebhookInput}
+                    onChange={(e) => {
+                      setDriveBackupWebhookInput(e.target.value);
+                      if (driveFeedback) setDriveFeedback(null);
+                    }}
+                    placeholder="https://script.google.com/macros/s/.../exec (để trống nếu chưa cần)"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 font-mono text-xs sm:text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                  />
+                </div>
               </div>
 
               {driveFeedback && (
@@ -1864,7 +2162,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                 Chấm bài bằng Skill trên Google Gemini
               </h2>
               <p className="text-sm text-slate-600 leading-relaxed">
-                Mọi bài học sinh nộp đều chờ giáo viên chấm. Khi mở từng bài, bấm nút <strong>AI chấm</strong> để hệ thống đóng gói 1 tệp PDF trọn bộ (Đề + Đáp án + Bảng 16 câu Trắc nghiệm + Ảnh viết tay đã xoay thẳng &amp; cắt lề trống), Tiện ích Chrome bản 2.0.1 tự mở Gemini, tải thẳng PDF lên, gọi <strong>{skillCmdInput}</strong> và kéo kết quả JSON về cho giáo viên duyệt.
+                Mọi bài học sinh nộp đều chờ giáo viên chấm. Khi mở từng bài, bấm nút <strong>AI chấm</strong> để hệ thống đóng gói 1 tệp PDF trọn bộ (Đề + Đáp án + Bảng 16 câu Trắc nghiệm + Ảnh viết tay đã xoay thẳng &amp; cắt lề trống), Tiện ích Chrome bản {REQUIRED_EXTENSION_VERSION} tự xếp hàng trên 1 tab Gemini, tải thẳng PDF lên, gọi <strong>{skillCmdInput}</strong> và kéo kết quả <code>&lt;GRADING_JSON&gt;</code> về cho giáo viên duyệt.
               </p>
             </div>
 
@@ -1903,7 +2201,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                   void downloadChromeExtensionZip()
                     .then(() =>
                       setPortalNotice(
-                        'Đã tải gói toan_thcs_gemini_skill_extension_v2_0_1.zip (bản 2.0.1). Vào chrome://extensions xóa bản cũ (nếu có), giải nén vào thư mục cố định (VD: D:\\ToanTHCSExtension) rồi Load unpacked và bấm F5.'
+                        `Đã tải gói toan_thcs_gemini_skill_extension_v3_0_0.zip (bản ${REQUIRED_EXTENSION_VERSION}). Vào chrome://extensions xóa bản cũ (nếu có), giải nén vào thư mục cố định (VD: D:\\ToanTHCSExtension) rồi Load unpacked và bấm F5.`
                       )
                     )
                     .finally(() => setDownloadingExtZip(false));
@@ -1915,7 +2213,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                 ) : (
                   <Puzzle className="w-4 h-4" />
                 )}
-                <span>Tải Tiện ích Chrome v2.0.1 (.zip)</span>
+                <span>Tải Tiện ích Chrome v{REQUIRED_EXTENSION_VERSION} (.zip)</span>
               </button>
               <button
                 type="button"
@@ -2156,10 +2454,10 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                 <Sparkles className="w-5 h-5 text-blue-700 shrink-0" />
                 <div>
                   <h3 className="text-base sm:text-lg font-bold text-slate-900">
-                    Thiết lập Skill chấm Toán THCS &amp; Tiện ích Chrome v2.0.1
+                    Thiết lập Skill chấm Toán THCS &amp; Tiện ích Chrome v{REQUIRED_EXTENSION_VERSION}
                   </h3>
                   <p className="text-xs text-slate-500">
-                    Đóng gói 1 tệp PDF trọn bộ (16 Trắc nghiệm + 4–5 Tự luận), tự tải thẳng sang Gemini và kéo điểm JSON về sổ điểm.
+                    Đóng gói 1 tệp PDF trọn bộ (16 Trắc nghiệm + 4–5 Tự luận), tự tải thẳng sang Gemini và kéo điểm &lt;GRADING_JSON&gt; về sổ điểm.
                   </p>
                 </div>
               </div>
@@ -2179,12 +2477,12 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                   <div>
                     <p className="text-sm font-bold text-blue-950 flex items-center gap-1.5">
                       <Puzzle className="w-4 h-4 text-blue-700" />
-                      <span>Tiện ích Google Chrome bản 2.0.1 (Hỗ trợ gửi thẳng PDF)</span>
+                      <span>Tiện ích Google Chrome bản {REQUIRED_EXTENSION_VERSION} (Hàng đợi 1 tab + PDF)</span>
                     </p>
                     <p className="text-xs text-blue-900 mt-0.5">
                       {extensionReady
-                        ? `Trạng thái: Đã phát hiện tiện ích! Khi chấm bài sẽ tự mở Gemini, tải thẳng PDF trọn bộ, gọi ${skillCmdInput} và kéo điểm về.`
-                        : 'Trạng thái: Chưa phát hiện tiện ích trên trình duyệt này. Tải về bản 2.0.1 để bấm AI chấm gửi thẳng PDF sang Gemini.'}
+                        ? `Trạng thái: Đã phát hiện tiện ích (v${extensionVersion || 'cũ'})! ${extensionVersion === REQUIRED_EXTENSION_VERSION ? `Sẵn sàng mở Gemini, tải thẳng PDF trọn bộ, gọi ${skillCmdInput} và kéo điểm về.` : `Hãy cập nhật lên bản ${REQUIRED_EXTENSION_VERSION} bên phải.`}`
+                        : `Trạng thái: Chưa phát hiện tiện ích trên trình duyệt này. Tải về bản ${REQUIRED_EXTENSION_VERSION} để bấm AI chấm gửi thẳng PDF sang Gemini.`}
                     </p>
                   </div>
                   <button
@@ -2196,7 +2494,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                       void downloadChromeExtensionZip()
                         .then(() =>
                           setGemSetupFeedback(
-                            'Đã tải toan_thcs_gemini_skill_extension_v2_0_1.zip! Làm theo 4 bước bên dưới (lưu ý giải nén vào thư mục cố định để Chrome không làm mất vào hôm sau).'
+                            `Đã tải toan_thcs_gemini_skill_extension_v3_0_0.zip! Làm theo 4 bước bên dưới (lưu ý giải nén vào thư mục cố định để Chrome không làm mất vào hôm sau).`
                           )
                         )
                         .catch((err) =>
@@ -2213,7 +2511,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                     ) : (
                       <Download className="w-3.5 h-3.5" />
                     )}
-                    <span>Tải Tiện ích Chrome v2.0.1 (.zip)</span>
+                    <span>Tải Tiện ích Chrome v{REQUIRED_EXTENSION_VERSION} (.zip)</span>
                   </button>
                 </div>
 
@@ -2222,7 +2520,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                     Nếu đã cài bản cũ trong <code className="px-1 py-0.5 bg-white rounded border border-blue-200">chrome://extensions</code>, bấm <strong>Xóa (Remove)</strong> bản cũ trước.
                   </li>
                   <li>
-                    Giải nén tệp <strong>toan_thcs_gemini_skill_extension_v2_0_1.zip</strong> vào một <strong>thư mục cố định</strong> (ví dụ: <code className="px-1 py-0.5 bg-white rounded border border-blue-200">D:\ToanTHCSExtension</code> hoặc <code className="px-1 py-0.5 bg-white rounded border border-blue-200">Documents\ToanTHCSExtension</code>) và <strong>không xóa thư mục này</strong>.
+                    Giải nén tệp <strong>toan_thcs_gemini_skill_extension_v3_0_0.zip</strong> vào một <strong>thư mục cố định</strong> (ví dụ: <code className="px-1 py-0.5 bg-white rounded border border-blue-200">D:\ToanTHCSExtension</code> hoặc <code className="px-1 py-0.5 bg-white rounded border border-blue-200">Documents\ToanTHCSExtension</code>) và <strong>không xóa thư mục này</strong>.
                   </li>
                   <li>
                     Mở <code className="px-1 py-0.5 bg-white rounded border border-blue-200">chrome://extensions</code>, bật <strong>Chế độ dành cho nhà phát triển (Developer mode)</strong> ở góc phải.

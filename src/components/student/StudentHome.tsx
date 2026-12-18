@@ -13,16 +13,21 @@ import {
   X,
 } from 'lucide-react';
 import type { ClassInfo, PublicExam, StudentRecord, SubmissionStatus } from '../../types.ts';
+import { isSubmissionConfirmedStatus } from '../../types.ts';
 import { apiJson } from '../../lib/api.ts';
 import {
   clearStudentDraft,
   formatVnDateTime,
   formatVnScore,
+  listOutboxUploads,
   saveSubmissionReceipt,
   type StudentDraft,
   type StudentReceiptRecord,
 } from '../../lib/draftDb.ts';
-import type { PublicSubmissionLookupResult } from '../../lib/firestoreStore.ts';
+import {
+  flushOutboxUploadsClient,
+  type PublicSubmissionLookupResult,
+} from '../../lib/firestoreStore.ts';
 import mathStudyBanner from '../../assets/images/math_geometry_notebook_study_1797510599233.jpg';
 
 interface PublicStatusResponse {
@@ -101,6 +106,42 @@ export function StudentHome({
   } | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [bannerFailed, setBannerFailed] = useState(false);
+  const [outboxPendingCount, setOutboxPendingCount] = useState(0);
+  const [outboxSyncing, setOutboxSyncing] = useState(false);
+  const [outboxNote, setOutboxNote] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    async function checkAndFlushOutbox() {
+      try {
+        const list = await listOutboxUploads();
+        if (!active) return;
+        setOutboxPendingCount(list.length);
+        if (list.length > 0 && navigator.onLine) {
+          setOutboxSyncing(true);
+          const res = await flushOutboxUploadsClient();
+          if (!active) return;
+          setOutboxPendingCount(res.remaining);
+          if (res.flushed > 0) {
+            setOutboxNote(`Đã tự động đồng bộ xong ${res.flushed} bộ ảnh bài làm lên Google Drive.`);
+          }
+        }
+      } catch {
+        // Ignore outbox read errors
+      } finally {
+        if (active) setOutboxSyncing(false);
+      }
+    }
+    void checkAndFlushOutbox();
+    const onOnline = () => {
+      void checkAndFlushOutbox();
+    };
+    window.addEventListener('online', onOnline);
+    return () => {
+      active = false;
+      window.removeEventListener('online', onOnline);
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -497,6 +538,55 @@ export function StudentHome({
         </p>
       </section>
 
+      {/* Tier-3 IndexedDB Media Outbox Banner */}
+      {(outboxPendingCount > 0 || outboxNote) && (
+        <section
+          className={`rounded-2xl p-4 border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+            outboxPendingCount > 0
+              ? 'bg-blue-50 border-blue-200 text-blue-950'
+              : 'bg-emerald-50 border-emerald-200 text-emerald-950'
+          }`}
+        >
+          <div className="space-y-0.5 text-xs sm:text-sm">
+            {outboxPendingCount > 0 ? (
+              <>
+                <p className="font-bold">
+                  Đang có {outboxPendingCount} bộ ảnh bài làm chờ đồng bộ tự động lên Google Drive
+                </p>
+                <p className="text-blue-900">
+                  {outboxSyncing
+                    ? 'Đang tự động tải ảnh lên khi có kết nối...'
+                    : 'Phiếu nộp bài đã được ghi nhận; ảnh sẽ tự động gửi khi thiết bị có mạng ổn định.'}
+                </p>
+              </>
+            ) : (
+              <p className="font-semibold">{outboxNote}</p>
+            )}
+          </div>
+          {outboxPendingCount > 0 && (
+            <button
+              type="button"
+              disabled={outboxSyncing}
+              onClick={() => {
+                setOutboxSyncing(true);
+                void flushOutboxUploadsClient()
+                  .then((r) => {
+                    setOutboxPendingCount(r.remaining);
+                    if (r.flushed > 0) {
+                      setOutboxNote(`Đã đồng bộ xong ${r.flushed} bộ ảnh bài làm lên Google Drive.`);
+                    }
+                  })
+                  .finally(() => setOutboxSyncing(false));
+              }}
+              className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 py-1.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold whitespace-nowrap cursor-pointer disabled:opacity-50"
+            >
+              {outboxSyncing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
+              <span>Đồng bộ ảnh ngay</span>
+            </button>
+          )}
+        </section>
+      )}
+
       {/* Existing Offline Draft Banner */}
       {existingDraft && status?.isActive && (
         <section className="bg-amber-50 border border-amber-200 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
@@ -769,14 +859,18 @@ export function StudentHome({
                       <span className="text-xs font-semibold shrink-0">
                         {checkingSubmission ? (
                           <span className="text-slate-500">Đang kiểm tra bài đã nộp...</span>
-                        ) : matchedSubmission?.status === 'confirmed' ? (
+                        ) : isSubmissionConfirmedStatus(matchedSubmission?.status) ? (
                           <span className="text-emerald-700">
-                            {matchedSubmission.officialTotal != null
-                              ? `Đã chấm xong: ${formatVnScore(matchedSubmission.officialTotal)} điểm`
+                            {matchedSubmission?.officialTotal != null
+                              ? `Đã công bố điểm: ${formatVnScore(matchedSubmission.officialTotal)} điểm`
                               : 'Giáo viên đã chấm xong'}
                           </span>
                         ) : matchedSubmission ? (
-                          <span className="text-blue-700">Đã nộp · Chờ GV chấm điểm</span>
+                          <span className="text-blue-700">
+                            {matchedSubmission.status === 'pending_media_sync'
+                              ? 'Đã nộp · Đang chờ đồng bộ ảnh'
+                              : 'Đã nộp · Giáo viên đang kiểm duyệt điểm'}
+                          </span>
                         ) : null}
                       </span>
                     )}
@@ -806,8 +900,8 @@ export function StudentHome({
                             }`}
                           />
                           <span>
-                            {matchedSubmission?.status === 'confirmed' &&
-                            matchedSubmission.officialTotal != null
+                            {isSubmissionConfirmedStatus(matchedSubmission?.status) &&
+                            matchedSubmission?.officialTotal != null
                               ? `Xem bài đã làm (${formatVnScore(matchedSubmission.officialTotal)} đ)`
                               : 'Xem bài đã làm'}
                           </span>
@@ -922,7 +1016,8 @@ export function StudentHome({
                   : `Lớp ${selectedClass || '—'} · Chưa chọn tên`}
               </p>
               <p className="text-xs text-slate-500 truncate">
-                {matchedSubmission?.status === 'confirmed' && matchedSubmission.officialTotal != null
+                {isSubmissionConfirmedStatus(matchedSubmission?.status) &&
+                matchedSubmission?.officialTotal != null
                   ? `Đã chấm: ${formatVnScore(matchedSubmission.officialTotal)} đ`
                   : selectedExamMeta
                     ? `Đề ${String(selectedExamMeta.examNumber).padStart(2, '0')}`

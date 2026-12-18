@@ -32,40 +32,40 @@ export const QUESTION_DEFINITIONS: QuestionMeta[] = [
   {
     id: 'reading_1',
     section: 'reading',
-    sectionLabel: 'PHẦN I. TRẮC NGHIỆM / CƠ BẢN (4,0 điểm)',
-    label: 'Câu 1',
-    shortLabel: 'Phần I - Câu 1',
+    sectionLabel: 'PHẦN I. TRẮC NGHIỆM KHÁCH QUAN (4,0 điểm)',
+    label: 'Câu 1–4 (Trắc nghiệm)',
+    shortLabel: 'TN Câu 1–4',
     defaultMaxScore: 1.0,
   },
   {
     id: 'reading_2',
     section: 'reading',
-    sectionLabel: 'PHẦN I. TRẮC NGHIỆM / CƠ BẢN (4,0 điểm)',
-    label: 'Câu 2',
-    shortLabel: 'Phần I - Câu 2',
+    sectionLabel: 'PHẦN I. TRẮC NGHIỆM KHÁCH QUAN (4,0 điểm)',
+    label: 'Câu 5–8 (Trắc nghiệm)',
+    shortLabel: 'TN Câu 5–8',
     defaultMaxScore: 1.0,
   },
   {
     id: 'reading_3',
     section: 'reading',
-    sectionLabel: 'PHẦN I. TRẮC NGHIỆM / CƠ BẢN (4,0 điểm)',
-    label: 'Câu 3',
-    shortLabel: 'Phần I - Câu 3',
+    sectionLabel: 'PHẦN I. TRẮC NGHIỆM KHÁCH QUAN (4,0 điểm)',
+    label: 'Câu 9–12 (Trắc nghiệm)',
+    shortLabel: 'TN Câu 9–12',
     defaultMaxScore: 1.0,
   },
   {
     id: 'reading_4',
     section: 'reading',
-    sectionLabel: 'PHẦN I. TRẮC NGHIỆM / CƠ BẢN (4,0 điểm)',
-    label: 'Câu 4',
-    shortLabel: 'Phần I - Câu 4',
+    sectionLabel: 'PHẦN I. TRẮC NGHIỆM KHÁCH QUAN (4,0 điểm)',
+    label: 'Câu 13–16 (Trắc nghiệm)',
+    shortLabel: 'TN Câu 13–16',
     defaultMaxScore: 1.0,
   },
   {
     id: 'writing_paragraph',
     section: 'writing',
     sectionLabel: 'PHẦN II. TỰ LUẬN (6,0 điểm)',
-    label: 'Phần II – Bài 1 (Tự luận ngắn)',
+    label: 'Phần II · Tự luận 1 (VD: Câu 17–18)',
     shortLabel: 'Tự luận 1',
     defaultMaxScore: 2.0,
   },
@@ -73,11 +73,17 @@ export const QUESTION_DEFINITIONS: QuestionMeta[] = [
     id: 'writing_essay',
     section: 'writing',
     sectionLabel: 'PHẦN II. TỰ LUẬN (6,0 điểm)',
-    label: 'Phần II – Bài 2 (Tự luận tổng hợp)',
+    label: 'Phần II · Tự luận 2 (VD: Câu 19–21)',
     shortLabel: 'Tự luận 2',
     defaultMaxScore: 4.0,
   },
 ];
+
+export const MATH_MCQ_QUESTION_NUMBERS = [
+  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+] as const;
+
+export const MATH_ESSAY_DEFAULT_CODES = ['essay_17', 'essay_18', 'essay_19', 'essay_20', 'essay_21'] as const;
 
 export interface ExamQuestion {
   id: QuestionId;
@@ -97,10 +103,15 @@ export interface PublicExam {
   questions: ExamQuestion[];
   isValid: boolean;
   hasRubric: boolean;
+  durationMinutes?: number;
+  mcqCount?: number;
+  essayCount?: number;
+  updatedAt?: string;
 }
 
 export interface TeacherExam extends PublicExam {
   rubricText: string;
+  skillPrompt?: string;
   sourceFilename: string;
   updatedAt: string;
 }
@@ -110,6 +121,49 @@ export interface StudentRecord {
   className: ClassName;
   orderIndex: number;
   fullName: string;
+}
+
+export interface SettingsMetaDoc {
+  catalogVersion: number;
+  isActive: boolean;
+  activeExamIds: string[];
+  updatedAt: string;
+}
+
+export interface PublicCatalogExamSummary {
+  id: string;
+  gradeLevel: GradeLevel;
+  examNumber: number;
+  title: string;
+  durationMinutes: number;
+  isActive: boolean;
+  isValid: boolean;
+  hasRubric: boolean;
+  mcqCount: number;
+  essayCount: number;
+  updatedAt: string;
+}
+
+export interface PublicCatalogV1 {
+  catalogVersion: number;
+  schoolName: string;
+  schoolYear: string;
+  isActive: boolean;
+  classes: ClassInfo[];
+  exams: PublicCatalogExamSummary[];
+  updatedAt: string;
+}
+
+export interface StudentsByClassDoc {
+  className: ClassName;
+  gradeLevel: GradeLevel;
+  catalogVersion: number;
+  students: Array<{
+    id: number;
+    orderIndex: number;
+    fullName: string;
+  }>;
+  updatedAt: string;
 }
 
 export interface IntegrityIssue {
@@ -146,6 +200,37 @@ export interface SubmissionImageMeta {
   sizeBytes: number;
   originalName?: string;
   url: string;
+}
+
+export interface DriveFileMeta {
+  fileId: string;
+  name: string;
+  mimeType: string;
+  pageOrder: number;
+  questionId?: SubmissionAttachmentScope;
+  url?: string;
+}
+
+export interface SubmissionMcqDetail {
+  correct: number;
+  total: number;
+  answered?: number;
+}
+
+export interface AiFeedbackEssayItem {
+  question: string;
+  maxScore: number;
+  score: number;
+  comment: string;
+  evidence?: string;
+}
+
+export interface AiFeedbackPayload {
+  essayItems: AiFeedbackEssayItem[];
+  overallComment: string;
+  confidence: 'high' | 'medium' | 'low';
+  needsTeacherReview: boolean;
+  reviewReason: string;
 }
 
 export interface OcrQuestionResult {
@@ -217,6 +302,10 @@ export interface GradingResult {
 }
 
 export type SubmissionStatus =
+  | 'submitted'
+  | 'pending_media_sync'
+  | 'ai_graded_pending_review'
+  | 'confirmed_published'
   | 'pending_ocr'
   | 'ocr_processing'
   | 'reconstructing'
@@ -227,9 +316,23 @@ export type SubmissionStatus =
   | 'confirmed'
   | 'error';
 
+export function isSubmissionConfirmedStatus(status?: string | null): boolean {
+  return status === 'confirmed_published' || status === 'confirmed';
+}
+
+export function isSubmissionPendingReviewStatus(status?: string | null): boolean {
+  return (
+    status === 'ai_graded_pending_review' ||
+    status === 'awaiting_confirmation' ||
+    status === 'needs_teacher_review'
+  );
+}
+
 export interface SubmissionDetail {
   id: string;
+  clientSubmissionKey?: string;
   studentId: number;
+  orderIndex?: number;
   className: ClassName;
   studentName: string;
   examId: string;
@@ -240,9 +343,20 @@ export interface SubmissionDetail {
   submittedAt: string;
   durationUsedSec: number;
   typedAnswers: Record<QuestionId, string>;
+  mcqAnswers?: Record<string, 'A' | 'B' | 'C' | 'D'>;
+  mcqScore?: number | null;
+  mcqDetail?: SubmissionMcqDetail | null;
+  aiEssayScore?: number | null;
+  aiTotalScore?: number | null;
+  finalEssayScore?: number | null;
+  finalTotalScore?: number | null;
+  storageProvider?: 'gdrive' | 'firestore' | 'outbox' | 'offline_zip';
+  driveFolderId?: string | null;
+  driveFiles?: DriveFileMeta[];
   images: SubmissionImageMeta[];
   ocrResult: OcrResult | null;
   aiResult: GradingResult | null;
+  aiFeedback?: AiFeedbackPayload | null;
   teacherAdjustedResult: GradingResult | null;
   aiScores: {
     reading: number | null;
@@ -259,6 +373,10 @@ export interface SubmissionDetail {
   teacherPrivateNote?: string;
   confirmedBy: string | null;
   confirmedAt: string | null;
+  teacherConfirmedBy?: string | null;
+  teacherConfirmedAt?: string | null;
+  needsTeacherReview?: boolean;
+  reviewReason?: string | null;
   adjustmentReason: string | null;
   errorMessage: string | null;
   aiRetryPending?: boolean;

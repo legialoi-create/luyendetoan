@@ -53,7 +53,16 @@
         "driveWebhookUrl": {
           "type": "string",
           "maxLength": 300,
-          "description": "Google Apps Script Web App URL used to save student submission photos into the teacher Google Drive folder."
+          "description": "Primary Google Apps Script Web App URL used to save student submission photos into the teacher Google Drive folder."
+        },
+        "driveBackupWebhookUrl": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Optional backup Google Apps Script Web App URL for automatic failover."
+        },
+        "catalogVersion": {
+          "type": "integer",
+          "description": "Monotonic catalog version incremented whenever classes, students, or exams change."
         },
         "updatedAt": {
           "type": "string",
@@ -66,6 +75,122 @@
         "schoolYear",
         "isActive",
         "isPublic",
+        "updatedAt"
+      ]
+    },
+    "SettingsMeta": {
+      "title": "SettingsMeta",
+      "description": "Ultra-lightweight catalog version and activation pointer (settings/meta).",
+      "type": "object",
+      "properties": {
+        "catalogVersion": {
+          "type": "integer",
+          "description": "Monotonic catalog version."
+        },
+        "isActive": {
+          "type": "boolean",
+          "description": "Whether student exam portal is active."
+        },
+        "activeExamIds": {
+          "type": "array",
+          "description": "Bounded list of active exam IDs."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "catalogVersion",
+        "isActive",
+        "activeExamIds",
+        "updatedAt"
+      ]
+    },
+    "PublicCatalogV1": {
+      "title": "PublicCatalogV1",
+      "description": "Single aggregated public catalog document (classes and exam summaries without rubrics) for 1-read student load.",
+      "type": "object",
+      "properties": {
+        "catalogVersion": {
+          "type": "integer",
+          "description": "Version number matching settings/meta."
+        },
+        "schoolName": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Official school name."
+        },
+        "schoolYear": {
+          "type": "string",
+          "maxLength": 50,
+          "description": "Current academic year."
+        },
+        "isActive": {
+          "type": "boolean",
+          "description": "Whether practice portal is active."
+        },
+        "classes": {
+          "type": "array",
+          "description": "Bounded list (max 100) of public class summaries."
+        },
+        "exams": {
+          "type": "array",
+          "description": "Bounded list (max 100) of public exam summaries (no rubrics)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of catalog publish."
+        }
+      },
+      "required": [
+        "catalogVersion",
+        "schoolName",
+        "schoolYear",
+        "isActive",
+        "classes",
+        "exams",
+        "updatedAt"
+      ]
+    },
+    "StudentsByClass": {
+      "title": "StudentsByClass",
+      "description": "Aggregated student roster document per class (1 read per class instead of 40 reads).",
+      "type": "object",
+      "properties": {
+        "className": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_\\-]+$",
+          "description": "Class code."
+        },
+        "gradeLevel": {
+          "type": "integer",
+          "enum": [6, 7, 8, 9],
+          "description": "Grade level."
+        },
+        "catalogVersion": {
+          "type": "integer",
+          "description": "Catalog version matching this snapshot."
+        },
+        "students": {
+          "type": "array",
+          "description": "Bounded list (max 200) of lightweight student entries."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of update."
+        }
+      },
+      "required": [
+        "className",
+        "gradeLevel",
+        "catalogVersion",
+        "students",
         "updatedAt"
       ]
     },
@@ -331,6 +456,11 @@
           "maxLength": 60000,
           "description": "Official teacher grading guide (Hướng dẫn chấm)."
         },
+        "skillPrompt": {
+          "type": "string",
+          "maxLength": 20000,
+          "description": "Optional exam-specific Math grading skill prompt."
+        },
         "sourceFilename": {
           "type": "string",
           "maxLength": 255,
@@ -414,6 +544,10 @@
         "status": {
           "type": "string",
           "enum": [
+            "submitted",
+            "pending_media_sync",
+            "ai_graded_pending_review",
+            "confirmed_published",
             "awaiting_confirmation",
             "needs_teacher_review",
             "confirmed",
@@ -421,13 +555,22 @@
           ],
           "description": "Grading lifecycle status."
         },
+        "clientSubmissionKey": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "UUID v4 idempotency key preventing duplicate submissions."
+        },
+        "orderIndex": {
+          "type": "integer",
+          "description": "Student ordinal number (STT) in class."
+        },
         "progressStep": {
           "type": "integer",
           "description": "Pipeline completion step (0-5)."
         },
         "progressMessage": {
           "type": "string",
-          "maxLength": 300,
+          "maxLength": 500,
           "description": "Status message."
         },
         "submittedAt": {
@@ -441,7 +584,49 @@
         },
         "typedAnswers": {
           "type": "object",
-          "description": "Map of 6 question IDs to typed text answers."
+          "description": "Map of question IDs to typed text answers."
+        },
+        "mcqAnswers": {
+          "type": "object",
+          "description": "Map of MCQ question numbers to selected choices (A/B/C/D)."
+        },
+        "mcqScore": {
+          "type": "number",
+          "description": "Auto-graded MCQ score (0-10)."
+        },
+        "mcqDetail": {
+          "type": "object",
+          "description": "Correct/total MCQ counts."
+        },
+        "aiEssayScore": {
+          "type": "number",
+          "description": "AI-proposed essay score (0-10)."
+        },
+        "aiTotalScore": {
+          "type": "number",
+          "description": "AI-proposed total score (0-10)."
+        },
+        "finalEssayScore": {
+          "type": "number",
+          "description": "Teacher-confirmed essay score (0-10)."
+        },
+        "finalTotalScore": {
+          "type": "number",
+          "description": "Teacher-confirmed published total score (0-10)."
+        },
+        "storageProvider": {
+          "type": "string",
+          "enum": ["gdrive", "firestore", "outbox", "offline_zip"],
+          "description": "Primary media storage provider."
+        },
+        "driveFolderId": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Google Drive folder ID holding student photos."
+        },
+        "driveFiles": {
+          "type": "array",
+          "description": "Bounded metadata array (max 20) of uploaded Drive files."
         },
         "images": {
           "type": "array",
@@ -454,6 +639,10 @@
         "aiResult": {
           "type": "object",
           "description": "Structured AI grading result."
+        },
+        "aiFeedback": {
+          "type": "object",
+          "description": "Structured AI math essay feedback and confidence."
         },
         "teacherAdjustedResult": {
           "type": "object",
@@ -469,7 +658,7 @@
         },
         "confirmedBy": {
           "type": "string",
-          "maxLength": 120,
+          "maxLength": 180,
           "description": "Teacher who confirmed the score."
         },
         "confirmedAt": {
@@ -477,14 +666,33 @@
           "maxLength": 64,
           "description": "ISO timestamp of score confirmation."
         },
-        "adjustmentReason": {
+        "teacherConfirmedBy": {
+          "type": "string",
+          "maxLength": 180,
+          "description": "Teacher who confirmed and published the grade."
+        },
+        "teacherConfirmedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp of teacher publish confirmation."
+        },
+        "needsTeacherReview": {
+          "type": "boolean",
+          "description": "Flag indicating ambiguous handwriting or math total mismatch."
+        },
+        "reviewReason": {
           "type": "string",
           "maxLength": 1000,
+          "description": "Reason why teacher review is flagged."
+        },
+        "adjustmentReason": {
+          "type": "string",
+          "maxLength": 1500,
           "description": "Reason for teacher score adjustment."
         },
         "errorMessage": {
           "type": "string",
-          "maxLength": 1000,
+          "maxLength": 1500,
           "description": "Optional error message if grading failed."
         },
         "aiRetryPending": {
@@ -507,7 +715,7 @@
         },
         "pendingImageCount": {
           "type": "integer",
-          "description": "Count of temporary compressed photos waiting in pendingImages for AI grading (0-20)."
+          "description": "Legacy counter (always 0 in Drive-only media architecture)."
         },
         "createdAt": {
           "type": "string",
@@ -801,7 +1009,15 @@
   "firestore": {
     "/settings/{settingId}": {
       "schema": { "$ref": "#/entities/PublicSettings" },
-      "description": "System-wide configuration (document ID 'public')."
+      "description": "System-wide configuration ('public' and 'meta')."
+    },
+    "/publicCatalog/{catalogId}": {
+      "schema": { "$ref": "#/entities/PublicCatalogV1" },
+      "description": "Aggregated 1-read public catalog of classes and exams (v1)."
+    },
+    "/studentsByClass/{classId}": {
+      "schema": { "$ref": "#/entities/StudentsByClass" },
+      "description": "Aggregated 1-read student roster per class."
     },
     "/admins/{userId}": {
       "schema": { "$ref": "#/entities/AdminUser" },
@@ -833,7 +1049,7 @@
     },
     "/submissions/{submissionId}/pendingImages/{imageId}": {
       "schema": { "$ref": "#/entities/SubmissionPendingImage" },
-      "description": "Temporary compressed photos for congested submissions pending AI retry; teacher-read/delete only."
+      "description": "Legacy deprecated subcollection; writes disabled, teacher read/delete cleanup only."
     },
     "/submissionLookup/{lookupId}": {
       "schema": { "$ref": "#/entities/SubmissionLookup" },

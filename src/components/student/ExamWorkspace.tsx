@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   ClipboardPaste,
   Clock,
+  Download,
   Eye,
   FileText,
   FileUp,
@@ -17,6 +18,7 @@ import {
   Send,
   Trash2,
   Upload,
+  WifiOff,
   X,
 } from 'lucide-react';
 import type {
@@ -27,6 +29,12 @@ import type {
 } from '../../types.ts';
 import { QUESTION_DEFINITIONS } from '../../types.ts';
 import { apiJson } from '../../lib/api.ts';
+import {
+  buildOfflineEmergencyZipBlob,
+  OfflineZipRecommendedError,
+  submitStudentExamFirestore,
+} from '../../lib/firestoreStore.ts';
+import { downloadBlobFile } from '../../lib/geminiManualBridge.ts';
 import {
   clearStudentDraft,
   createEmptyDocumentsMap,
@@ -151,6 +159,13 @@ export function ExamWorkspace({
 
   const [saveNotice, setSaveNotice] = useState<string>('Tự động lưu trên máy');
   const [submitting, setSubmitting] = useState(false);
+  const [submitProgress, setSubmitProgress] = useState<{
+    step: number;
+    label: string;
+    detail?: string;
+  } | null>(null);
+  const [offlineZipOffer, setOfflineZipOffer] = useState<{ reason: string } | null>(null);
+  const [buildingOfflineZip, setBuildingOfflineZip] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
@@ -661,7 +676,99 @@ export function ExamWorkspace({
     }
   }
 
+  function collectOrderedSubmissionFiles() {
+    const files: Array<{
+      blob: Blob;
+      name: string;
+      mimeType: string;
+      questionId: SubmissionAttachmentScope;
+      pageOrder: number;
+    }> = [];
+
+    for (const def of QUESTION_DEFINITIONS) {
+      let qOrder = 1;
+      const imgs = [...(imagesByQuestion[def.id] || [])].sort(
+        (a, b) => a.pageOrder - b.pageOrder
+      );
+      for (const item of imgs) {
+        files.push({
+          blob: item.blob,
+          name: item.name || `${def.id}_trang_${qOrder}.jpg`,
+          mimeType: item.mimeType || 'image/jpeg',
+          questionId: def.id,
+          pageOrder: qOrder,
+        });
+        qOrder++;
+      }
+      const docs = documentsByQuestion[def.id] || [];
+      for (const docItem of docs) {
+        files.push({
+          blob: docItem.blob,
+          name: docItem.name,
+          mimeType: docItem.mimeType || 'application/octet-stream',
+          questionId: def.id,
+          pageOrder: qOrder,
+        });
+        qOrder++;
+      }
+    }
+
+    let fullOrder = 1;
+    for (const item of [...fullPaperImages].sort((a, b) => a.pageOrder - b.pageOrder)) {
+      files.push({
+        blob: item.blob,
+        name: item.name || `tron_bai_trang_${fullOrder}.jpg`,
+        mimeType: item.mimeType || 'image/jpeg',
+        questionId: 'full_submission',
+        pageOrder: fullOrder,
+      });
+      fullOrder++;
+    }
+    for (const docItem of fullPaperDocuments) {
+      files.push({
+        blob: docItem.blob,
+        name: docItem.name,
+        mimeType: docItem.mimeType || 'application/octet-stream',
+        questionId: 'full_submission',
+        pageOrder: fullOrder,
+      });
+      fullOrder++;
+    }
+    return files;
+  }
+
+  async function handleDownloadOfflineEmergencyZip() {
+    if (buildingOfflineZip) return;
+    setBuildingOfflineZip(true);
+    try {
+      const files = collectOrderedSubmissionFiles();
+      const { blob, fileName } = await buildOfflineEmergencyZipBlob({
+        className,
+        studentId: student.id,
+        orderIndex: student.orderIndex,
+        studentName: student.fullName,
+        examId: exam.id,
+        examTitle: exam.title,
+        clientSubmissionKey,
+        durationUsedSec: Math.max(0, DEFAULT_DURATION_SEC - remainingSeconds),
+        typedAnswers,
+        files,
+      });
+      downloadBlobFile(blob, fileName);
+      setSaveNotice(`Đã tải gói nộp bài khẩn cấp (${fileName})`);
+    } catch (err) {
+      setSubmitError(
+        err instanceof Error
+          ? err.message
+          : 'Không thể đóng gói tệp .zip ngoại tuyến.'
+      );
+    } finally {
+      setBuildingOfflineZip(false);
+    }
+  }
+
   async function handleFinalSubmit() {
+    if (submitting) return;
     if (student.id === 0) {
       setSubmitError(
         'Đang ở chế độ xem & làm thử đề (giáo viên chưa nhập danh sách học sinh Excel). Sau khi giáo viên nhập danh sách lớp, em hãy chọn đúng họ tên để nộp bài chấm điểm.'
@@ -674,6 +781,21 @@ export function ExamWorkspace({
     }
     setSubmitting(true);
     setSubmitError(null);
+    setOfflineZipOffer(null);
+    setSubmitProgress({ step: 1, label: 'Đang chuẩn bị dữ liệu bài làm...' });
+
+    let wakeLock: { release?: () => Promise<void> } | null = null;
+    try {
+      const navWithWakeLock = navigator as unknown as {
+        wakeLock?: { request: (type: 'screen') => Promise<{ release?: () => Promise<void> }> };
+      };
+      if (navWithWakeLock.wakeLock) {
+        wakeLock = await navWithWakeLock.wakeLock.request('screen');
+      }
+    } catch {
+      // Screen Wake Lock unsupported or denied; continue safely
+    }
+
     try {
       const formData = new FormData();
       formData.append('studentId', String(student.id));
@@ -686,48 +808,17 @@ export function ExamWorkspace({
       );
       formData.append('typedAnswers', JSON.stringify(typedAnswers));
 
+      const orderedFiles = collectOrderedSubmissionFiles();
       const manifest: Array<{ questionId: SubmissionAttachmentScope; pageOrder: number }> = [];
-
-      // 1. Per-question photos and Word/PDF documents
-      for (const def of QUESTION_DEFINITIONS) {
-        let qOrder = 1;
-        const imgs = [...(imagesByQuestion[def.id] || [])].sort(
-          (a, b) => a.pageOrder - b.pageOrder
-        );
-        for (const item of imgs) {
-          manifest.push({ questionId: def.id, pageOrder: qOrder });
-          formData.append('images', item.blob, item.name || `${def.id}_trang_${qOrder}.jpg`);
-          qOrder++;
-        }
-        const docs = documentsByQuestion[def.id] || [];
-        for (const doc of docs) {
-          manifest.push({ questionId: def.id, pageOrder: qOrder });
-          formData.append('images', doc.blob, doc.name);
-          qOrder++;
-        }
-      }
-
-      // 2. Optional whole-exam photos and Word/PDF documents
-      let fullOrder = 1;
-      for (const item of [...fullPaperImages].sort((a, b) => a.pageOrder - b.pageOrder)) {
-        manifest.push({ questionId: 'full_submission', pageOrder: fullOrder });
-        formData.append('images', item.blob, item.name || `tron_bai_trang_${fullOrder}.jpg`);
-        fullOrder++;
-      }
-      for (const doc of fullPaperDocuments) {
-        manifest.push({ questionId: 'full_submission', pageOrder: fullOrder });
-        formData.append('images', doc.blob, doc.name);
-        fullOrder++;
+      for (const f of orderedFiles) {
+        manifest.push({ questionId: f.questionId, pageOrder: f.pageOrder });
+        formData.append('images', f.blob, f.name);
       }
 
       formData.append('imageManifest', JSON.stringify(manifest));
 
-      const res = await apiJson<{
-        submissionId: string;
-        accessToken: string;
-      }>('/api/public/submissions', {
-        method: 'POST',
-        body: formData,
+      const res = await submitStudentExamFirestore(formData, (progress) => {
+        setSubmitProgress(progress);
       });
 
       const receipt: StudentReceiptRecord = {
@@ -747,9 +838,19 @@ export function ExamWorkspace({
       setActiveSubItemKey(null);
       onSubmitted(receipt);
     } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : 'Không thể nộp bài. Vui lòng thử lại.');
+      const msg = err instanceof Error ? err.message : 'Không thể nộp bài. Vui lòng thử lại.';
+      setSubmitError(msg);
+      if (
+        err instanceof OfflineZipRecommendedError ||
+        (typeof navigator !== 'undefined' && !navigator.onLine) ||
+        /zip|kết nối|mạng|network|failed to fetch/i.test(msg)
+      ) {
+        setOfflineZipOffer({ reason: msg });
+      }
     } finally {
+      await wakeLock?.release?.().catch(() => undefined);
       setSubmitting(false);
+      setSubmitProgress(null);
     }
   }
 
@@ -2177,8 +2278,40 @@ export function ExamWorkspace({
               </>
             )}
 
+            {submitting && submitProgress && (
+              <div className="p-3.5 rounded-xl bg-blue-50 border border-blue-200 space-y-2">
+                <div className="flex items-center gap-2 text-xs sm:text-sm font-bold text-blue-900">
+                  <Loader2 className="w-4 h-4 animate-spin text-blue-700 shrink-0" />
+                  <span>{submitProgress.label}</span>
+                </div>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {[
+                    { s: 1, t: '1. Xác thực' },
+                    { s: 2, t: '2. Nén ảnh' },
+                    { s: 3, t: '3. Gửi lô ảnh' },
+                    { s: 4, t: '4. Chốt phiếu' },
+                  ].map((item) => {
+                    const active = submitProgress.step >= item.s;
+                    return (
+                      <div
+                        key={item.s}
+                        className={`px-2 py-1 rounded-lg text-[11px] font-semibold text-center ${
+                          active ? 'bg-blue-700 text-white' : 'bg-white text-slate-400 border border-slate-200'
+                        }`}
+                      >
+                        {item.t}
+                      </div>
+                    );
+                  })}
+                </div>
+                <p className="text-[11px] text-blue-800">
+                  Vui lòng giữ nguyên màn hình trong vài giây để hoàn tất nộp bài.
+                </p>
+              </div>
+            )}
+
             {submitError && (
-              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs sm:text-sm text-red-700 break-words overflow-hidden space-y-1">
+              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs sm:text-sm text-red-700 break-words overflow-hidden space-y-2">
                 {submitError.includes('Missing or insufficient permissions') ? (
                   <>
                     <p className="font-semibold">
@@ -2191,6 +2324,30 @@ export function ExamWorkspace({
                 ) : (
                   <p className="break-words">{submitError}</p>
                 )}
+              </div>
+            )}
+
+            {offlineZipOffer && (
+              <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-300 space-y-2.5">
+                <div className="flex items-start gap-2 text-xs sm:text-sm text-amber-950">
+                  <WifiOff className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                  <p className="font-semibold">
+                    Dự phòng khẩn cấp khi mất mạng: Tải tệp .zip gồm đầy đủ ảnh và phiếu làm bài để gửi trực tiếp cho giáo viên.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={buildingOfflineZip}
+                  onClick={() => void handleDownloadOfflineEmergencyZip()}
+                  className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-amber-700 hover:bg-amber-800 text-white text-xs sm:text-sm font-bold cursor-pointer disabled:opacity-50"
+                >
+                  {buildingOfflineZip ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Download className="w-4 h-4" />
+                  )}
+                  <span>Tải gói nộp bài khẩn cấp (.zip)</span>
+                </button>
               </div>
             )}
 

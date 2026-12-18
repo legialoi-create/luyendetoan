@@ -19,20 +19,31 @@ import type {
   QuestionGrade,
   SubmissionDetail,
 } from '../../types.ts';
-import { QUESTION_DEFINITIONS } from '../../types.ts';
+import {
+  isSubmissionConfirmedStatus,
+  QUESTION_DEFINITIONS,
+} from '../../types.ts';
 import { apiJson, downloadProtectedFile } from '../../lib/api.ts';
-import { formatVnDateTime, formatVnScore } from '../../lib/draftDb.ts';
+import {
+  deleteTempGradingPdf,
+  formatVnDateTime,
+  formatVnScore,
+  getTempGradingPdf,
+  saveTempGradingPdf,
+} from '../../lib/draftDb.ts';
 import {
   buildSubmissionPdfPackage,
   copyImageBlobToClipboard,
   downloadBlobFile,
   downloadChromeExtensionZip,
   extractIntegrityAlert,
+  GEMINI_CUSTOM_GEM_SKILL,
   getSavedGeminiGemUrl,
   getSavedGeminiSkillCommand,
   isIntegrityWarningText,
   parseGeminiManualResultJson,
-  probeGeminiExtension,
+  probeGeminiExtensionInfo,
+  REQUIRED_EXTENSION_VERSION,
   stitchSubmissionPackageToComposite,
   type StitchedCompositeResult,
   type StitchedPdfPackageResult,
@@ -44,14 +55,6 @@ import {
   evaluateMcqSubmission,
   formatPostSubmissionQuestionLabel,
 } from '../../lib/mcqSubmissionParser.ts';
-import {
-  DEFAULT_GOOGLE_DRIVE_WEBHOOK_URL,
-  isValidGoogleDriveWebhookUrl,
-  loadLocalDriveConfig,
-  mirrorSubmissionToDriveServer,
-  toProxiedDriveFileUrl,
-  uploadPdfToGoogleDrive,
-} from '../../lib/googleDriveStorage.ts';
 
 interface TeacherSubmissionReviewModalProps {
   submissionId: string;
@@ -81,8 +84,11 @@ export function TeacherSubmissionReviewModal({
   const [adjustmentReason, setAdjustmentReason] = useState('');
 
   const [saving, setSaving] = useState(false);
+  const [savingPendingAi, setSavingPendingAi] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
+  const [needsTeacherReview, setNeedsTeacherReview] = useState(false);
+  const [reviewReason, setReviewReason] = useState<string | null>(null);
 
   // Method 2: Google Gemini Skill + 1-click Chrome Extension bridge state
   const [gemUrl] = useState(() => getSavedGeminiGemUrl());
@@ -123,6 +129,8 @@ export function TeacherSubmissionReviewModal({
       setHistory(res.history);
       setPrivateNote(res.submission.teacherPrivateNote || '');
       setAdjustmentReason(res.submission.adjustmentReason || '');
+      setNeedsTeacherReview(Boolean(res.submission.needsTeacherReview));
+      setReviewReason(res.submission.reviewReason || null);
 
       const sourceGrading = res.submission.teacherAdjustedResult || res.submission.aiResult;
       const initialWarnings =
@@ -165,14 +173,23 @@ export function TeacherSubmissionReviewModal({
 
   useEffect(() => {
     let mounted = true;
-    void probeGeminiExtension(800).then((ok) => {
-      if (mounted) setExtensionReady(ok);
+    void probeGeminiExtensionInfo(800).then((info) => {
+      if (mounted) {
+        setExtensionReady(info.ready);
+        if (info.version) setExtensionVersion(info.version);
+      }
     });
 
     const onExtMessage = (event: MessageEvent) => {
       if (event.source !== window) return;
       const d = event.data;
-      if (!d || typeof d !== 'object' || d.source !== 'NGU_VAN_EXT') return;
+      if (
+        !d ||
+        typeof d !== 'object' ||
+        (d.source !== 'NGU_VAN_EXT' && d.source !== 'TOAN_THCS_EXT')
+      ) {
+        return;
+      }
 
       if (d.type === 'EXTENSION_READY') {
         setExtensionReady(true);
@@ -239,6 +256,11 @@ export function TeacherSubmissionReviewModal({
             questionImprovements: parsed.questions.map((q) => q.improvements),
           });
           setGeminiOcrWarnings(parsed.ocrWarnings);
+          setNeedsTeacherReview(parsed.needsTeacherReview || alertCheck.hasAlert);
+          setReviewReason(
+            parsed.reviewReason ||
+              (alertCheck.hasAlert ? alertCheck.reasons.join(' | ') : null)
+          );
           setEditableQuestions(parsed.questions);
           setSummaryStrengths(parsed.summary.strengths);
           setSummaryMistakes(
@@ -251,14 +273,14 @@ export function TeacherSubmissionReviewModal({
             prev.trim() ? prev : `Chấm tự động bằng Skill ${skillCommand} trên Google Gemini`
           );
           setSaveMessage(
-            `Đã tự động lấy điểm từ ${skillCommand} trên Google Gemini (Tổng: ${formatVnScore(parsed.scores.total)}/${formatVnScore(parsed.maxScores.total)}).${warningsText ? ` Cảnh báo: ${warningsText}` : ''} Cô/thầy rà lại rồi bấm "XÁC NHẬN ĐIỂM CHÍNH THỨC".`
+            `Đã tự động lấy điểm từ ${skillCommand} trên Google Gemini (Tổng: ${formatVnScore(parsed.scores.total)}/${formatVnScore(parsed.maxScores.total)}).${warningsText ? ` Cảnh báo: ${warningsText}` : ''} Cô/thầy có thể bấm "Lưu điểm AI (Chờ xác nhận)" hoặc "XÁC NHẬN & CÔNG BỐ ĐIỂM".`
           );
           setBridgeFeedback({
-            tone: alertCheck.hasAlert ? 'danger' : warningsText ? 'warning' : 'success',
+            tone: alertCheck.hasAlert ? 'danger' : parsed.needsTeacherReview || warningsText ? 'warning' : 'success',
             text: alertCheck.hasAlert
               ? `${alertCheck.title}: ${alertCheck.reasons.join(' | ')}`
-              : warningsText
-                ? `Đã nhận điểm (${formatVnScore(parsed.scores.total)}/${formatVnScore(parsed.maxScores.total)}) kèm cảnh báo từ ${skillCommand}: ${warningsText}`
+              : parsed.reviewReason
+                ? `Đã nhận điểm (${formatVnScore(parsed.scores.total)}/${formatVnScore(parsed.maxScores.total)}) — Cần GV kiểm tra: ${parsed.reviewReason}`
                 : `Đã nhận điểm tự động từ ${skillCommand} (${formatVnScore(parsed.scores.total)}/${formatVnScore(parsed.maxScores.total)}) và điền sẵn theo đúng biểu điểm của đề.`,
           });
           setShowGeminiImportBox(false);
@@ -409,6 +431,42 @@ export function TeacherSubmissionReviewModal({
     );
   }
 
+  async function handleSaveAiPendingReview() {
+    setSavingPendingAi(true);
+    setError(null);
+    setSaveMessage(null);
+    try {
+      await apiJson(
+        `/api/teacher/submissions/${encodeURIComponent(submissionId)}/ai-grade`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            questions: editableQuestions,
+            summary: {
+              strengths: summaryStrengths,
+              mistakes: summaryMistakes,
+              studySuggestions: summarySuggestions,
+              encouragement: summaryEncouragement,
+            },
+            ocrWarnings: geminiOcrWarnings,
+            needsTeacherReview,
+            reviewReason,
+          }),
+        },
+        token
+      );
+      setSaveMessage(
+        'Đã lưu điểm AI ở trạng thái "Chờ GV xác nhận" (học sinh chưa thấy điểm cho tới khi cô/thầy bấm Xác nhận & Công bố).'
+      );
+      await loadDetail();
+      onUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Lỗi lưu điểm AI chờ xác nhận.');
+    } finally {
+      setSavingPendingAi(false);
+    }
+  }
+
   async function handleConfirmGrades() {
     setSaving(true);
     setError(null);
@@ -433,7 +491,10 @@ export function TeacherSubmissionReviewModal({
         },
         token
       );
-      setSaveMessage('Đã lưu và xác nhận điểm chính thức vào sổ điểm lớp.');
+      // Immediately free the temporary grading PDF from IndexedDB once confirmed
+      await deleteTempGradingPdf(submissionId).catch(() => undefined);
+      setPackagedPdf(null);
+      setSaveMessage('Đã lưu, xóa PDF tạm và xác nhận công bố điểm chính thức vào sổ điểm lớp.');
       await loadDetail();
       onUpdated();
     } catch (err) {
@@ -506,63 +567,45 @@ export function TeacherSubmissionReviewModal({
 
   async function getOrBuildCachedPackagedPdf(
     currentDetail: SubmissionDetail
-  ): Promise<StitchedPdfPackageResult> {
-    if (packagedPdf) return packagedPdf;
-
-    // 1. Try reusing pre-packaged PDF stored in Google Drive (_packages)
-    if (currentDetail.packagedPdfUrl) {
-      try {
-        const res = await fetch(currentDetail.packagedPdfUrl);
-        if (res.ok) {
-          const blob = await res.blob();
-          if (blob.size > 1000 && (blob.type.includes('pdf') || !blob.type.includes('html'))) {
-            const safeStudent = currentDetail.studentName.replace(/\s+/g, '_');
-            const cachedPkg: StitchedPdfPackageResult = {
-              blob,
-              dataUrl: await blobToDataUrl(blob),
-              fileName: `${currentDetail.className}_${safeStudent}_tron_bo_bai_lam.pdf`,
-              pageCount: Math.max(1, currentDetail.images.length),
-              photoCount: currentDetail.images.filter((i) => i.mimeType.startsWith('image/')).length,
-              rotatedCount: 0,
-              mergedPdfCount: currentDetail.images.filter((i) => i.mimeType === 'application/pdf').length,
-            };
-            setPackagedPdf(cachedPkg);
-            return cachedPkg;
-          }
-        }
-      } catch {
-        // Fallback to rebuilding locally below
-      }
+  ): Promise<{ pkg: StitchedPdfPackageResult; fromIdbCache: boolean }> {
+    if (packagedPdf) {
+      return { pkg: packagedPdf, fromIdbCache: true };
     }
 
-    // 2. Build fresh PDF package locally
+    // 1. Check temporary IndexedDB grading PDF LRU cache (zero Drive PDF storage)
+    try {
+      const cachedIdb = await getTempGradingPdf(currentDetail.id);
+      if (cachedIdb && cachedIdb.blob.size > 1000) {
+        const cachedPkg: StitchedPdfPackageResult = {
+          blob: cachedIdb.blob,
+          dataUrl: await blobToDataUrl(cachedIdb.blob),
+          fileName: cachedIdb.fileName,
+          pageCount: cachedIdb.pageCount,
+          photoCount: cachedIdb.photoCount,
+          rotatedCount: cachedIdb.rotatedCount,
+          mergedPdfCount: cachedIdb.mergedPdfCount,
+        };
+        setPackagedPdf(cachedPkg);
+        return { pkg: cachedPkg, fromIdbCache: true };
+      }
+    } catch {
+      // Fallback to building fresh PDF below
+    }
+
+    // 2. Build fresh PDF package locally in RAM and store briefly in IndexedDB temp LRU (max 5)
     const built = await buildSubmissionPdfPackage(currentDetail, token);
     setPackagedPdf(built);
+    await saveTempGradingPdf({
+      submissionId: currentDetail.id,
+      blob: built.blob,
+      fileName: built.fileName,
+      pageCount: built.pageCount,
+      photoCount: built.photoCount,
+      rotatedCount: built.rotatedCount,
+      mergedPdfCount: built.mergedPdfCount,
+    }).catch(() => undefined);
 
-    // 3. Persist packaged PDF to Google Drive (_packages) in background for instant future reuse
-    const driveCfg = loadLocalDriveConfig();
-    const webhookUrl = isValidGoogleDriveWebhookUrl(driveCfg.webhookUrl)
-      ? driveCfg.webhookUrl
-      : DEFAULT_GOOGLE_DRIVE_WEBHOOK_URL;
-    if (driveCfg.enabled && built.blob.size > 0 && built.blob.size <= 2_400_000) {
-      void uploadPdfToGoogleDrive({
-        webhookUrl,
-        blob: built.blob,
-        fileName: `${currentDetail.id}_${built.fileName}`,
-        className: '_packages',
-      })
-        .then(async (uploaded) => {
-          const proxiedUrl = toProxiedDriveFileUrl(uploaded.url, webhookUrl);
-          setDetail((prev) => (prev ? { ...prev, packagedPdfUrl: proxiedUrl } : prev));
-          await mirrorSubmissionToDriveServer({
-            id: currentDetail.id,
-            packagedPdfUrl: uploaded.url,
-          });
-        })
-        .catch(() => undefined);
-    }
-
-    return built;
+    return { pkg: built, fromIdbCache: false };
   }
 
   async function handleDownloadPackagedPdf() {
@@ -570,14 +613,13 @@ export function TeacherSubmissionReviewModal({
     setPackagingPdf(true);
     setBridgeFeedback(null);
     try {
-      const usedDriveCache = !packagedPdf && Boolean(detail.packagedPdfUrl);
-      const pdfPkg = await getOrBuildCachedPackagedPdf(detail);
+      const { pkg: pdfPkg, fromIdbCache } = await getOrBuildCachedPackagedPdf(detail);
       downloadBlobFile(pdfPkg.blob, pdfPkg.fileName);
       setBridgeFeedback({
         tone: 'success',
-        text: usedDriveCache
-          ? 'Đã tải ngay tệp PDF trọn bộ đã lưu sẵn trên Google Drive.'
-          : `Đã đóng gói, lưu tạm lên Drive và tải xuống 1 tệp PDF trọn bộ (${pdfPkg.pageCount} trang · ${pdfPkg.photoCount} ảnh viết tay${pdfPkg.rotatedCount > 0 ? `, tự xoay thẳng ${pdfPkg.rotatedCount} ảnh` : ''}${pdfPkg.mergedPdfCount > 0 ? ` · gộp ${pdfPkg.mergedPdfCount} PDF học sinh` : ''}).`,
+        text: fromIdbCache
+          ? `Đã tải ngay tệp PDF trọn bộ từ bộ nhớ tạm trình duyệt (${pdfPkg.pageCount} trang).`
+          : `Đã đóng gói và lưu tạm trong trình duyệt 1 tệp PDF trọn bộ (${pdfPkg.pageCount} trang · ${pdfPkg.photoCount} ảnh viết tay${pdfPkg.rotatedCount > 0 ? `, tự xoay thẳng ${pdfPkg.rotatedCount} ảnh` : ''}${pdfPkg.mergedPdfCount > 0 ? ` · gộp ${pdfPkg.mergedPdfCount} PDF học sinh` : ''}).`,
       });
     } catch (err) {
       setBridgeFeedback({
@@ -596,14 +638,18 @@ export function TeacherSubmissionReviewModal({
     setSaveMessage(null);
     try {
       let isExtReady = extensionReady;
-      if (!isExtReady) {
-        isExtReady = await probeGeminiExtension(500);
-        setExtensionReady(isExtReady);
+      let extVer = extensionVersion;
+      if (!isExtReady || !extVer) {
+        const info = await probeGeminiExtensionInfo(500);
+        isExtReady = info.ready;
+        extVer = info.version;
+        setExtensionReady(info.ready);
+        if (info.version) setExtensionVersion(info.version);
       }
 
-      const pdfPkg = await getOrBuildCachedPackagedPdf(detail);
+      const { pkg: pdfPkg } = await getOrBuildCachedPackagedPdf(detail);
 
-      const isOutdatedExt = isExtReady && extensionVersion !== '2.0.1';
+      const isOutdatedExt = isExtReady && extVer !== REQUIRED_EXTENSION_VERSION;
 
       if (!isExtReady || isOutdatedExt) {
         downloadBlobFile(pdfPkg.blob, pdfPkg.fileName);
@@ -611,8 +657,8 @@ export function TeacherSubmissionReviewModal({
           tone: 'warning',
           needsExtensionHelp: true,
           text: isOutdatedExt
-            ? `Tiện ích Chrome trên máy đang là bản cũ (${extensionVersion || '1.0.x'}) chưa hỗ trợ tải thẳng tệp PDF. Hệ thống đã tải sẵn tệp PDF trọn bộ (${pdfPkg.pageCount} trang) xuống máy — cô/thầy hãy cập nhật Tiện ích Chrome bản 2.0.1 (xóa bản cũ trong chrome://extensions, giải nén vào thư mục cố định, tải lại rồi F5) hoặc kéo thả tệp PDF vừa tải vào Gemini và gõ ${skillCommand}.`
-            : `Đã đóng gói & tải sẵn 1 tệp PDF trọn bộ (${pdfPkg.pageCount} trang) xuống máy. Để nút "AI chấm" tự gửi thẳng tệp PDF sang Gemini và kéo điểm về, cô/thầy hãy cài Tiện ích Chrome bản 2.0.1 hoặc kéo thả tệp PDF vừa tải vào Gemini + gõ ${skillCommand}.`,
+            ? `Tiện ích Chrome trên máy đang là bản cũ (${extVer || 'cũ'}). Hệ thống đã tải sẵn tệp PDF trọn bộ (${pdfPkg.pageCount} trang) xuống máy — cô/thầy hãy cập nhật Tiện ích Chrome bản ${REQUIRED_EXTENSION_VERSION} (xóa bản cũ trong chrome://extensions, giải nén vào thư mục cố định, tải lại rồi F5) hoặc kéo thả tệp PDF vừa tải vào Gemini và gõ ${skillCommand}.`
+            : `Đã đóng gói & tải sẵn 1 tệp PDF trọn bộ (${pdfPkg.pageCount} trang) xuống máy. Để nút "AI chấm" tự gửi thẳng tệp PDF sang Gemini và kéo điểm về, cô/thầy hãy cài Tiện ích Chrome bản ${REQUIRED_EXTENSION_VERSION} hoặc kéo thả tệp PDF vừa tải vào Gemini + gõ ${skillCommand}.`,
         });
         return;
       }
@@ -641,8 +687,15 @@ export function TeacherSubmissionReviewModal({
           jobId,
           submissionId,
           studentName: detail.studentName,
+          examTitle: detail.examTitle,
+          mcqScore: mcqSummary?.totalSuggestedScore ?? null,
+          mcqSummary: mcqSummary?.isMcqSubmission
+            ? `${mcqSummary.correctCount}/${mcqSummary.totalQuestions} câu`
+            : null,
           geminiUrl: gemUrl,
           skillCommand,
+          gradingSkillPrompt: GEMINI_CUSTOM_GEM_SKILL,
+          gradingPdfBase64: pdfPkg.dataUrl,
           attachmentDataUrl: pdfPkg.dataUrl,
           attachmentFileName: pdfPkg.fileName,
           attachmentMimeType: 'application/pdf',
@@ -654,7 +707,7 @@ export function TeacherSubmissionReviewModal({
 
       setBridgeFeedback({
         tone: 'info',
-        text: `Đã đóng gói 1 tệp PDF trọn bộ (${pdfPkg.pageCount} trang${pdfPkg.rotatedCount > 0 ? `, tự xoay thẳng ${pdfPkg.rotatedCount} ảnh` : ''}${pdfPkg.mergedPdfCount > 0 ? `, gộp ${pdfPkg.mergedPdfCount} PDF HS` : ''}) và đang gửi sang Gemini với ${skillCommand}... Điểm chấm xong sẽ tự đổ về sổ điểm.`,
+        text: `Đã đóng gói 1 tệp PDF trọn bộ tạm thời (${pdfPkg.pageCount} trang${pdfPkg.rotatedCount > 0 ? `, tự xoay thẳng ${pdfPkg.rotatedCount} ảnh` : ''}${pdfPkg.mergedPdfCount > 0 ? `, gộp ${pdfPkg.mergedPdfCount} PDF HS` : ''}) và đang xếp hàng gửi sang Gemini với ${skillCommand}... Điểm chấm xong sẽ tự đổ về sổ điểm.`,
       });
     } catch (err) {
       if (jobStartTimeoutRef.current !== null) {
@@ -678,7 +731,7 @@ export function TeacherSubmissionReviewModal({
       await downloadChromeExtensionZip();
       setBridgeFeedback({
         tone: 'info',
-        text: 'Đã tải toan_thcs_gemini_skill_extension_v2_0_1.zip (bản 2.0.1). Vào chrome://extensions xóa bản cũ (nếu có) -> giải nén vào thư mục cố định (VD: D:\\ToanTHCSExtension) -> bật Developer mode -> Load unpacked -> F5 lại trang này.',
+        text: `Đã tải toan_thcs_gemini_skill_extension_v3_0_0.zip (bản ${REQUIRED_EXTENSION_VERSION}). Vào chrome://extensions xóa bản cũ (nếu có) -> giải nén vào thư mục cố định (VD: D:\\ToanTHCSExtension) -> bật Developer mode -> Load unpacked -> F5 lại trang này.`,
       });
     } catch (err) {
       setBridgeFeedback({
@@ -702,6 +755,11 @@ export function TeacherSubmissionReviewModal({
         questionImprovements: parsed.questions.map((q) => q.improvements),
       });
       setGeminiOcrWarnings(parsed.ocrWarnings);
+      setNeedsTeacherReview(parsed.needsTeacherReview || alertCheck.hasAlert);
+      setReviewReason(
+        parsed.reviewReason ||
+          (alertCheck.hasAlert ? alertCheck.reasons.join(' | ') : null)
+      );
       setEditableQuestions(parsed.questions);
       setSummaryStrengths(parsed.summary.strengths);
       setSummaryMistakes(
@@ -714,14 +772,14 @@ export function TeacherSubmissionReviewModal({
         setAdjustmentReason('Chấm qua Google Gemini (Phương án 2)');
       }
       setSaveMessage(
-        `Đã tự động điền điểm từ Google Gemini (Tổng sau làm tròn 0,25: ${formatVnScore(parsed.scores.total)}/${formatVnScore(parsed.maxScores.total)}).${warningsText ? ` Cảnh báo: ${warningsText}` : ''} Cô/thầy có thể chỉnh sửa lại từng câu rồi bấm "XÁC NHẬN ĐIỂM CHÍNH THỨC".`
+        `Đã tự động điền điểm từ Google Gemini (Tổng sau làm tròn 0,25: ${formatVnScore(parsed.scores.total)}/${formatVnScore(parsed.maxScores.total)}).${warningsText ? ` Cảnh báo: ${warningsText}` : ''} Cô/thầy có thể chỉnh sửa lại từng câu rồi bấm "Lưu điểm AI (Chờ xác nhận)" hoặc "XÁC NHẬN & CÔNG BỐ ĐIỂM".`
       );
-      if (alertCheck.hasAlert || warningsText) {
+      if (alertCheck.hasAlert || parsed.needsTeacherReview || warningsText) {
         setBridgeFeedback({
           tone: alertCheck.hasAlert ? 'danger' : 'warning',
           text: alertCheck.hasAlert
             ? `${alertCheck.title}: ${alertCheck.reasons.join(' | ')}`
-            : `Cảnh báo từ Gemini: ${warningsText || parsed.summary.mistakes}`,
+            : `Cần GV kiểm tra: ${parsed.reviewReason || warningsText || parsed.summary.mistakes}`,
         });
       }
       setShowGeminiImportBox(false);
@@ -755,8 +813,14 @@ export function TeacherSubmissionReviewModal({
                     ? formatVnScore(detail.officialScores.total)
                     : 'Chưa xác nhận'}
                 </strong>
-                {detail.packagedPdfUrl && (
-                  <span className="text-emerald-700 font-semibold"> · Đã có PDF lưu Drive</span>
+                {packagedPdf && (
+                  <span className="text-emerald-700 font-semibold"> · Đã dựng PDF tạm (IndexedDB)</span>
+                )}
+                {needsTeacherReview && (
+                  <span className="text-amber-700 font-semibold">
+                    {' '}
+                    · Cần GV kiểm tra{reviewReason ? `: ${reviewReason}` : ''}
+                  </span>
                 )}
                 {detail.pendingFirestoreSync && (
                   <span className="text-amber-700 font-semibold"> · Đang lưu tạm trên Drive (chờ đồng bộ Firestore)</span>
@@ -831,7 +895,7 @@ export function TeacherSubmissionReviewModal({
                   <span className="text-[11px] text-slate-500">
                     {imageAttachmentCount > 0 || pdfAttachmentCount > 0
                       ? `Đề + Đáp án${imageAttachmentCount > 0 ? ` + ${imageAttachmentCount} ảnh` : ''}${pdfAttachmentCount > 0 ? ` + ${pdfAttachmentCount} PDF` : ''}`
-                      : detail.status === 'confirmed'
+                      : isSubmissionConfirmedStatus(detail.status)
                         ? 'Bài đã chốt (ảnh đã dọn sau kỳ thi)'
                         : 'Đề + Đáp án + Bài gõ sẵn'}
                   </span>
@@ -913,7 +977,7 @@ export function TeacherSubmissionReviewModal({
                           ) : (
                             <Puzzle className="w-3 h-3" />
                           )}
-                          <span>Tải Tiện ích Chrome v2.0.1</span>
+                          <span>Tải Tiện ích Chrome v{REQUIRED_EXTENSION_VERSION}</span>
                         </button>
                         <a
                           href={gemUrl}
@@ -1290,7 +1354,7 @@ export function TeacherSubmissionReviewModal({
                   {showGeminiImportBox && (
                     <div className="p-4 border-t border-slate-200 space-y-3">
                       <p className="text-xs text-slate-600 leading-relaxed">
-                        Dán câu trả lời từ Google Gemini (có chứa khối <code className="px-1 py-0.5 bg-slate-200/70 rounded text-[11px]">```json ... ```</code>) vào đây rồi bấm áp dụng. Sau khi điền, cô/thầy vẫn chỉnh sửa lại từng câu bình thường.
+                        Dán câu trả lời từ Google Gemini (có chứa thẻ <code className="px-1 py-0.5 bg-slate-200/70 rounded text-[11px]">&lt;GRADING_JSON&gt;...&lt;/GRADING_JSON&gt;</code> hoặc khối <code className="px-1 py-0.5 bg-slate-200/70 rounded text-[11px]">```json ... ```</code>) vào đây rồi bấm áp dụng. Sau khi điền, cô/thầy vẫn chỉnh sửa lại từng câu bình thường.
                       </p>
                       <textarea
                         rows={5}
@@ -1537,23 +1601,38 @@ export function TeacherSubmissionReviewModal({
               </div>
 
               {/* Sticky Bottom Confirm Bar */}
-              <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
+              <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2.5">
                 <p className="text-xs text-slate-500">
-                  Xác nhận sẽ cập nhật điểm chính thức vào sổ điểm lớp {detail.className}.
+                  Học sinh chỉ xem được điểm sau khi cô/thầy bấm Xác nhận &amp; Công bố.
                 </p>
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={() => void handleConfirmGrades()}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-bold disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  {saving ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <CheckCircle2 className="w-4 h-4" />
-                  )}
-                  XÁC NHẬN ĐIỂM CHÍNH THỨC
-                </button>
+                <div className="flex flex-wrap items-center gap-2 ml-auto">
+                  <button
+                    type="button"
+                    disabled={saving || savingPendingAi}
+                    onClick={() => void handleSaveAiPendingReview()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-950 text-xs sm:text-sm font-bold disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    {savingPendingAi ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-4 h-4 text-amber-700" />
+                    )}
+                    <span>Lưu điểm AI (Chờ xác nhận)</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving || savingPendingAi}
+                    onClick={() => void handleConfirmGrades()}
+                    className="inline-flex items-center gap-2 px-4 sm:px-5 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs sm:text-sm font-bold disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    {saving ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="w-4 h-4" />
+                    )}
+                    <span>XÁC NHẬN &amp; CÔNG BỐ ĐIỂM</span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
