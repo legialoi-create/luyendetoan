@@ -35,7 +35,6 @@ import {
   downloadBlobFile,
   downloadChromeExtensionZip,
   extractIntegrityAlert,
-  GEMINI_CUSTOM_GEM_SKILL,
   getSavedGeminiGemUrl,
   getSavedGeminiSkillCommand,
   isIntegrityWarningText,
@@ -101,6 +100,7 @@ export function TeacherSubmissionReviewModal({
   tokenRef.current = token;
   const onUpdatedRef = useRef(onUpdated);
   onUpdatedRef.current = onUpdated;
+  const handledResultJobsRef = useRef<Set<string>>(new Set());
   const [bridgeFeedback, setBridgeFeedback] = useState<{
     tone: 'success' | 'warning' | 'danger' | 'info';
     text: string;
@@ -225,7 +225,19 @@ export function TeacherSubmissionReviewModal({
         return;
       }
 
-      if (d.type === 'GEMINI_SKILL_ERROR') {
+      if (d.type === 'MATH_GRADING_PROGRESS') {
+        if (d.submissionId === submissionId || (activeJobId && d.jobId === activeJobId)) {
+          if (typeof d.message === 'string' && d.message.trim()) {
+            setBridgeFeedback({
+              tone: 'info',
+              text: d.message.trim(),
+            });
+          }
+        }
+        return;
+      }
+
+      if (d.type === 'GEMINI_SKILL_ERROR' || d.type === 'MATH_GRADING_ERROR') {
         if (d.submissionId === submissionId || (activeJobId && d.jobId === activeJobId)) {
           setSkillAutoPending(false);
           setBridgeFeedback({
@@ -236,10 +248,15 @@ export function TeacherSubmissionReviewModal({
         return;
       }
 
-      if (d.type === 'GEMINI_SKILL_RESULT') {
+      if (d.type === 'GEMINI_SKILL_RESULT' || d.type === 'MATH_GRADING_RESULT') {
         if (d.submissionId !== submissionId && (!activeJobId || d.jobId !== activeJobId)) {
           return;
         }
+        const resultKey = String(d.jobId || submissionId);
+        if (handledResultJobsRef.current.has(resultKey)) {
+          return;
+        }
+        handledResultJobsRef.current.add(resultKey);
         setSkillAutoPending(false);
         const raw = String(d.rawText || '');
         setGeminiPasteText(raw);
@@ -398,6 +415,7 @@ export function TeacherSubmissionReviewModal({
       detail
         ? evaluateMcqSubmission({
             typedAnswers: detail.typedAnswers,
+            mcqAnswers: detail.mcqAnswers,
             examFullText: detail.examFullText,
             rubricText: detail.rubricText,
             readingBucketMaxScores,
@@ -592,6 +610,8 @@ export function TeacherSubmissionReviewModal({
     });
   }
 
+  const PDF_PACKAGE_VERSION = 2;
+
   async function getOrBuildCachedPackagedPdf(
     currentDetail: SubmissionDetail
   ): Promise<{ pkg: StitchedPdfPackageResult; fromIdbCache: boolean }> {
@@ -602,7 +622,7 @@ export function TeacherSubmissionReviewModal({
     // 1. Check temporary IndexedDB grading PDF LRU cache (zero Drive PDF storage)
     try {
       const cachedIdb = await getTempGradingPdf(currentDetail.id);
-      if (cachedIdb && cachedIdb.blob.size > 1000) {
+      if (cachedIdb && cachedIdb.blob.size > 1000 && cachedIdb.packageVersion === PDF_PACKAGE_VERSION) {
         const cachedPkg: StitchedPdfPackageResult = {
           blob: cachedIdb.blob,
           dataUrl: await blobToDataUrl(cachedIdb.blob),
@@ -630,6 +650,7 @@ export function TeacherSubmissionReviewModal({
       photoCount: built.photoCount,
       rotatedCount: built.rotatedCount,
       mergedPdfCount: built.mergedPdfCount,
+      packageVersion: PDF_PACKAGE_VERSION,
     }).catch(() => undefined);
 
     return { pkg: built, fromIdbCache: false };
@@ -689,6 +710,7 @@ export function TeacherSubmissionReviewModal({
           jobId,
           submissionId,
           studentName: detail.studentName,
+          examId: detail.examId,
           examTitle: detail.examTitle,
           mcqScore: mcqSummary?.totalSuggestedScore ?? null,
           mcqSummary: mcqSummary?.isMcqSubmission
@@ -696,8 +718,6 @@ export function TeacherSubmissionReviewModal({
             : null,
           geminiUrl: gemUrl,
           skillCommand,
-          gradingSkillPrompt: GEMINI_CUSTOM_GEM_SKILL,
-          promptText: GEMINI_CUSTOM_GEM_SKILL,
           gradingPdfBase64: pdfPkg.dataUrl,
           attachmentDataUrl: pdfPkg.dataUrl,
           attachmentFileName: pdfPkg.fileName,
@@ -712,7 +732,7 @@ export function TeacherSubmissionReviewModal({
       setBridgeFeedback({
         tone: 'info',
         needsExtensionHelp: isOlderExt,
-        text: `Đã tạo PDF trọn bộ (${pdfPkg.pageCount} trang${pdfPkg.rotatedCount > 0 ? `, tự xoay thẳng ${pdfPkg.rotatedCount} ảnh` : ''}${pdfPkg.mergedPdfCount > 0 ? `, gộp ${pdfPkg.mergedPdfCount} PDF HS` : ''}) lưu vào bộ nhớ tạm và đang gửi kèm Skill (${skillCommand}) sang Gemini${extVer ? ` qua Tiện ích v${extVer}` : ''}... Kết quả chấm xong sẽ tự động lưu về trạng thái "Chờ giáo viên xác nhận".`,
+        text: `Đã tạo PDF trọn bộ (${pdfPkg.pageCount} trang${pdfPkg.rotatedCount > 0 ? `, tự xoay thẳng ${pdfPkg.rotatedCount} ảnh` : ''}${pdfPkg.mergedPdfCount > 0 ? `, gộp ${pdfPkg.mergedPdfCount} PDF HS` : ''}) lưu vào bộ nhớ tạm và đang gửi sang Gemini gọi ${skillCommand}${extVer ? ` qua Tiện ích v${extVer}` : ''}... Kết quả chấm xong sẽ tự động lưu về trạng thái "Chờ giáo viên xác nhận".`,
       });
     } catch (err) {
       if (jobStartTimeoutRef.current !== null) {
@@ -736,7 +756,7 @@ export function TeacherSubmissionReviewModal({
       await downloadChromeExtensionZip();
       setBridgeFeedback({
         tone: 'info',
-        text: `Đã tải toan_thcs_gemini_skill_extension_v3_0_0.zip (bản ${REQUIRED_EXTENSION_VERSION}). Vào chrome://extensions xóa bản cũ (nếu có) -> giải nén vào thư mục cố định (VD: D:\\ToanTHCSExtension) -> bật Developer mode -> Load unpacked -> F5 lại trang này.`,
+        text: `Đã tải toan_gemini_skill_extension.zip (bản ${REQUIRED_EXTENSION_VERSION}). Vào chrome://extensions xóa bản cũ (nếu có) -> giải nén vào thư mục cố định (VD: D:\\toan_gemini_skill_extension) -> bật Developer mode -> Load unpacked -> F5 lại trang này.`,
       });
     } catch (err) {
       setBridgeFeedback({

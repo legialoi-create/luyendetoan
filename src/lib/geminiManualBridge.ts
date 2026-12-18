@@ -17,7 +17,7 @@ const GEMINI_GEM_URL_STORAGE_KEY = 'toan_thcs_gemini_gem_url_v1';
 const GEMINI_SKILL_CMD_STORAGE_KEY = 'toan_thcs_gemini_skill_cmd_v1';
 const LEGACY_GEMINI_GEM_URL_STORAGE_KEY = 'nguvan_gemini_gem_url_v1';
 const LEGACY_GEMINI_SKILL_CMD_STORAGE_KEY = 'nguvan_gemini_skill_cmd_v1';
-export const REQUIRED_EXTENSION_VERSION = '3.0.0';
+export const REQUIRED_EXTENSION_VERSION = '3.1.0';
 export const DEFAULT_GEMINI_GEM_URL = 'https://gemini.google.com/app';
 export const DEFAULT_GEMINI_SKILL_COMMAND = '@cham-toan-thcs';
 
@@ -301,13 +301,13 @@ export async function downloadChromeExtensionZip(): Promise<void> {
       }
       const bytes = new Uint8Array(await res.arrayBuffer());
       return {
-        name: `toan_thcs_gemini_skill_extension_v3_0_0/${filename}`,
+        name: `toan_gemini_skill_extension/${filename}`,
         content: bytes,
       };
     })
   );
   const zipBlob = buildUncompressedZipBlob(entries);
-  downloadBlobFile(zipBlob, 'toan_thcs_gemini_skill_extension_v3_0_0.zip');
+  downloadBlobFile(zipBlob, 'toan_gemini_skill_extension.zip');
 }
 
 function formatScientificMcqPromptBlock(summary: McqSubmissionSummary): string {
@@ -351,6 +351,7 @@ export function buildGeminiManualSubmissionPrompt(detail: SubmissionDetail): str
 
   const mcqSummary = evaluateMcqSubmission({
     typedAnswers: detail.typedAnswers,
+    mcqAnswers: detail.mcqAnswers,
     examFullText: detail.examFullText,
     rubricText: detail.rubricText,
   });
@@ -445,10 +446,29 @@ export interface StitchedCompositeResult {
   height: number;
 }
 
+function extractQuestionTagFromMeta(meta: SubmissionImageMeta): {
+  sortKey: number;
+  label: string;
+} {
+  const raw = (meta.originalName || '').trim();
+  // Match prefixes like "Cau17_tr1.jpg", "Cau18a_tr1.jpg", "Câu 19b..."
+  const m = raw.match(/^c[aâ]u[_\s-]*(\d{1,2})([a-z])?(?:[_\s.-]|$)/i);
+  if (m) {
+    const qNum = parseInt(m[1], 10);
+    const sub = m[2] ? m[2].toLowerCase() : '';
+    const subOffset = sub ? (sub.charCodeAt(0) - 96) * 0.01 : 0;
+    return {
+      sortKey: qNum + subOffset,
+      label: `Câu ${qNum}${sub}`,
+    };
+  }
+  return { sortKey: 999, label: '' };
+}
+
 function getOrderedImageAttachments(images: SubmissionImageMeta[]): SubmissionImageMeta[] {
   const scopeRank = new Map<string, number>([
-    ['full_submission', 0],
     ...QUESTION_DEFINITIONS.map((q, idx) => [q.id, idx + 1] as const),
+    ['full_submission', 90],
   ]);
   return images
     .filter((img) => img.mimeType.startsWith('image/') && Boolean(img.url))
@@ -457,6 +477,9 @@ function getOrderedImageAttachments(images: SubmissionImageMeta[]): SubmissionIm
       const ra = scopeRank.get(a.questionId) ?? 99;
       const rb = scopeRank.get(b.questionId) ?? 99;
       if (ra !== rb) return ra - rb;
+      const qa = extractQuestionTagFromMeta(a).sortKey;
+      const qb = extractQuestionTagFromMeta(b).sortKey;
+      if (qa !== qb) return qa - qb;
       return (a.pageOrder || 1) - (b.pageOrder || 1);
     });
 }
@@ -626,7 +649,8 @@ function prepareCleanRotatedHandwritingCanvas(img: HTMLImageElement): ProcessedH
 
 function buildTextSectionsForComposite(
   detail: SubmissionDetail,
-  mcqSummary: McqSubmissionSummary
+  mcqSummary: McqSubmissionSummary,
+  orderedPhotos: SubmissionImageMeta[] = []
 ): RenderTextSection[] {
   const typedText = mcqSummary.isMcqSubmission
     ? QUESTION_DEFINITIONS.filter((def) => !mcqSummary.mcqOnlySlotIds.has(def.id))
@@ -671,6 +695,23 @@ function buildTextSectionsForComposite(
     sections.push({
       title: '3B. PHẦN TỰ LUẬN HỌC SINH GÕ TRỰC TIẾP (NẾU CÓ)',
       body: typedText,
+    });
+  }
+
+  if (orderedPhotos.length > 0) {
+    const scopeLabel = new Map<string, string>(
+      QUESTION_DEFINITIONS.map((q) => [q.id, q.shortLabel])
+    );
+    scopeLabel.set('full_submission', 'Trọn bài');
+    const photoLines = orderedPhotos.map((meta, idx) => {
+      const qTag = extractQuestionTagFromMeta(meta).label;
+      const sName = scopeLabel.get(meta.questionId) || meta.questionId;
+      const qHeading = qTag ? `${qTag} (${sName})` : sName;
+      return `• Trang ảnh ${idx + 1}: ${qHeading} · Tờ ${meta.pageOrder || 1}`;
+    });
+    sections.push({
+      title: `4. DANH MỤC ẢNH BÀI LÀM TỰ LUẬN THEO CÂU (${orderedPhotos.length} ẢNH ĐÍNH KÈM BÊN DƯỚI)`,
+      body: photoLines.join('\n'),
     });
   }
 
@@ -752,6 +793,7 @@ export async function stitchSubmissionPackageToComposite(
 
   const mcqSummary = evaluateMcqSubmission({
     typedAnswers: detail.typedAnswers,
+    mcqAnswers: detail.mcqAnswers,
     examFullText: detail.examFullText,
     rubricText: detail.rubricText,
   });
@@ -772,12 +814,14 @@ export async function stitchSubmissionPackageToComposite(
       const loaded = await loadImageElement(meta.url, token);
       const processed = prepareCleanRotatedHandwritingCanvas(loaded.img);
       const scopeName = scopeTitleMap.get(meta.questionId) || meta.questionId;
+      const qTag = extractQuestionTagFromMeta(meta).label;
+      const questionHeading = qTag ? `${qTag} (${scopeName})` : scopeName;
       const tags: string[] = [];
       if (processed.rotatedAngle !== 0) tags.push(`Đã xoay thẳng ${processed.rotatedAngle}°`);
       tags.push(processed.wasCropped ? 'Đã cắt viền trống' : 'Ảnh gốc');
       loadedPages.push({
         meta,
-        label: `4.${i + 1} · ẢNH TỰ LUẬN (${i + 1}/${ordered.length}) · ${scopeName} (tờ ${meta.pageOrder || 1} · ${processed.width}×${processed.height}px · ${tags.join(' · ')})`,
+        label: `4.${i + 1} · ẢNH TỰ LUẬN · ${questionHeading} · Tờ ${meta.pageOrder || 1} (${i + 1}/${ordered.length} · ${processed.width}×${processed.height}px · ${tags.join(' · ')})`,
         processedCanvas: processed.canvas,
         sw: processed.width,
         sh: processed.height,
@@ -812,7 +856,7 @@ export async function stitchSubmissionPackageToComposite(
     }
     measureCtx.font = bodyFont;
 
-    const rawTextSections = buildTextSectionsForComposite(detail, mcqSummary);
+    const rawTextSections = buildTextSectionsForComposite(detail, mcqSummary, ordered);
     const textSections = rawTextSections.map((sec) => {
       const wrapped = wrapTextLines(measureCtx, sec.body, textMaxWidth);
       const bodyHeight = Math.max(lineHeight, wrapped.length * lineHeight) + blockPadY * 2;
@@ -1171,6 +1215,7 @@ export async function buildSubmissionPdfPackage(
 
   const mcqSummary = evaluateMcqSubmission({
     typedAnswers: detail.typedAnswers,
+    mcqAnswers: detail.mcqAnswers,
     examFullText: detail.examFullText,
     rubricText: detail.rubricText,
   });
@@ -1202,7 +1247,7 @@ export async function buildSubmissionPdfPackage(
   }
   mCtx.font = bodyFont;
 
-  const rawTextSections = buildTextSectionsForComposite(detail, mcqSummary);
+  const rawTextSections = buildTextSectionsForComposite(detail, mcqSummary, orderedPhotos);
 
   // Helper: allocate a fresh A4-proportioned white page canvas
   const textPageCanvases: HTMLCanvasElement[] = [];
@@ -1308,7 +1353,7 @@ export async function buildSubmissionPdfPackage(
     cx.font = headerFont;
     cx.textBaseline = 'middle';
     cx.fillText(
-      `3. PHẦN I · BẢNG ĐÁP ÁN TRẮC NGHIỆM (${mcqSummary.answeredCount}/${mcqSummary.totalQuestions} CÂU)`,
+      `3. PHẦN I · KẾT QUẢ LÀM TRẮC NGHIỆM CỦA HỌC SINH (${mcqSummary.answeredCount}/${mcqSummary.totalQuestions} CÂU)`,
       padX + 16,
       curY + sectionHeaderH / 2
     );
@@ -1411,9 +1456,11 @@ export async function buildSubmissionPdfPackage(
       const processed = prepareCleanRotatedHandwritingCanvas(loaded.img);
       if (processed.rotatedAngle !== 0) rotatedCount++;
       const scopeName = scopeTitleMap.get(meta.questionId) || meta.questionId;
+      const qTag = extractQuestionTagFromMeta(meta).label;
+      const questionHeading = qTag ? `${qTag} (${scopeName})` : scopeName;
       const tags: string[] = [];
       if (processed.rotatedAngle !== 0) tags.push(`Đã xoay thẳng ${processed.rotatedAngle}°`);
-      tags.push(processed.wasCropped ? 'Đã cắt lề trống' : 'Ảnh gốc');
+      tags.push(processed.wasCropped ? 'Đã cắt viền trống' : 'Ảnh gốc');
 
       const headerH = Math.max(48, Math.round(processed.width * 0.036));
       const stamped = document.createElement('canvas');
@@ -1429,7 +1476,7 @@ export async function buildSubmissionPdfPackage(
       sCtx.font = `bold ${hdrFontPx}px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
       sCtx.textBaseline = 'middle';
       sCtx.fillText(
-        `4.${i + 1} · ẢNH VIẾT TAY (${i + 1}/${orderedPhotos.length}) · ${scopeName} · ${tags.join(' · ')}`,
+        `4.${i + 1} · ẢNH TỰ LUẬN · ${questionHeading} · Tờ ${meta.pageOrder || 1} (${i + 1}/${orderedPhotos.length}) · ${tags.join(' · ')}`,
         Math.round(hdrFontPx * 0.9),
         headerH / 2
       );

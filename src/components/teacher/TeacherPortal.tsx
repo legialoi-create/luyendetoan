@@ -2201,7 +2201,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                   void downloadChromeExtensionZip()
                     .then(() =>
                       setPortalNotice(
-                        `Đã tải gói toan_thcs_gemini_skill_extension_v3_0_0.zip (bản ${REQUIRED_EXTENSION_VERSION}). Vào chrome://extensions xóa bản cũ (nếu có), giải nén vào thư mục cố định (VD: D:\\ToanTHCSExtension) rồi Load unpacked và bấm F5.`
+                        `Đã tải gói toan_gemini_skill_extension.zip (bản ${REQUIRED_EXTENSION_VERSION}). Vào chrome://extensions xóa bản cũ (nếu có), giải nén vào thư mục cố định (VD: D:\\toan_gemini_skill_extension) rồi Load unpacked và bấm F5.`
                       )
                     )
                     .finally(() => setDownloadingExtZip(false));
@@ -2494,7 +2494,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                       void downloadChromeExtensionZip()
                         .then(() =>
                           setGemSetupFeedback(
-                            `Đã tải toan_thcs_gemini_skill_extension_v3_0_0.zip! Làm theo 4 bước bên dưới (lưu ý giải nén vào thư mục cố định để Chrome không làm mất vào hôm sau).`
+                            `Đã tải toan_gemini_skill_extension.zip! Làm theo 4 bước bên dưới (lưu ý giải nén vào thư mục cố định để Chrome không làm mất vào hôm sau).`
                           )
                         )
                         .catch((err) =>
@@ -2520,7 +2520,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                     Nếu đã cài bản cũ trong <code className="px-1 py-0.5 bg-white rounded border border-blue-200">chrome://extensions</code>, bấm <strong>Xóa (Remove)</strong> bản cũ trước.
                   </li>
                   <li>
-                    Giải nén tệp <strong>toan_thcs_gemini_skill_extension_v3_0_0.zip</strong> vào một <strong>thư mục cố định</strong> (ví dụ: <code className="px-1 py-0.5 bg-white rounded border border-blue-200">D:\ToanTHCSExtension</code> hoặc <code className="px-1 py-0.5 bg-white rounded border border-blue-200">Documents\ToanTHCSExtension</code>) và <strong>không xóa thư mục này</strong>.
+                    Giải nén tệp <strong>toan_gemini_skill_extension.zip</strong> vào một <strong>thư mục cố định</strong> (ví dụ: <code className="px-1 py-0.5 bg-white rounded border border-blue-200">D:\toan_gemini_skill_extension</code>) và <strong>không xóa thư mục này</strong>.
                   </li>
                   <li>
                     Mở <code className="px-1 py-0.5 bg-white rounded border border-blue-200">chrome://extensions</code>, bật <strong>Chế độ dành cho nhà phát triển (Developer mode)</strong> ở góc phải.

@@ -1,4 +1,4 @@
-const EXT_VERSION = '3.0.0';
+const EXT_VERSION = '3.1.0';
 
 function postToPage(type, extra = {}) {
   window.postMessage(
@@ -27,7 +27,11 @@ if (isRuntimeAvailable()) {
 window.addEventListener('message', (event) => {
   if (event.source !== window) return;
   const data = event.data;
-  if (!data || typeof data !== 'object' || (data.source !== 'NGU_VAN_APP' && data.source !== 'TOAN_THCS_APP')) {
+  if (
+    !data ||
+    typeof data !== 'object' ||
+    (data.source !== 'NGU_VAN_APP' && data.source !== 'TOAN_THCS_APP')
+  ) {
     return;
   }
 
@@ -40,18 +44,19 @@ window.addEventListener('message', (event) => {
     return;
   }
 
-  if (data.type === 'START_GEMINI_SKILL_GRADE') {
+  if (data.type === 'START_GEMINI_SKILL_GRADE' || data.type === 'START_MATH_GRADING') {
     if (!isRuntimeAvailable()) {
-      postToPage('JOB_START_FAILED', {
-        jobId: data.jobId,
-        error:
-          'Tiện ích vừa được cập nhật/tải lại. Cô/thầy bấm F5 tải lại trang web này rồi bấm lại nút AI chấm nhé!',
-      });
+      const errMsg =
+        'Tiện ích vừa được cập nhật/tải lại. Cô/thầy bấm F5 tải lại trang web này rồi bấm lại nút Chấm bằng AI nhé!';
+      postToPage('JOB_START_FAILED', { jobId: data.jobId, error: errMsg });
+      postToPage('MATH_GRADING_ERROR', { jobId: data.jobId, submissionId: data.submissionId, error: errMsg });
       return;
     }
 
-    const attachmentDataUrl = data.gradingPdfBase64 || data.attachmentDataUrl || data.imageDataUrl || '';
-    const attachmentFileName = data.attachmentFileName || data.imageFileName || 'bai_lam_tron_bo.pdf';
+    const attachmentDataUrl =
+      data.gradingPdfBase64 || data.attachmentDataUrl || data.pdfBase64 || data.imageDataUrl || '';
+    const attachmentFileName =
+      data.attachmentFileName || data.fileName || data.imageFileName || 'bai_lam_tron_bo.pdf';
     const attachmentMimeType =
       data.attachmentMimeType ||
       (attachmentDataUrl.startsWith('data:application/pdf') ? 'application/pdf' : 'image/jpeg');
@@ -63,14 +68,14 @@ window.addEventListener('message', (event) => {
           payload: {
             jobId: data.jobId,
             submissionId: data.submissionId,
-            studentName: data.studentName,
+            studentName: data.studentName || '',
+            examId: data.examId || '',
             examTitle: data.examTitle || '',
             mcqScore: data.mcqScore ?? null,
             mcqSummary: data.mcqSummary ?? null,
             geminiUrl: data.geminiUrl,
             skillCommand: data.skillCommand || '@cham-toan-thcs',
-            gradingSkillPrompt: data.gradingSkillPrompt || '',
-            promptText: data.promptText,
+            promptText: data.promptText || '',
             attachmentDataUrl,
             attachmentFileName,
             attachmentMimeType,
@@ -80,12 +85,15 @@ window.addEventListener('message', (event) => {
         },
         (response) => {
           if (chrome.runtime.lastError || !response?.ok) {
-            postToPage('JOB_START_FAILED', {
+            const failMsg =
+              chrome.runtime.lastError?.message ||
+              response?.error ||
+              'Không thể khởi động tiện ích Chrome.';
+            postToPage('JOB_START_FAILED', { jobId: data.jobId, error: failMsg });
+            postToPage('MATH_GRADING_ERROR', {
               jobId: data.jobId,
-              error:
-                chrome.runtime.lastError?.message ||
-                response?.error ||
-                'Không thể khởi động tiện ích Chrome.',
+              submissionId: data.submissionId,
+              error: failMsg,
             });
           } else {
             postToPage('JOB_STARTED', {
@@ -93,17 +101,24 @@ window.addEventListener('message', (event) => {
               queued: Boolean(response?.queued),
               queuePosition: response?.queuePosition || 0,
             });
+            postToPage('MATH_GRADING_PROGRESS', {
+              jobId: data.jobId,
+              submissionId: data.submissionId,
+              stage: response?.queued ? 'queued' : 'started',
+              message: response?.queued
+                ? `Đã xếp bài vào hàng đợi (#${response?.queuePosition || 1}).`
+                : 'Đã mở tab Gemini và bắt đầu tự động chấm.',
+            });
           }
         }
       );
     } catch (err) {
-      postToPage('JOB_START_FAILED', {
-        jobId: data.jobId,
-        error:
-          err instanceof Error && err.message.includes('context invalidated')
-            ? 'Tiện ích vừa được tải lại. Cô/thầy bấm F5 tải lại trang web này rồi bấm lại nhé!'
-            : err?.message || 'Không gửi được lệnh tới tiện ích Chrome.',
-      });
+      const msg =
+        err instanceof Error && err.message.includes('context invalidated')
+          ? 'Tiện ích vừa được tải lại. Cô/thầy bấm F5 tải lại trang web này rồi bấm lại nhé!'
+          : err?.message || 'Không gửi được lệnh tới tiện ích Chrome.';
+      postToPage('JOB_START_FAILED', { jobId: data.jobId, error: msg });
+      postToPage('MATH_GRADING_ERROR', { jobId: data.jobId, submissionId: data.submissionId, error: msg });
     }
   }
 });
@@ -114,25 +129,40 @@ if (isRuntimeAvailable()) {
       if (!message || typeof message !== 'object') return;
 
       if (message.type === 'DELIVER_GEMINI_RESULT') {
-        postToPage('GEMINI_SKILL_RESULT', {
+        const resultPayload = {
           jobId: message.jobId,
           submissionId: message.submissionId,
           rawText: message.rawText,
-        });
+        };
+        postToPage('GEMINI_SKILL_RESULT', resultPayload);
+        postToPage('MATH_GRADING_RESULT', resultPayload);
         sendResponse({ ok: true });
         return;
       }
 
       if (message.type === 'DELIVER_GEMINI_ERROR') {
-        postToPage('GEMINI_SKILL_ERROR', {
+        const errPayload = {
           jobId: message.jobId,
           submissionId: message.submissionId,
           error: message.error,
+        };
+        postToPage('GEMINI_SKILL_ERROR', errPayload);
+        postToPage('MATH_GRADING_ERROR', errPayload);
+        sendResponse({ ok: true });
+        return;
+      }
+
+      if (message.type === 'DELIVER_GEMINI_PROGRESS') {
+        postToPage('MATH_GRADING_PROGRESS', {
+          jobId: message.jobId,
+          submissionId: message.submissionId,
+          stage: message.stage,
+          message: message.message,
         });
         sendResponse({ ok: true });
       }
     });
   } catch {
-    // Ignore stale runtime
+    // Bỏ qua nếu runtime cũ đã bị vô hiệu
   }
 }

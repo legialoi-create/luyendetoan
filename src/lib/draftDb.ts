@@ -81,6 +81,7 @@ export interface TempGradingPdfRecord {
   photoCount: number;
   rotatedCount: number;
   mergedPdfCount: number;
+  packageVersion?: number;
   lastAccessedAt: string;
 }
 

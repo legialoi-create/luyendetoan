@@ -1,7 +1,10 @@
-const JOB_STORAGE_KEY = 'toan_thcs_gemini_job_queue';
+const JOB_STORAGE_KEY = 'toan_gemini_active_job_v3';
 const JOB_TTL_MS = 10 * 60 * 1000;
+const RESPONSE_TIMEOUT_MS = 4 * 60 * 1000;
+
 let inMemoryJob = null;
 const pendingJobQueue = [];
+let activeWatchdogTimer = null;
 
 function stripHeavyAttachmentFields(job) {
   if (!job) return job;
@@ -20,21 +23,29 @@ function normalizeSkillCommand(raw) {
   return s;
 }
 
+function clearWatchdog() {
+  if (activeWatchdogTimer !== null) {
+    clearTimeout(activeWatchdogTimer);
+    activeWatchdogTimer = null;
+  }
+}
+
 async function saveActiveJob(job) {
   inMemoryJob = job;
   try {
     await chrome.storage.local.set({ [JOB_STORAGE_KEY]: job });
   } catch (err) {
-    console.warn('Could not persist job to chrome.storage.local, using in-memory job:', err);
+    console.warn('Không thể ghi chrome.storage.local, dùng bộ nhớ tạm Service Worker:', err);
   }
 }
 
 async function clearActiveJob() {
+  clearWatchdog();
   inMemoryJob = null;
   try {
     await chrome.storage.local.remove(JOB_STORAGE_KEY);
   } catch {
-    // Ignore storage removal errors
+    // Bỏ qua lỗi xóa storage
   }
 }
 
@@ -57,27 +68,129 @@ async function getActiveJob() {
   }
 }
 
+async function sendToSourceTab(job, payload) {
+  if (!job || !job.sourceTabId) return false;
+  let delivered = false;
+  try {
+    await chrome.tabs.sendMessage(
+      job.sourceTabId,
+      payload,
+      typeof job.sourceFrameId === 'number' ? { frameId: job.sourceFrameId } : undefined
+    );
+    delivered = true;
+  } catch {
+    // Thử gửi lại tới tất cả frame nếu frame ban đầu không phản hồi
+  }
+  if (!delivered) {
+    try {
+      await chrome.tabs.sendMessage(job.sourceTabId, payload);
+      delivered = true;
+    } catch {
+      delivered = false;
+    }
+  }
+  return delivered;
+}
+
+function armWatchdog(jobId) {
+  clearWatchdog();
+  activeWatchdogTimer = setTimeout(async () => {
+    const current = await getActiveJob();
+    if (!current || current.jobId !== jobId) return;
+    await sendToSourceTab(current, {
+      type: 'DELIVER_GEMINI_ERROR',
+      jobId: current.jobId,
+      submissionId: current.submissionId,
+      error: 'Gemini không phản hồi kết quả JSON trong thời gian chờ (4 phút). Cô/thầy kiểm tra tab Gemini và thử lại nhé.',
+    });
+    await clearActiveJob();
+    await startNextQueuedJobIfAny();
+  }, RESPONSE_TIMEOUT_MS);
+}
+
+function waitForTabLoaded(tabId, timeoutMs = 20000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      clearTimeout(timer);
+      resolve();
+    };
+    const onUpdated = (updatedTabId, changeInfo) => {
+      if (updatedTabId === tabId && changeInfo.status === 'complete') {
+        finish();
+      }
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.get(tabId, (tab) => {
+      if (!chrome.runtime.lastError && tab && tab.status === 'complete') {
+        finish();
+      }
+    });
+  });
+}
+
 async function openOrReuseGeminiTab(targetUrl) {
   try {
     const existingTabs = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
     if (existingTabs && existingTabs.length > 0 && existingTabs[0].id) {
       const tabId = existingTabs[0].id;
       await chrome.tabs.update(tabId, { url: targetUrl, active: true });
+      await waitForTabLoaded(tabId, 18000);
       return tabId;
     }
   } catch {
-    // Fallback to creating a new tab
+    // Fallback mở tab mới
   }
   const createdTab = await chrome.tabs.create({ url: targetUrl, active: true });
+  if (createdTab.id) {
+    await waitForTabLoaded(createdTab.id, 20000);
+  }
   return createdTab.id;
+}
+
+async function pushJobToGeminiTab(tabId, job) {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    try {
+      const res = await chrome.tabs.sendMessage(tabId, {
+        type: 'EXECUTE_GEMINI_JOB',
+        job,
+      });
+      if (res && res.accepted) {
+        return true;
+      }
+    } catch {
+      // Content script có thể đang khởi tạo sau khi tải trang
+    }
+    await new Promise((r) => setTimeout(r, 450));
+  }
+  return false;
 }
 
 async function launchJob(job) {
   inMemoryJob = job;
+  job.stage = 'opening_gemini';
+  await saveActiveJob(job);
+  armWatchdog(job.jobId);
+
+  await sendToSourceTab(job, {
+    type: 'DELIVER_GEMINI_PROGRESS',
+    jobId: job.jobId,
+    submissionId: job.submissionId,
+    stage: 'opening_gemini',
+    message: 'Đang mở Google Gemini và khởi tạo phiên chat mới...',
+  });
+
   const tabId = await openOrReuseGeminiTab(job.targetUrl || 'https://gemini.google.com/app');
   job.geminiTabId = tabId;
   job.stage = 'awaiting_automation';
   await saveActiveJob(job);
+
+  // Chủ động đẩy tác vụ sang tab Gemini (hỗ trợ cả trường hợp tái sử dụng tab cũ không reload trang)
+  void pushJobToGeminiTab(tabId, job);
   return tabId;
 }
 
@@ -88,7 +201,14 @@ async function startNextQueuedJobIfAny() {
     try {
       await launchJob(nextJob);
     } catch (err) {
-      console.warn('Failed to start queued Gemini job:', err);
+      await sendToSourceTab(nextJob, {
+        type: 'DELIVER_GEMINI_ERROR',
+        jobId: nextJob.jobId,
+        submissionId: nextJob.submissionId,
+        error: err?.message || 'Không khởi chạy được bài tiếp theo trong hàng đợi.',
+      });
+      await clearActiveJob();
+      await startNextQueuedJobIfAny();
     }
   }
 }
@@ -134,7 +254,7 @@ async function attachFileInMainWorld(tabId, dataUrl, fileName, mimeType) {
               if (!isInSidebar(item)) out.push(item);
             }
           } catch {
-            // ignore selector mismatch inside shadow root
+            // Bỏ qua selector không hợp lệ trong shadowRoot
           }
           const all = node.querySelectorAll('*');
           for (const el of all) {
@@ -200,13 +320,12 @@ async function attachFileInMainWorld(tabId, dataUrl, fileName, mimeType) {
         return progressNodes.some((el) => isVisible(el));
       };
 
-      const waitForAttachmentConfirm = async (beforeScore, timeoutMs = 3500) => {
+      const waitForAttachmentConfirm = async (beforeScore, timeoutMs = 4000) => {
         const start = Date.now();
         while (Date.now() - start < timeoutMs) {
           if (countComposerAttachments() > beforeScore) {
-            // Wait for upload progress bar/spinner inside composer to settle
             const uploadStart = Date.now();
-            while (hasUploadProgressInComposer() && Date.now() - uploadStart < 10000) {
+            while (hasUploadProgressInComposer() && Date.now() - uploadStart < 12000) {
               await sleep(300);
             }
             await sleep(250);
@@ -217,7 +336,7 @@ async function attachFileInMainWorld(tabId, dataUrl, fileName, mimeType) {
         return false;
       };
 
-      // Parse dataUrl into File & DataTransfer
+      // Chuyển dataUrl base64 thành đối tượng File & DataTransfer
       const parts = String(rawUrl).split(',');
       const mimeMatch = (parts[0] || '').match(/:(.*?);/);
       const mime = explicitMime || (mimeMatch ? mimeMatch[1] : 'application/pdf');
@@ -245,7 +364,6 @@ async function attachFileInMainWorld(tabId, dataUrl, fileName, mimeType) {
         return allInputs[allInputs.length - 1];
       };
 
-      // For images only: MAIN-world paste is quick & reliable
       if (!isPdf) {
         composer.focus();
         const pasteEvt = new ClipboardEvent('paste', {
@@ -259,12 +377,11 @@ async function attachFileInMainWorld(tabId, dataUrl, fileName, mimeType) {
         }
       }
 
-      // Strategy 1 (Primary for PDF & Files): Find or reveal <input type="file"> WITHOUT opening OS file picker
+      // Chiến lược 1: Tìm hoặc kích hoạt <input type="file"> mà không bật hộp thoại chọn file của hệ điều hành
       let input = pickBestFileInput();
       if (!input) {
         const origInputClick = HTMLInputElement.prototype.click;
         HTMLInputElement.prototype.click = function interceptedInputClick() {
-          // Suppress native OS file chooser dialog while triggering Gemini's upload trigger
           window.__geminiInterceptedFileInput = this;
           return undefined;
         };
@@ -283,7 +400,6 @@ async function attachFileInMainWorld(tabId, dataUrl, fileName, mimeType) {
             input = window.__geminiInterceptedFileInput || pickBestFileInput();
             if (input) break;
 
-            // If clicking '+' opened a menu, click the "Upload files" / "Tải tệp" menu item
             const menuItems = queryAllDeep(
               '[role="menuitem"], .mat-mdc-menu-item, .cdk-overlay-pane button, .cdk-overlay-pane [role="option"]'
             ).filter((el) => isVisible(el) && !isInSidebar(el));
@@ -318,15 +434,15 @@ async function attachFileInMainWorld(tabId, dataUrl, fileName, mimeType) {
           input.files = dt.files;
           input.dispatchEvent(new Event('input', { bubbles: true }));
           input.dispatchEvent(new Event('change', { bubbles: true }));
-          if (await waitForAttachmentConfirm(before, 3800)) {
+          if (await waitForAttachmentConfirm(before, 4000)) {
             return { attached: true, via: 'main_file_input' };
           }
         } catch {
-          // Proceed to Drag & Drop fallback below
+          // Chuyển sang chiến lược kéo-thả bên dưới
         }
       }
 
-      // Strategy 2: Full dragenter -> dragover -> drop sequence onto Gemini dropzone
+      // Chiến lược 2: Mô phỏng kéo-thả (dragenter -> dragover -> drop) trực tiếp vào vùng nhập liệu Gemini
       const dropZones = [
         ...queryAllDeep('[xap-file-drop-zone], .file-drop-zone', composerArea),
         ...queryAllDeep('input-area-v2, rich-textarea', composerArea),
@@ -346,18 +462,17 @@ async function attachFileInMainWorld(tabId, dataUrl, fileName, mimeType) {
             try {
               evt.dataTransfer.dropEffect = 'copy';
             } catch {
-              // ignore readonly dataTransfer
+              // Bỏ qua nếu dataTransfer chỉ đọc
             }
           }
           zone.dispatchEvent(evt);
           await sleep(80);
         }
-        if (await waitForAttachmentConfirm(before, 2200)) {
+        if (await waitForAttachmentConfirm(before, 2400)) {
           return { attached: true, via: 'main_dropzone' };
         }
       }
 
-      // Fallback confirmation check if input was accepted silently
       if (input && input.files && input.files.length > 0 && countComposerAttachments() > 0) {
         return { attached: true, via: 'main_file_input_chip' };
       }
@@ -382,7 +497,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           ? payload.geminiUrl
           : 'https://gemini.google.com/app';
 
-      const attachmentDataUrl = payload.gradingPdfBase64 || payload.attachmentDataUrl || payload.imageDataUrl || '';
+      const attachmentDataUrl =
+        payload.gradingPdfBase64 || payload.attachmentDataUrl || payload.imageDataUrl || '';
       const attachmentFileName =
         payload.attachmentFileName || payload.imageFileName || 'bai_lam_tron_bo.pdf';
       const attachmentMimeType =
@@ -396,7 +512,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         examTitle: payload.examTitle || '',
         targetUrl,
         skillCommand: normalizeSkillCommand(payload.skillCommand),
-        gradingSkillPrompt: payload.gradingSkillPrompt || '',
         promptText: payload.promptText || '',
         attachmentDataUrl,
         attachmentFileName,
@@ -413,6 +528,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const currentActive = await getActiveJob();
       if (currentActive && currentActive.stage !== 'completed') {
         pendingJobQueue.push(job);
+        await sendToSourceTab(job, {
+          type: 'DELIVER_GEMINI_PROGRESS',
+          jobId: job.jobId,
+          submissionId: job.submissionId,
+          stage: 'queued',
+          message: `Đang xếp hàng đợi ở vị trí #${pendingJobQueue.length}...`,
+        });
         sendResponse({ ok: true, queued: true, queuePosition: pendingJobQueue.length });
         return;
       }
@@ -456,6 +578,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const job = await getActiveJob();
       if (job && job.jobId === message.jobId) {
         await saveActiveJob({ ...job, stage: message.stage });
+        if (message.message) {
+          await sendToSourceTab(job, {
+            type: 'DELIVER_GEMINI_PROGRESS',
+            jobId: job.jobId,
+            submissionId: job.submissionId,
+            stage: message.stage,
+            message: message.message,
+          });
+        }
       }
       sendResponse({ ok: true });
     })();
@@ -470,40 +601,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
 
-      if (job.sourceTabId) {
-        const resultMsg = {
-          type: 'DELIVER_GEMINI_RESULT',
-          jobId: job.jobId,
-          submissionId: job.submissionId,
-          rawText: message.rawText,
-        };
-        let delivered = false;
+      const delivered = await sendToSourceTab(job, {
+        type: 'DELIVER_GEMINI_RESULT',
+        jobId: job.jobId,
+        submissionId: job.submissionId,
+        rawText: message.rawText,
+      });
+
+      if (delivered && job.sourceTabId) {
         try {
-          await chrome.tabs.sendMessage(
-            job.sourceTabId,
-            resultMsg,
-            typeof job.sourceFrameId === 'number' ? { frameId: job.sourceFrameId } : undefined
-          );
-          delivered = true;
-        } catch (err) {
-          console.warn('Primary frame delivery failed, retrying all frames:', err);
-        }
-
-        if (!delivered) {
-          try {
-            await chrome.tabs.sendMessage(job.sourceTabId, resultMsg);
-            delivered = true;
-          } catch (fallbackErr) {
-            console.warn('Could not deliver result to source tab:', fallbackErr);
-          }
-        }
-
-        if (delivered) {
-          try {
-            await chrome.tabs.update(job.sourceTabId, { active: true });
-          } catch {
-            // Ignore tab focus error
-          }
+          await chrome.tabs.update(job.sourceTabId, { active: true });
+        } catch {
+          // Bỏ qua nếu tab nguồn đã đóng
         }
       }
 
@@ -518,22 +627,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
       const job = await getActiveJob();
       if (job && (!message.jobId || job.jobId === message.jobId)) {
-        if (job.sourceTabId) {
-          try {
-            await chrome.tabs.sendMessage(
-              job.sourceTabId,
-              {
-                type: 'DELIVER_GEMINI_ERROR',
-                jobId: job.jobId,
-                submissionId: job.submissionId,
-                error: message.error || 'Đã hủy tác vụ chấm trên Gemini.',
-              },
-              typeof job.sourceFrameId === 'number' ? { frameId: job.sourceFrameId } : undefined
-            );
-          } catch {
-            // Ignore closed source tab
-          }
-        }
+        await sendToSourceTab(job, {
+          type: 'DELIVER_GEMINI_ERROR',
+          jobId: job.jobId,
+          submissionId: job.submissionId,
+          error: message.error || 'Đã hủy tác vụ chấm trên Gemini.',
+        });
         await clearActiveJob();
         await startNextQueuedJobIfAny();
       }
@@ -558,7 +657,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       const outcome = await attachFileInMainWorld(tabId, dataUrl, fileName, mimeType);
-      // Immediately drop bulky base64 PDF payload from RAM and chrome.storage.local after attaching
+      // Giải phóng ngay chuỗi base64 PDF lớn khỏi RAM và storage sau khi đã gắn xong vào Gemini
       const active = await getActiveJob();
       if (active && outcome?.attached) {
         await saveActiveJob(stripHeavyAttachmentFields(active));

@@ -2,6 +2,14 @@
   const OVERLAY_ID = 'toan-thcs-gemini-skill-overlay';
   const HANDLED_JOBS = (window.__toanThcsHandledJobs = window.__toanThcsHandledJobs || new Set());
   const TYPED_JOBS = (window.__toanThcsTypedJobs = window.__toanThcsTypedJobs || new Set());
+  const REQUIRED_MATH_QUESTION_IDS = [
+    'reading_1',
+    'reading_2',
+    'reading_3',
+    'reading_4',
+    'writing_paragraph',
+    'writing_essay',
+  ];
   let isRunning = false;
 
   function sleep(ms) {
@@ -17,6 +25,18 @@
     );
   }
 
+  function isElementVisible(el) {
+    if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    const style = window.getComputedStyle(el);
+    return (
+      rect.width > 0 &&
+      rect.height > 0 &&
+      style.display !== 'none' &&
+      style.visibility !== 'hidden'
+    );
+  }
+
   function showOverlay(text, opts = {}) {
     let box = document.getElementById(OVERLAY_ID);
     if (!box) {
@@ -27,7 +47,7 @@
         'right:20px',
         'bottom:20px',
         'z-index:2147483647',
-        'max-width:400px',
+        'max-width:410px',
         'background:#0f172a',
         'color:#f8fafc',
         'border:1px solid #334155',
@@ -44,7 +64,7 @@
     box.innerHTML = '';
     const title = document.createElement('div');
     title.style.cssText = 'font-weight:700;margin-bottom:4px;color:#93c5fd;';
-    title.textContent = opts.title || 'Toán THCS · Tự động chấm Skill (v3.0.0)';
+    title.textContent = opts.title || 'Toán THCS · Tự động chấm Skill (v3.1.0)';
     box.appendChild(title);
 
     const body = document.createElement('div');
@@ -117,18 +137,6 @@
       composer.parentElement?.parentElement?.parentElement ||
       composer.parentElement ||
       document.body
-    );
-  }
-
-  function isElementVisible(el) {
-    if (!el) return false;
-    const rect = el.getBoundingClientRect();
-    const style = window.getComputedStyle(el);
-    return (
-      rect.width > 0 &&
-      rect.height > 0 &&
-      style.display !== 'none' &&
-      style.visibility !== 'hidden'
     );
   }
 
@@ -215,6 +223,49 @@
     return [];
   }
 
+  async function startNewChatIfNeeded() {
+    const existingResponses = getModelResponseElements().length;
+    const existingUserTurns = document.querySelectorAll('user-query, [data-message-author-role="user"]').length;
+    if (existingResponses === 0 && existingUserTurns === 0) {
+      return;
+    }
+
+    const candidates = Array.from(document.querySelectorAll('button, a'));
+    const newChatBtn = candidates.find((el) => {
+      if (!isElementVisible(el)) return false;
+      const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+      const tooltip = (el.getAttribute('mattooltip') || '').toLowerCase();
+      const testId = (el.getAttribute('data-test-id') || '').toLowerCase();
+      const txt = (el.textContent || '').trim().toLowerCase();
+      const href = (el.getAttribute('href') || '').toLowerCase();
+      return (
+        aria.includes('new chat') ||
+        aria.includes('cuộc trò chuyện mới') ||
+        aria.includes('trò chuyện mới') ||
+        tooltip.includes('new chat') ||
+        tooltip.includes('cuộc trò chuyện mới') ||
+        testId.includes('new-chat') ||
+        txt === 'new chat' ||
+        txt === 'cuộc trò chuyện mới' ||
+        (href === '/app' && isInSidebar(el))
+      );
+    });
+
+    if (newChatBtn) {
+      newChatBtn.click();
+      for (let i = 0; i < 16; i++) {
+        await sleep(250);
+        if (
+          getModelResponseElements().length === 0 &&
+          document.querySelectorAll('user-query, [data-message-author-role="user"]').length === 0
+        ) {
+          break;
+        }
+      }
+      await sleep(300);
+    }
+  }
+
   function collectTextDeep(root) {
     if (!root) return '';
     const chunks = [];
@@ -272,6 +323,23 @@
     return str.replace(/\\(?!["\\/bfnrt]|u[0-9a-fA-F]{4})/g, '\\\\');
   }
 
+  function isValidMathGradingJson(parsed) {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    if (!Array.isArray(parsed.questions) && !(parsed.scores && typeof parsed.scores === 'object')) {
+      return false;
+    }
+    if (Array.isArray(parsed.questions)) {
+      const ids = new Set(
+        parsed.questions.map((q) => String(q?.questionId || q?.id || '').trim().toLowerCase())
+      );
+      const matchedCount = REQUIRED_MATH_QUESTION_IDS.filter((reqId) => ids.has(reqId)).length;
+      if (parsed.questions.length >= 6 && matchedCount === 0 && !parsed.scores) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function tryParseGradeJsonSnippet(snippet) {
     if (!snippet || snippet.length < 20) return null;
     const cleaned = snippet
@@ -296,17 +364,11 @@
     for (const attempt of attempts) {
       try {
         const parsed = JSON.parse(attempt);
-        if (
-          parsed &&
-          typeof parsed === 'object' &&
-          !Array.isArray(parsed) &&
-          (Array.isArray(parsed.questions) ||
-            (parsed.scores && typeof parsed.scores === 'object'))
-        ) {
+        if (isValidMathGradingJson(parsed)) {
           return parsed;
         }
       } catch {
-        // Try next normalization
+        // Thử phương án chuẩn hóa tiếp theo
       }
     }
     return null;
@@ -350,7 +412,7 @@
     if (!text || text.length < 30) return null;
     if (!text.includes('"questions"') && !text.includes('"scores"')) return null;
 
-    // 1. Prioritize <GRADING_JSON>...</GRADING_JSON> tags first
+    // 1. Ưu tiên thẻ <GRADING_JSON>...</GRADING_JSON>
     const tagMatches = [];
     const tagRegex = /<GRADING_JSON>\s*([\s\S]*?)<\/GRADING_JSON>/gi;
     let tm;
@@ -362,7 +424,7 @@
       if (parsed) return parsed;
     }
 
-    // 2. Fallback to ```json ... ``` blocks
+    // 2. Fallback khối ```json ... ```
     const fenceMatches = [];
     const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
     let m;
@@ -374,7 +436,7 @@
       if (parsed) return parsed;
     }
 
-    // 3. Fallback to balanced brace spans
+    // 3. Fallback dò cặp ngoặc nhọn cân bằng
     const spans = extractBalancedBraceSpans(text);
     for (let i = spans.length - 1; i >= 0; i--) {
       if (!spans[i].includes('"questions"') && !spans[i].includes('"scores"')) continue;
@@ -538,9 +600,34 @@
         await sleep(350);
         return true;
       }
-      await sleep(200);
+      await sleep(180);
     }
     return false;
+  }
+
+  function waitForMutationOrTick(timeoutMs = 900) {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        observer.disconnect();
+        clearTimeout(timer);
+        resolve();
+      };
+      const observer = new MutationObserver(() => {
+        // Khi DOM phản hồi thay đổi, chờ thêm chút để ổn định rồi kiểm tra
+        clearTimeout(debounce);
+        debounce = setTimeout(finish, 260);
+      });
+      let debounce = setTimeout(finish, timeoutMs);
+      const timer = setTimeout(finish, timeoutMs);
+      observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+    });
   }
 
   async function runAutomation(job) {
@@ -575,7 +662,7 @@
         }
       }
       const wrappedPayload = `<GRADING_JSON>\n${JSON.stringify(parsedObj, null, 2)}\n</GRADING_JSON>`;
-      showOverlay('Đã nhận đủ điểm JSON! Đang tự động đổ về sổ điểm...', {
+      showOverlay('Đã nhận đủ điểm JSON! Đang tự động đổ về trạng thái Chờ giáo viên xác nhận...', {
         title: 'Hoàn tất chấm bài',
       });
       await chrome.runtime.sendMessage({
@@ -588,7 +675,7 @@
 
     try {
       showOverlay(
-        `Đang chờ khung chat Gemini sẵn sàng cho bài của ${job.studentName || 'học sinh'}...`,
+        `Đang mở phiên chat mới trên Gemini cho bài của ${job.studentName || 'học sinh'}...`,
         { onCancel }
       );
 
@@ -608,6 +695,11 @@
         return;
       }
 
+      // Luôn mở phiên chat mới để tránh lẫn ngữ cảnh giữa các học sinh
+      await startNewChatIfNeeded();
+      await sleep(250);
+      composer = findComposer() || composer;
+
       const composerArea = resolveComposerArea(composer);
       const initialResponseCount = getModelResponseElements().length;
 
@@ -617,7 +709,7 @@
         job.attachmentMimeType ||
         (dataUrl.startsWith('data:application/pdf') ? 'application/pdf' : 'image/jpeg');
 
-      showOverlay('Đang tải tệp PDF trọn bộ bài làm vào Gemini...', { onCancel });
+      showOverlay('Đang đính kèm tệp PDF trọn bộ bài làm vào Gemini...', { onCancel });
       const attached = await tryAttachPackageFile(dataUrl, fileName, mimeType);
 
       if (cancelled) return;
@@ -628,42 +720,32 @@
           ? '@cham-toan-thcs'
           : rawSkillCmd;
 
-      showOverlay(`Đang điền lệnh gọi skill ${skillCmd}...`, { onCancel });
+      showOverlay(`Đang gọi duy nhất 1 Skill ${skillCmd}...`, { onCancel });
 
-      // Idempotent guard: insert skill command / full Skill prompt ONCE per jobId
+      // Chỉ nhập DUY NHẤT 1 lệnh gọi skill chuẩn hóa (không dán lặp thêm skill thứ 2)
       if (!TYPED_JOBS.has(job.jobId)) {
         TYPED_JOBS.add(job.jobId);
         const existingText = getComposerText(composer).trim();
         if (!existingText.includes(skillCmd)) {
           insertTextIntoComposer(composer, `${skillCmd} `);
-          await sleep(500);
-          const matchedGem = await selectMatchingSkillSuggestionIfOpen(skillCmd);
-          const fallbackSkill = String(job.gradingSkillPrompt || job.promptText || '').trim();
-          if (!matchedGem && fallbackSkill) {
-            insertTextIntoComposer(
-              composer,
-              `\nChấm bài trong tệp PDF đính kèm theo đúng Skill dưới đây và xuất <GRADING_JSON>:\n${fallbackSkill}`
-            );
-            await sleep(300);
-          } else {
-            insertTextIntoComposer(
-              composer,
-              'Hãy chấm toàn bộ bài làm trong tệp PDF đính kèm theo đúng Skill và xuất khối <GRADING_JSON>...</GRADING_JSON> ở cuối.'
-            );
-            await sleep(200);
-          }
+          await sleep(450);
+          await selectMatchingSkillSuggestionIfOpen(skillCmd);
+        }
+        const singleInstruction =
+          'Hãy chấm bài làm Toán THCS trong file PDF đính kèm theo đúng quy chuẩn và trả về đúng 1 khối JSON chuẩn hóa.';
+        if (!getComposerText(composer).includes('trả về đúng 1 khối JSON')) {
+          insertTextIntoComposer(composer, singleInstruction);
+          await sleep(200);
         }
       }
 
       if (!attached) {
         showOverlay(
-          `Đã điền ${skillCmd} nhưng trình duyệt chưa tự gắn được tệp PDF. Cô/thầy kéo tệp PDF vào khung chat rồi bấm Gửi — tiện ích vẫn tự động chờ lấy điểm về!`,
+          `Đã điền lệnh ${skillCmd} nhưng trình duyệt chưa tự gắn được tệp PDF. Cô/thầy kéo tệp PDF vào khung chat rồi bấm Gửi — tiện ích vẫn tự động chờ lấy điểm về!`,
           { onCancel }
         );
       } else {
-        showOverlay(`Đã đính kèm PDF & gọi ${skillCmd}. Đang chờ tải xong để tự bấm Gửi...`, {
-          onCancel,
-        });
+        showOverlay(`Đã đính kèm PDF & gọi ${skillCmd}. Đang tự bấm Gửi...`, { onCancel });
 
         let sendBtn = null;
         for (let i = 0; i < 32 && !cancelled; i++) {
@@ -694,10 +776,11 @@
         type: 'UPDATE_JOB_STAGE',
         jobId: job.jobId,
         stage: 'waiting_for_reply',
+        message: `Gemini đang chấm bài bằng ${skillCmd}...`,
       });
 
       showOverlay(
-        `Gemini đang chấm bài bằng ${skillCmd}... Hệ thống sẽ tự động lấy điểm JSON về sổ điểm ngay khi xong.`,
+        `Gemini đang chấm bài bằng ${skillCmd}... Hệ thống sẽ tự động lấy JSON về trạng thái Chờ giáo viên xác nhận.`,
         { onCancel }
       );
 
@@ -707,7 +790,7 @@
       let noJsonWarningShown = false;
 
       for (let tick = 0; tick < 360 && !cancelled; tick++) {
-        await sleep(900);
+        await waitForMutationOrTick(900);
 
         const responses = getModelResponseElements();
         if (responses.length === 0 || responses.length <= initialResponseCount) {
@@ -725,7 +808,7 @@
           stableTextTicks = 0;
         }
 
-        if (latestText.length > 30 && ((!streaming && stableTextTicks >= 3) || stableTextTicks >= 6)) {
+        if (latestText.length > 30 && ((!streaming && stableTextTicks >= 2) || stableTextTicks >= 5)) {
           const found = findValidGradeFromResponseOrPage(latestEl);
           if (found) {
             settledTicks += 1;
@@ -735,10 +818,10 @@
             }
           } else {
             settledTicks = 0;
-            if (!noJsonWarningShown && stableTextTicks >= 8) {
+            if (!noJsonWarningShown && stableTextTicks >= 7) {
               noJsonWarningShown = true;
               showOverlay(
-                'Gemini đã trả lời xong nhưng chưa thấy thẻ <GRADING_JSON>...</GRADING_JSON>. Cô/thầy bấm nút dưới để tự nhắc Gemini xuất khối JSON theo đúng skill:',
+                'Gemini đã trả lời xong nhưng chưa thấy thẻ <GRADING_JSON>...</GRADING_JSON>. Cô/thầy bấm nút dưới để tự nhắc Gemini xuất khối JSON theo đúng chuẩn:',
                 {
                   onCancel,
                   actions: [
@@ -750,11 +833,11 @@
                         stableTextTicks = 0;
                         settledTicks = 0;
                         showOverlay(
-                          'Đang gửi yêu cầu xuất <GRADING_JSON> theo đúng biểu điểm bài này...',
+                          'Đang gửi yêu cầu xuất <GRADING_JSON> đủ 6 mã điểm...',
                           { onCancel }
                         );
                         await submitFollowUpMessage(
-                          'Hãy xuất kết quả chấm trên thành DUY NHẤT 1 khối bọc trong <GRADING_JSON>...</GRADING_JSON> đúng mẫu của skill (gồm ocr, scores, đủ 6 mã reading_1..4, writing_paragraph, writing_essay với criteria từng câu, summary; thoát dấu \\\\ nếu viết LaTeX, tổng tối đa 10 làm tròn 0.25) để hệ thống lấy điểm về.'
+                          'Hãy xuất kết quả chấm trên thành DUY NHẤT 1 khối bọc trong <GRADING_JSON>...</GRADING_JSON> đúng chuẩn hóa (gồm ocr, scores, đủ 6 mã reading_1..4, writing_paragraph, writing_essay với criteria từng câu, summary; thoát dấu \\\\ nếu viết LaTeX, tổng tối đa 10 làm tròn 0.25) để hệ thống lấy điểm về.'
                         );
                       },
                     },
@@ -790,7 +873,24 @@
     }
   }
 
-  // Atomically claim the active grading job for THIS Gemini tab (prevents duplicate insertion on any machine)
+  // Lắng nghe lệnh đẩy trực tiếp từ background (khi tái sử dụng tab Gemini đang mở)
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (!message || typeof message !== 'object') return;
+    if (message.type === 'EXECUTE_GEMINI_JOB' && message.job) {
+      if (isRunning || HANDLED_JOBS.has(message.job.jobId)) {
+        sendResponse({ accepted: false });
+        return;
+      }
+      chrome.runtime.sendMessage({ type: 'CLAIM_ACTIVE_JOB_FOR_TAB' }, (res) => {
+        if (!chrome.runtime.lastError && res?.ok && res.job) {
+          void runAutomation(res.job);
+        }
+      });
+      sendResponse({ accepted: true });
+    }
+  });
+
+  // Chủ động nhận tác vụ khi tab Gemini mới tải xong
   let attempts = 0;
   let polling = true;
   const probeTimer = setInterval(() => {

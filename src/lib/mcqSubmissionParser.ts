@@ -168,11 +168,28 @@ export function extractMcqAnswerKeyFromRubric(rubricText?: string | null): Recor
 
 export function evaluateMcqSubmission(options: {
   typedAnswers?: Partial<Record<QuestionId, string>> | null;
+  mcqAnswers?: Record<string, string> | null;
   examFullText?: string | null;
   rubricText?: string | null;
   readingBucketMaxScores?: Partial<Record<'reading_1' | 'reading_2' | 'reading_3' | 'reading_4', number>>;
 }): McqSubmissionSummary {
-  const { isMcqSubmission, answersByNumber, mcqOnlySlotIds } = parseMcqTypedAnswers(options.typedAnswers);
+  const parsedTyped = parseMcqTypedAnswers(options.typedAnswers);
+  const answersByNumber: Record<number, McqChoice> = { ...parsedTyped.answersByNumber };
+  const mcqOnlySlotIds = new Set<QuestionId>(parsedTyped.mcqOnlySlotIds);
+
+  if (options.mcqAnswers && typeof options.mcqAnswers === 'object') {
+    for (const [rawKey, rawVal] of Object.entries(options.mcqAnswers)) {
+      const mNum = String(rawKey).match(/(\d{1,2})/);
+      const mChoice = String(rawVal || '').trim().toUpperCase().match(/^([A-D])\b/);
+      if (mNum && mChoice) {
+        const qNum = parseInt(mNum[1], 10);
+        if (qNum >= 1 && qNum <= 50 && !answersByNumber[qNum]) {
+          answersByNumber[qNum] = mChoice[1] as McqChoice;
+        }
+      }
+    }
+  }
+
   const answerKey = extractMcqAnswerKeyFromRubric(options.rubricText);
 
   let examMcqCount = 0;
@@ -196,6 +213,15 @@ export function evaluateMcqSubmission(options: {
     0
   );
   const maxKeyNum = Object.keys(answerKey).reduce((max, k) => Math.max(max, Number(k) || 0), 0);
+  const isMcqSubmission =
+    parsedTyped.isMcqSubmission || examMcqCount > 0 || maxAnsweredNum > 0;
+  if (isMcqSubmission) {
+    READING_BUCKET_IDS.forEach((bId) => {
+      if (!(options.typedAnswers?.[bId] || '').trim() || parsedTyped.mcqOnlySlotIds.has(bId)) {
+        mcqOnlySlotIds.add(bId);
+      }
+    });
+  }
 
   let totalQuestions = Math.max(examMcqCount, maxKeyNum, maxAnsweredNum);
   if (isMcqSubmission && totalQuestions === 0) {
