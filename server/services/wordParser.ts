@@ -742,7 +742,7 @@ async function parseExamsWithGeminiVisualPdf(params: {
     throw new DocSplitterAiError(classifyDocSplitterError(err));
   }
 
-  const hintSnippet = xmlHintText.trim().slice(0, 24_000);
+  const hintSnippet = xmlHintText.trim().slice(0, 48_000);
   const prompt = `Bạn là chuyên gia số hóa & trích xuất thông tin (KIE) đề thi Toán THCS (Việt Nam) từ tài liệu hình ảnh / PDF.
 
 NHIỆM VỤ:
@@ -755,8 +755,8 @@ QUY TẮC BẮT BUỘC:
    - Đọc cẩn thận cả các công thức chụp ảnh (MathType/OLE/scan), số mũ, chỉ số dưới, dấu căn, phân số, ký hiệu góc, đoạn thẳng, độ.
 2. Hình vẽ hình học, đồ thị, bảng số liệu:
    - KHÔNG bỏ qua hình vẽ và bảng! Chuyển bảng thành dạng hàng phân tách bằng dấu \`|\`.
-   - Với hình vẽ hình học / đồ thị / sơ đồ, mô tả đầy đủ thông số nhìn thấy trên hình (tên điểm, cạnh, góc, độ dài, tọa độ, nhãn...) trong ngoặc vuông dạng \`[Hình vẽ: ...]\` ngay sau câu hỏi tương ứng.
-   - Tuyệt đối KHÔNG để sót nhãn rỗng dạng \`[HÌNH ẢNH MINH HỌA #...]\`.
+   - Khi trong văn bản XML tham khảo có nhãn \`[HÌNH ẢNH MINH HỌA #N]\` tương ứng với câu hỏi/đáp án nào, BẮT BUỘC GIỮ NGUYÊN đúng nhãn \`[HÌNH ẢNH MINH HỌA #N]\` (đúng số \`#N\`) ở đúng vị trí đó để hệ thống tự động chèn ảnh gốc thật vào đúng chỗ.
+   - Với hình vẽ hình học / đồ thị / sơ đồ, mô tả thêm thông số nhìn thấy trên hình (tên điểm, cạnh, góc, độ dài, tọa độ, nhãn...) trong ngoặc vuông dạng \`[Hình vẽ: ...]\` ngay dưới nhãn ảnh (hoặc ngay sau câu hỏi nếu XML không có nhãn).
 3. Đủ 100% nội dung đề và đáp án:
    - Giữ nguyên tiếng Việt có dấu, đánh số câu hỏi (Phần I Trắc nghiệm đủ đáp án A, B, C, D; Phần II Tự luận đủ ý a, b, c...), điểm số từng câu.
    - Ghép đúng Hướng dẫn chấm / Đáp án (\`rubricText\`) vào đúng đề (\`fullText\`), KHÔNG lẫn đáp án vào \`fullText\`. Nếu đề không có đáp án, để \`rubricText = ""\`.

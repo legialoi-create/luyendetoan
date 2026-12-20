@@ -94,6 +94,7 @@ import {
   toProxiedDriveFileUrl,
   toProxiedDriveImageUrl,
   uploadExamVisualPdfDirect,
+  uploadImageToGoogleDrive,
   uploadStudentBatchesDirect,
 } from './googleDriveStorage.ts';
 
@@ -2837,6 +2838,167 @@ export async function importExamsDocxFirestore(formData: FormData): Promise<{
     throw new Error(
       parsed?.warnings?.[0] || 'Không trích xuất được đề nào từ tệp đã tải lên.'
     );
+  }
+
+  // Extract real embedded images from uploaded .docx and replace [HÌNH ẢNH MINH HỌA #N] markers
+  // in place so the exam structure remains unchanged while images appear at their exact positions.
+  if (isDocxFile && uploadedFile instanceof Blob) {
+    const IMAGE_PLACEHOLDER_RE = /\[HÌNH\s+ẢNH\s+MINH\s+HỌA\s*#\s*(\d+)\]/gi;
+    const referencedIndices = new Set<number>();
+    const collectRefs = (text: string | undefined) => {
+      if (!text) return;
+      IMAGE_PLACEHOLDER_RE.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = IMAGE_PLACEHOLDER_RE.exec(text)) !== null) {
+        const idx = Number(match[1]);
+        if (Number.isInteger(idx) && idx > 0) {
+          referencedIndices.add(idx);
+        }
+      }
+    };
+
+    for (const exam of parsed.exams) {
+      collectRefs(exam.fullText);
+      collectRefs(exam.readingPassage);
+      if (Array.isArray(exam.questions)) {
+        for (const q of exam.questions) {
+          collectRefs(q?.promptText);
+        }
+      }
+    }
+
+    if (referencedIndices.size > 0) {
+      try {
+        const { extractTextWithOmmlFromDocxBytes } = await import('./ommlCore.ts');
+        const docxBytes = new Uint8Array(await uploadedFile.arrayBuffer());
+        const ommlInfo = await extractTextWithOmmlFromDocxBytes(docxBytes);
+        const imageMap = new Map(
+          (ommlInfo.embeddedImages || []).map((img) => [img.index, img])
+        );
+
+        const uint8ToBase64 = (bytes: Uint8Array): string => {
+          const chunkSize = 0x8000;
+          let binary = '';
+          for (let i = 0; i < bytes.length; i += chunkSize) {
+            binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+          }
+          return btoa(binary);
+        };
+        const extFromMime = (mimeType: string): string => {
+          if (/jpeg|jpg/i.test(mimeType)) return 'jpg';
+          if (/webp/i.test(mimeType)) return 'webp';
+          if (/gif/i.test(mimeType)) return 'gif';
+          return 'png';
+        };
+
+        const driveConfig = loadLocalDriveConfig();
+        const canUploadDrive = isValidGoogleDriveWebhookUrl(driveConfig.webhookUrl);
+        const safeStem = uploadedFilename
+          .replace(/\.[^.]+$/, '')
+          .replace(/[^a-zA-Z0-9_-]+/g, '_')
+          .slice(0, 48) || `de_khoi_${gradeLevel}`;
+
+        const resolvedUrls = new Map<number, string>();
+        let failedCount = 0;
+        let driveUploadedCount = 0;
+        let inlineFallbackCount = 0;
+
+        for (const idx of Array.from(referencedIndices).sort((a, b) => a - b)) {
+          const img = imageMap.get(idx);
+          if (!img || !img.bytes || img.bytes.length === 0) {
+            failedCount++;
+            continue;
+          }
+          const mimeType = img.mimeType || 'image/png';
+          const base64Data = uint8ToBase64(img.bytes);
+          let resolvedUrl = '';
+
+          if (canUploadDrive && img.bytes.length <= 2.5 * 1024 * 1024) {
+            try {
+              const up = await uploadImageToGoogleDrive({
+                webhookUrl: driveConfig.webhookUrl,
+                base64Data,
+                mimeType,
+                fileName: `${safeStem}_fig_${idx}.${extFromMime(mimeType)}`,
+                className: `Khoi_${gradeLevel}`,
+                folder: '04_DeThi_HinhMinhHoa',
+              });
+              const proxied = toProxiedDriveImageUrl(
+                up.url || `https://lh3.googleusercontent.com/d/${up.fileId}`,
+                driveConfig.webhookUrl
+              );
+              if (proxied) {
+                resolvedUrl = proxied;
+                driveUploadedCount++;
+              }
+            } catch {
+              // Fall back to compact inline data URI below when possible
+            }
+          }
+
+          if (!resolvedUrl && img.bytes.length <= 30 * 1024) {
+            resolvedUrl = `data:${mimeType};base64,${base64Data}`;
+            inlineFallbackCount++;
+          }
+
+          if (resolvedUrl) {
+            resolvedUrls.set(idx, resolvedUrl);
+          } else {
+            failedCount++;
+          }
+        }
+
+        const replacePlaceholdersSafely = (text: string, maxLen: number): string => {
+          if (!text || resolvedUrls.size === 0) return text;
+          const next = text.replace(IMAGE_PLACEHOLDER_RE, (fullMatch, numStr: string) => {
+            const idx = Number(numStr);
+            const url = resolvedUrls.get(idx);
+            if (!url) return fullMatch;
+            return `![Hình minh họa ${idx}](${url})`;
+          });
+          // Never overflow Firestore field clampStr limits (would truncate base64 data URIs)
+          if (next.length <= maxLen) return next;
+          // Try replacing only non-data URLs so short Drive proxy links still work
+          return text.replace(IMAGE_PLACEHOLDER_RE, (fullMatch, numStr: string) => {
+            const idx = Number(numStr);
+            const url = resolvedUrls.get(idx);
+            if (!url || url.startsWith('data:')) return fullMatch;
+            return `![Hình minh họa ${idx}](${url})`;
+          });
+        };
+
+        if (resolvedUrls.size > 0) {
+          for (const exam of parsed.exams) {
+            exam.fullText = replacePlaceholdersSafely(exam.fullText || '', 48500);
+            exam.readingPassage = replacePlaceholdersSafely(exam.readingPassage || '', 33500);
+            if (Array.isArray(exam.questions)) {
+              for (const q of exam.questions) {
+                if (q && typeof q.promptText === 'string') {
+                  q.promptText = replacePlaceholdersSafely(q.promptText, 7800);
+                }
+              }
+            }
+          }
+        }
+
+        if (driveUploadedCount > 0 || inlineFallbackCount > 0) {
+          warningsExtra.push(
+            `Đã chèn ${driveUploadedCount + inlineFallbackCount} hình ảnh minh họa thật từ tệp Word đúng vị trí` +
+              (driveUploadedCount > 0 ? ` (${driveUploadedCount} ảnh lưu Google Drive)` : '') +
+              '.'
+          );
+        }
+        if (failedCount > 0) {
+          warningsExtra.push(
+            `Có ${failedCount} hình minh họa chưa thể tải/nhúng trực tiếp (${canUploadDrive ? 'ảnh quá lớn hoặc lỗi mạng Google Drive' : 'chưa cấu hình Google Drive cho ảnh lớn > 30 KB'}).`
+          );
+        }
+      } catch (imgErr) {
+        warningsExtra.push(
+          `Chưa trích xuất được hình ảnh minh họa từ tệp Word (${imgErr instanceof Error ? imgErr.message : 'lỗi không xác định'}).`
+        );
+      }
+    }
   }
 
   // Save each exam + its isolated teacher-only rubric atomically in Firestore (chunked <= 200 exams per batch)

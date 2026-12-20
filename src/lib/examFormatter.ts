@@ -85,8 +85,11 @@ export function formatReadableExamTitle(rawTitle: string): string {
 /**
  * Masks $...$ and $$...$$ spans so we never misidentify "A." or "**" or "|" inside math formulas.
  */
+const EXAM_MEDIA_OR_MATH_RE_SRC =
+  '(?:!?\\[[^\\]]*\\]\\(\\s*(?:\\/api\\/storage\\/gdrive-image\\?[^\\s)]+|https?:\\/\\/[^\\s)]+|data:image\\/[^\\s)]+)\\s*\\)|<img\\b[^>]*>|\\/api\\/storage\\/gdrive-image\\?[^\\s)<>"\']+|https?:\\/\\/lh3\\.googleusercontent\\.com\\/d\\/[^\\s)<>"\']+|\\$\\$[\\s\\S]*?\\$\\$|\\$(?:\\\\.|[^$\\n])+\\$)';
+
 function maskLatexForOptionSearch(text: string): string {
-  return text.replace(/\$\$[\s\S]*?\$\$|\$(?:\\.|[^$\n])+\$/g, (m) => '#'.repeat(m.length));
+  return text.replace(new RegExp(EXAM_MEDIA_OR_MATH_RE_SRC, 'gi'), (m) => '#'.repeat(m.length));
 }
 
 /**
@@ -94,7 +97,7 @@ function maskLatexForOptionSearch(text: string): string {
  */
 export function cleanProseOutsideMath(input: string): string {
   if (!input) return '';
-  const segmentRegex = /(\$\$[\s\S]*?\$\$|\$(?:\\.|[^$\n])+\$)/g;
+  const segmentRegex = new RegExp(`(${EXAM_MEDIA_OR_MATH_RE_SRC})`, 'gi');
   const parts = input.split(segmentRegex);
   return parts
     .map((part, idx) => {

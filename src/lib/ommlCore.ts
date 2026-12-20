@@ -730,16 +730,17 @@ interface ExtractNodeContext {
 
 function extractTextBoxNodesToLines(
   txbxNode: OrderedXmlNode,
-  ctx: ParagraphRenderContext
+  ctx: ParagraphRenderContext,
+  extraCtx?: ExtractNodeContext
 ): string[] {
   const out: string[] = [];
   for (const child of getChildren(txbxNode, 'w:txbxContent')) {
     const tag = getNodeTag(child);
     if (tag === 'w:p') {
-      const l = extractParagraphLine(child, ctx).trim();
+      const l = extractParagraphLine(child, ctx, extraCtx).trim();
       if (l) out.push(l);
     } else if (tag === 'w:tbl') {
-      out.push(...extractTableLines(child, ctx));
+      out.push(...extractTableLines(child, ctx, extraCtx));
     }
   }
   return out;
@@ -782,7 +783,7 @@ function extractTextFromWRun(
         const txbxNodes: OrderedXmlNode[] = [];
         collectEmbeddedRelIdsAndTextboxes(child, relIds, txbxNodes);
         for (const tb of txbxNodes) {
-          const tbLines = extractTextBoxNodesToLines(tb, extraCtx.paragraphCtx);
+          const tbLines = extractTextBoxNodesToLines(tb, extraCtx.paragraphCtx, extraCtx);
           if (tbLines.length > 0) {
             text += `\n${tbLines.join('\n')}\n`;
           }
@@ -792,17 +793,23 @@ function extractTextFromWRun(
           if (!targetPath) continue;
           const mime = inferImageMimeFromPath(targetPath);
           if (mime) {
-            extraCtx.onInlineImagePlaceholder(`__DOCX_IMG_REL__:${rId}__`);
+            const marker = `__DOCX_IMG_REL__:${rId}__`;
+            text += ` ${marker} `;
+            extraCtx.onInlineImagePlaceholder(marker);
           }
         }
       }
     } else if (tag === 'mc:AlternateContent') {
       const altChildren = getChildren(child, 'mc:AlternateContent');
-      const choice = findFirstChild(altChildren, 'mc:Choice') || findFirstChild(altChildren, 'mc:Fallback');
-      if (choice) {
-        const subText = extractTextFromNodes(getChildren(choice, getNodeTag(choice)!), extraCtx);
-        text += subText;
+      const choice = findFirstChild(altChildren, 'mc:Choice');
+      const fallback = findFirstChild(altChildren, 'mc:Fallback');
+      let subText = choice
+        ? extractTextFromNodes(getChildren(choice, 'mc:Choice'), extraCtx)
+        : '';
+      if (!subText.trim() && fallback) {
+        subText = extractTextFromNodes(getChildren(fallback, 'mc:Fallback'), extraCtx);
       }
+      text += subText;
     }
   }
 
@@ -862,10 +869,15 @@ function extractTextFromNodes(nodes: OrderedXmlNode[], extraCtx?: ExtractNodeCon
       out += extractTextFromNodes(getChildren(node, tag), extraCtx);
     } else if (tag === 'mc:AlternateContent') {
       const altChildren = getChildren(node, 'mc:AlternateContent');
-      const choice = findFirstChild(altChildren, 'mc:Choice') || findFirstChild(altChildren, 'mc:Fallback');
-      if (choice) {
-        out += extractTextFromNodes(getChildren(choice, getNodeTag(choice)!), extraCtx);
+      const choice = findFirstChild(altChildren, 'mc:Choice');
+      const fallback = findFirstChild(altChildren, 'mc:Fallback');
+      let subText = choice
+        ? extractTextFromNodes(getChildren(choice, 'mc:Choice'), extraCtx)
+        : '';
+      if (!subText.trim() && fallback) {
+        subText = extractTextFromNodes(getChildren(fallback, 'mc:Fallback'), extraCtx);
       }
+      out += subText;
     }
   }
   return out;
@@ -1101,11 +1113,17 @@ export async function extractTextWithOmmlFromDocxBytes(
 
   // Materialize embedded raster images in document appearance order
   const relToIndex = new Map<string, number>();
+  const pathToIndex = new Map<string, number>();
   for (const marker of inlineRelOrder) {
     const rId = marker.replace(/^__DOCX_IMG_REL__:|__$/g, '');
     if (relToIndex.has(rId)) continue;
     const targetPath = relMap.get(rId);
-    if (!targetPath || seenImagePaths.has(targetPath)) continue;
+    if (!targetPath) continue;
+    const existingIdx = pathToIndex.get(targetPath);
+    if (existingIdx !== undefined) {
+      relToIndex.set(rId, existingIdx);
+      continue;
+    }
     const mimeType = inferImageMimeFromPath(targetPath);
     if (!mimeType) continue;
     const zipEntry = zip.file(targetPath);
@@ -1116,6 +1134,7 @@ export async function extractTextWithOmmlFromDocxBytes(
         seenImagePaths.add(targetPath);
         const idx = embeddedImages.length + 1;
         relToIndex.set(rId, idx);
+        pathToIndex.set(targetPath, idx);
         embeddedImages.push({
           index: idx,
           rId,
@@ -1140,6 +1159,7 @@ export async function extractTextWithOmmlFromDocxBytes(
       if (imgBytes.length > 0) {
         seenImagePaths.add(entry.name);
         const idx = embeddedImages.length + 1;
+        pathToIndex.set(entry.name, idx);
         embeddedImages.push({
           index: idx,
           rId: `media_${idx}`,
@@ -1157,10 +1177,17 @@ export async function extractTextWithOmmlFromDocxBytes(
   const normalized: string[] = [];
   let emptyRun = 0;
   for (const rawLine of lines) {
-    const line = rawLine.replace(/__DOCX_IMG_REL__:([^_]+)__/g, (_, rId: string) => {
-      const imgIdx = relToIndex.get(rId);
-      return imgIdx ? `\n[HÌNH ẢNH MINH HỌA #${imgIdx}]\n` : '';
-    });
+    const hasTablePipe = rawLine.includes('|');
+    const line = rawLine
+      .replace(/__DOCX_IMG_REL__:(.+?)__/g, (_, rId: string) => {
+        const imgIdx = relToIndex.get(rId);
+        if (!imgIdx) return '';
+        return hasTablePipe
+          ? ` [HÌNH ẢNH MINH HỌA #${imgIdx}] `
+          : `\n[HÌNH ẢNH MINH HỌA #${imgIdx}]\n`;
+      })
+      .replace(/[ \t]{2,}/g, ' ')
+      .trim();
     if (line.trim() === '') {
       emptyRun += 1;
       if (emptyRun <= 1 && normalized.length > 0) {
