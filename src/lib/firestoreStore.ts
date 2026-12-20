@@ -4521,9 +4521,9 @@ export async function regradeSubmissionAdminFirestore(
       progressMessage: 'AI vẫn đang nghẽn tạm thời.',
       aiResult: null,
       aiScores: { reading: null, paragraph: null, essay: null, total: null },
-      errorMessage: 'AI gemini-4-hydrogen vẫn đang nghẽn tạm thời. Hệ thống đã dời lịch tự chấm lại thêm 60 phút.',
+      errorMessage: 'AI miễn phí mới nhất vẫn đang nghẽn tạm thời. Hệ thống đã dời lịch tự chấm lại thêm 60 phút.',
       queuedForRetry: true,
-      retryReason: 'AI gemini-4-hydrogen vẫn đang nghẽn tạm thời. Hệ thống đã dời lịch tự chấm lại thêm 60 phút.',
+      retryReason: 'AI miễn phí mới nhất vẫn đang nghẽn tạm thời. Hệ thống đã dời lịch tự chấm lại thêm 60 phút.',
     };
   }
 
@@ -4586,7 +4586,7 @@ export async function regradeSubmissionAdminFirestore(
     submissionId,
     status: aiOutcome.status,
     progressStep: 5,
-    progressMessage: clampStr(aiOutcome.progressMessage || 'Đã chấm lại bằng AI gemini-4-hydrogen.', 300),
+    progressMessage: clampStr(aiOutcome.progressMessage || 'Đã chấm lại bằng AI miễn phí mới nhất.', 300),
     ocrResult: aiOutcome.ocrResult ?? sub.ocrResult ?? null,
     aiResult: aiOutcome.aiResult ?? null,
     aiScores: sanitizeScoreSummary(aiOutcome.aiScores),
@@ -4607,7 +4607,7 @@ export async function regradeSubmissionAdminFirestore(
       await updateDoc(subRef, {
         status: aiOutcome.status,
         progressStep: 5,
-        progressMessage: clampStr(aiOutcome.progressMessage || 'Đã chấm lại bằng AI gemini-4-hydrogen.', 300),
+        progressMessage: clampStr(aiOutcome.progressMessage || 'Đã chấm lại bằng AI miễn phí mới nhất.', 300),
         ocrResult: aiOutcome.ocrResult ?? sub.ocrResult ?? null,
         aiResult: aiOutcome.aiResult ?? null,
         aiScores: sanitizeScoreSummary(aiOutcome.aiScores),

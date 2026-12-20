@@ -19,7 +19,10 @@ import {
   normalizePlainMathOutsideDelimiters,
 } from './ommlToLatex.js';
 
-const GEMINI_MODEL = 'gemini-4-hydrogen';
+import {
+  getActiveFreeModelLabel,
+  runWithFreeGeminiModel,
+} from './geminiModelResolver.js';
 
 // Verbatim System Prompt for Math THCS Grading
 const NGU_VAN_7_AI_GRADING_SYSTEM_PROMPT = `BẠN LÀ GIÁO VIÊN TOÁN THCS TẬN TÂM, CÔNG TÂM – KỸ NĂNG: TOAN_THCS_AI_GRADING_SKILL
@@ -290,14 +293,15 @@ NHIỆM VỤ:
 Trả về JSON đúng lược đồ yêu cầu.`,
   });
 
-  const response = await callWithRetry(() =>
-    ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: { parts },
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
+  const { result: response } = await callWithRetry(() =>
+    runWithFreeGeminiModel(ai, (model) =>
+      ai.models.generateContent({
+        model,
+        contents: { parts },
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
           type: Type.OBJECT,
           properties: {
             reading_1: { type: Type.STRING },
@@ -324,7 +328,7 @@ Trả về JSON đúng lược đồ yêu cầu.`,
           ],
         },
       },
-    })
+    }))
   );
 
   const parsed = JSON.parse((response.text || '').trim()) as Record<QuestionId, string> & {
@@ -454,14 +458,15 @@ Trả về JSON theo đúng lược đồ:
 - needsTeacherImageCheck: true nếu có chữ/số bị mờ/nhiều [KHÔNG ĐỌC RÕ] có thể ảnh hưởng đến kết quả bài làm; ngược lại false.`,
   });
 
-  const response = await callWithRetry(() =>
-    ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: { parts },
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
+  const { result: response } = await callWithRetry(() =>
+    runWithFreeGeminiModel(ai, (model) =>
+      ai.models.generateContent({
+        model,
+        contents: { parts },
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
           type: Type.OBJECT,
           properties: {
             perPageTexts: {
@@ -478,7 +483,7 @@ Trả về JSON theo đúng lược đồ:
           required: ['perPageTexts', 'combinedText', 'uncertainSegments', 'needsTeacherImageCheck'],
         },
       },
-    })
+    }))
   );
 
   const rawJson = (response.text || '').trim();
@@ -989,17 +994,19 @@ YÊU CẦU ĐẦU RA JSON:
           ? baseGradingPrompt
           : `${baseGradingPrompt}\n\nLƯU Ý SỬA LỖI CẤU TRÚC JSON LẦN TRƯỚC: ${lastValidationReason}. Hãy trả về đầy đủ đúng 6 questionId bắt buộc.`;
 
-      const gradeRes = await callWithRetry(() =>
-        ai.models.generateContent({
-          model: GEMINI_MODEL,
-          contents: promptToSend,
-          config: {
-            systemInstruction: NGU_VAN_7_AI_GRADING_SYSTEM_PROMPT,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: 'application/json',
-            responseSchema: gradingResponseSchema,
-          },
-        })
+      const { result: gradeRes } = await callWithRetry(() =>
+        runWithFreeGeminiModel(ai, (model) =>
+          ai.models.generateContent({
+            model,
+            contents: promptToSend,
+            config: {
+              systemInstruction: NGU_VAN_7_AI_GRADING_SYSTEM_PROMPT,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: 'application/json',
+              responseSchema: gradingResponseSchema,
+            },
+          })
+        )
       );
 
       updateSubmissionProgress(
@@ -1168,7 +1175,7 @@ function classifyAiCongestionError(err: unknown): { isTransient: boolean; isAuth
     return {
       isTransient: true,
       isAuthOrKeyError: false,
-      friendlyReason: `AI gemini-4-hydrogen đang quá tải tạm thời (503${detail ? `: ${detail}` : ''}). Bài đã lưu an toàn, hẹn tự động chấm lại sau 60 phút.`,
+      friendlyReason: `AI miễn phí (${getActiveFreeModelLabel()}) đang quá tải tạm thời (503${detail ? `: ${detail}` : ''}). Bài đã lưu an toàn, hẹn tự động chấm lại sau 60 phút.`,
     };
   }
   if (/429|RESOURCE_EXHAUSTED|quota|rate.?limit|too many requests/i.test(raw)) {
@@ -1223,7 +1230,7 @@ function compactPromptText(text: string): string {
 
 /**
  * 100% Stateless single-pass multimodal OCR + AI Grading pipeline for Firebase Firestore + Vercel Serverless.
- * Always uses GEMINI_MODEL ('gemini-4-hydrogen') with ThinkingLevel.LOW to minimize token burn & latency
+ * Auto-selects the latest available FREE-tier Gemini model (gemini-helium first) with ThinkingLevel.LOW to minimize token burn & latency
  * while preserving full rubric-guided grading accuracy, with server-side multi-key rotation on 429/503.
  */
 export async function gradeSubmissionStateless(
@@ -1448,7 +1455,7 @@ YÊU CẦU:
   const runWithDeadline = <T,>(promise: Promise<T>, timeoutMs: number): Promise<T> =>
     new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
-        reject(new Error('GEMINI_TIMEOUT: AI gemini-4-hydrogen phản hồi quá thời gian cho phép.'));
+        reject(new Error(`GEMINI_TIMEOUT: AI miễn phí (${getActiveFreeModelLabel()}) phản hồi quá thời gian cho phép.`));
       }, Math.max(5000, timeoutMs));
       promise.then(
         (val) => {
@@ -1490,19 +1497,25 @@ YÊU CẦU:
       const aiClient = createAiClientForKey(orderedKeys[kIdx]);
       try {
         const callTimeoutMs = Math.min(36000, Math.max(10000, iterRemainingMs));
-        gradeRes = await runWithDeadline(
-          aiClient.models.generateContent({
-            model: GEMINI_MODEL,
-            contents: contentsPayload,
-            config: {
-              systemInstruction: NGU_VAN_7_AI_GRADING_SYSTEM_PROMPT,
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-              responseMimeType: 'application/json',
-              responseSchema: singlePassResponseSchema,
-            },
-          }),
+        const wrapped = await runWithDeadline(
+          runWithFreeGeminiModel(
+            aiClient,
+            (model) =>
+              aiClient.models.generateContent({
+                model,
+                contents: contentsPayload,
+                config: {
+                  systemInstruction: NGU_VAN_7_AI_GRADING_SYSTEM_PROMPT,
+                  thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                  responseMimeType: 'application/json',
+                  responseSchema: singlePassResponseSchema,
+                },
+              }),
+            { maxCandidates: 2 }
+          ),
           callTimeoutMs
         );
+        gradeRes = wrapped.result;
         lastClassifiedError = null;
         break;
       } catch (err) {
@@ -1520,7 +1533,7 @@ YÊU CẦU:
       const classified = lastClassifiedError ?? {
         isTransient: true,
         isAuthOrKeyError: false,
-        friendlyReason: 'AI gemini-4-hydrogen tạm thời chưa phản hồi. Bài đã lưu an toàn, hẹn tự động chấm lại sau 60 phút.',
+        friendlyReason: `AI miễn phí (${getActiveFreeModelLabel()}) tạm thời chưa phản hồi. Bài đã lưu an toàn, hẹn tự động chấm lại sau 60 phút.`,
       };
       if (!classified.isTransient) {
         throw new Error(classified.friendlyReason);

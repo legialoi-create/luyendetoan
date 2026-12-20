@@ -13,7 +13,10 @@ import {
   splitExamsFromLinesDeterministic,
 } from '../../src/lib/docxClientParser.js';
 
-const GEMINI_DOC_MODEL = 'gemini-4-hydrogen';
+import {
+  getActiveFreeModelLabel,
+  runWithFreeGeminiModel,
+} from './geminiModelResolver.js';
 
 export interface AiQuotaCooldownInfo {
   quotaExhausted: boolean;
@@ -297,7 +300,7 @@ export function classifyDocSplitterError(err: unknown): AiQuotaCooldownInfo {
       retryAtIso: new Date(retryAtMs).toISOString(),
       retryAtDisplay,
       retryAfterText,
-      reason: `AI gemini-4-hydrogen đang quá tải tạm thời (503). Có thể dùng AI tách đề lại sau ${retryAfterText} (vào lúc ${retryAtDisplay}).`,
+      reason: `AI miễn phí (${getActiveFreeModelLabel()}) đang quá tải tạm thời (503). Có thể dùng AI tách đề lại sau ${retryAfterText} (vào lúc ${retryAtDisplay}).`,
     };
   }
 
@@ -406,11 +409,12 @@ ${numberedDoc}`;
   for (const key of apiKeys) {
     const ai = createAiClientForKey(key);
     try {
-      const interaction = await ai.interactions.create({
-        model: GEMINI_DOC_MODEL,
-        input: prompt,
-        store: false,
-        generation_config: { thinking_level: 'low' },
+      const { result: interaction } = await runWithFreeGeminiModel(ai, (model) =>
+        ai.interactions.create({
+          model,
+          input: prompt,
+          store: false,
+          generation_config: { thinking_level: 'low' },
         response_format: {
           type: 'text',
           mime_type: 'application/json',
@@ -460,7 +464,8 @@ ${numberedDoc}`;
             required: ['declaredExamCountInTitle', 'summary', 'warnings', 'exams'],
           },
         },
-      });
+        })
+      );
       rawOutputText = (interaction.output_text || '').trim();
       lastDocErr = undefined;
       break;
@@ -792,11 +797,12 @@ QUY TẮC BẮT BUỘC:
   for (const key of apiKeys) {
     const ai = createAiClientForKey(key);
     try {
-      const interaction = await ai.interactions.create({
-        model: GEMINI_DOC_MODEL,
-        input: inputBlocks,
-        store: false,
-        generation_config: { thinking_level: thinkingLevel },
+      const { result: interaction } = await runWithFreeGeminiModel(ai, (model) =>
+        ai.interactions.create({
+          model,
+          input: inputBlocks,
+          store: false,
+          generation_config: { thinking_level: thinkingLevel },
         response_format: {
           type: 'text',
           mime_type: 'application/json',
@@ -830,7 +836,8 @@ QUY TẮC BẮT BUỘC:
             required: ['declaredExamCountInTitle', 'summary', 'warnings', 'exams'],
           },
         },
-      });
+        })
+      );
       rawOutputText = (interaction.output_text || '').trim();
       lastDocErr = undefined;
       break;
