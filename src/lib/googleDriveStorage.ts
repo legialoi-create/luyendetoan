@@ -1320,3 +1320,171 @@ export async function pushTeacherMirrorToServer(
     return { ok: false };
   }
 }
+
+export interface ExamVisualMeta {
+  examId: string;
+  gradeLevel: number;
+  pdfFileId: string | null;
+  pdfUrl: string | null;
+  pageCount: number;
+  sourceFilename: string;
+  hasLaTeX: boolean;
+  extractionMode?: 'xml' | 'xml_plus_visual_pdf' | 'visual_pdf';
+  updatedAt: string;
+}
+
+const EXAM_VISUAL_DRIVE_FOLDER = '04_DeThi_AnhPDF';
+
+async function blobToBase64Local(blob: Blob): Promise<string> {
+  return await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = String(reader.result || '');
+      const comma = res.indexOf(',');
+      resolve(comma >= 0 ? res.slice(comma + 1) : res);
+    };
+    reader.onerror = () => reject(new Error('Không thể đọc dữ liệu PDF đề thi.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function uploadExamVisualPdfDirect(
+  blob: Blob,
+  fileName: string
+): Promise<{ fileId: string; url: string }> {
+  const base64Data = await blobToBase64Local(blob);
+  const safeName = (fileName || 'de-thi-anh.pdf').trim() || 'de-thi-anh.pdf';
+  const cfg = loadLocalDriveConfig();
+
+  try {
+    const res = await postAppsScriptDirect<{
+      ok?: boolean;
+      fileId?: string;
+      url?: string;
+      error?: string;
+    }>(
+      {
+        base64Data,
+        mimeType: 'application/pdf',
+        fileName: safeName,
+        folder: EXAM_VISUAL_DRIVE_FOLDER,
+      },
+      { timeoutMs: 60000 }
+    );
+    if (!res.fileId) {
+      throw new Error(res.error || 'Google Drive không trả về mã tệp PDF đề thi.');
+    }
+    return {
+      fileId: res.fileId,
+      url: res.url || `https://drive.google.com/file/d/${res.fileId}/view`,
+    };
+  } catch (directErr) {
+    // Fallback via server proxy only if payload fits within server JSON limit (~2.5MB raw)
+    if (base64Data.length <= 3_400_000 && isValidGoogleDriveWebhookUrl(cfg.webhookUrl)) {
+      return await uploadImageToGoogleDrive({
+        webhookUrl: cfg.webhookUrl,
+        base64Data,
+        mimeType: 'application/pdf',
+        fileName: safeName,
+        className: 'DeThi',
+        folder: EXAM_VISUAL_DRIVE_FOLDER,
+      });
+    }
+    throw directErr;
+  }
+}
+
+export async function saveExamVisualMetaOnServer(
+  idToken: string | null,
+  meta: ExamVisualMeta
+): Promise<{ ok: boolean; syncedToDrive?: boolean }> {
+  if (!idToken || !meta.examId) return { ok: false };
+  try {
+    const cfg = loadLocalDriveConfig();
+    const res = await fetch('/api/storage/exam-visual', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        webhookUrl: cfg.webhookUrl,
+        ...meta,
+      }),
+    });
+    if (!res.ok) return { ok: false };
+    return (await res.json()) as { ok: boolean; syncedToDrive?: boolean };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function fetchExamVisualMetaFromServer(
+  idToken: string | null,
+  examId: string
+): Promise<ExamVisualMeta | null> {
+  if (!idToken || !examId) return null;
+  try {
+    const cfg = loadLocalDriveConfig();
+    const qs = new URLSearchParams({ examId });
+    if (isValidGoogleDriveWebhookUrl(cfg.webhookUrl)) {
+      qs.set('webhook', cfg.webhookUrl);
+    }
+    const res = await fetch(`/api/storage/exam-visual?${qs.toString()}`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { available?: boolean; meta?: ExamVisualMeta };
+    return data.available && data.meta ? data.meta : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function listExamVisualMetasFromServer(
+  idToken: string | null
+): Promise<ExamVisualMeta[]> {
+  if (!idToken) return [];
+  try {
+    const cfg = loadLocalDriveConfig();
+    const qs = new URLSearchParams({ list: '1' });
+    if (isValidGoogleDriveWebhookUrl(cfg.webhookUrl)) {
+      qs.set('webhook', cfg.webhookUrl);
+    }
+    const res = await fetch(`/api/storage/exam-visual?${qs.toString()}`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      items?: ExamVisualMeta[];
+      metas?: ExamVisualMeta[];
+    };
+    if (Array.isArray(data.items)) return data.items;
+    return Array.isArray(data.metas) ? data.metas : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function deleteExamVisualMetaOnServer(
+  idToken: string | null,
+  examId: string
+): Promise<boolean> {
+  if (!idToken || !examId) return false;
+  try {
+    const cfg = loadLocalDriveConfig();
+    const qs = isValidGoogleDriveWebhookUrl(cfg.webhookUrl)
+      ? `?webhook=${encodeURIComponent(cfg.webhookUrl)}`
+      : '';
+    const res = await fetch(`/api/storage/exam-visual/${encodeURIComponent(examId)}${qs}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+

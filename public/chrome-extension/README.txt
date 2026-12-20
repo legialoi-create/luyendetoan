@@ -1,4 +1,4 @@
-HƯỚNG DẪN CÀI ĐẶT TIỆN ÍCH CHROME: toan_gemini_skill_extension (v3.1.0)
+HƯỚNG DẪN CÀI ĐẶT TIỆN ÍCH CHROME: toan_gemini_skill_extension (v3.2.0)
 =========================================================================
 
 1. CHUẨN BỊ & XÓA BẢN CŨ
@@ -30,7 +30,7 @@ HƯỚNG DẪN CÀI ĐẶT TIỆN ÍCH CHROME: toan_gemini_skill_extension (v3.1
      đã có sẵn Gem/Skill @cham-toan-thcs trên tài khoản Gemini đó).
    - Quay lại tab ứng dụng web chấm bài Toán THCS và bấm phím F5 tải lại trang.
    - Mở mục Cấu hình Skill -> Kiểm tra dòng trạng thái hiển thị
-     "Đã phát hiện tiện ích (v3.1.0)".
+     "Đã phát hiện tiện ích (v3.2.0)".
    - Khi mở bài làm của học sinh, chỉ cần bấm duy nhất 1 nút "Chấm bằng AI":
      tiện ích sẽ tự mở phiên chat mới trên Gemini, đính kèm PDF trọn bộ
      (Đề + Hướng dẫn chấm + Kết quả trắc nghiệm + Ảnh tự luận theo câu),

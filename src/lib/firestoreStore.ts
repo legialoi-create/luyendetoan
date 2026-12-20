@@ -51,11 +51,18 @@ import {
 import { auth, db, handleFirestoreError, OperationType } from './firebase.ts';
 import { parseExamsFromDocxClient } from './docxClientParser.ts';
 import {
+  prepareExamVisualDocument,
+  type ExamDocumentVisualBuildResult,
+} from './examDocumentVisualBuilder.ts';
+import {
   blobToBase64Strict,
   compressImageForBatchUpload,
   computeSha256Hex,
+  deleteExamVisualPdf,
   deleteOutboxUpload,
+  listExamVisualPdfs,
   listOutboxUploads,
+  saveExamVisualPdf,
   saveOutboxUpload,
 } from './draftDb.ts';
 import { extractIntegrityAlert } from './geminiManualBridge.ts';
@@ -65,16 +72,20 @@ import {
   DEFAULT_GOOGLE_DRIVE_WEBHOOK_URL,
   type BatchUploadInputFile,
   type DriveStorageConfig,
+  type ExamVisualMeta,
   checkAppsScriptHealth,
   deleteDriveFilesViaWebhook,
   deleteDriveSubmissionFromServer,
+  deleteExamVisualMetaOnServer,
   extractGoogleDriveFileId,
   fetchDriveSubmissionById,
+  fetchExamVisualMetaFromServer,
   fetchPublicCatalogSnapshotFromServer,
   getCatalogSnapshotDirect,
   isLegacyGoogleDriveWebhookUrl,
   isValidGoogleDriveWebhookUrl,
   listDriveSubmissionsFromServer,
+  listExamVisualMetasFromServer,
   listPendingFirestoreSyncDirect,
   loadLocalDriveConfig,
   markSyncedFirestoreDirect,
@@ -82,10 +93,12 @@ import {
   normalizeGoogleDriveWebhookUrl,
   pushPublicCatalogSnapshotToServer,
   saveCatalogSnapshotDirect,
+  saveExamVisualMetaOnServer,
   saveLocalDriveConfig,
   saveSubmissionMetaDirect,
   toProxiedDriveFileUrl,
   toProxiedDriveImageUrl,
+  uploadExamVisualPdfDirect,
   uploadStudentBatchesDirect,
 } from './googleDriveStorage.ts';
 
@@ -791,6 +804,8 @@ function mapSubmissionDetail(
     teacherPrivateNote?: string;
     rubricText?: string;
     examFullText?: string;
+    examVisualPdfUrl?: string | null;
+    examVisualPdfPageCount?: number | null;
     hydratedImages?: SubmissionImageMeta[];
     packagedPdfUrl?: string | null;
     pendingFirestoreSync?: boolean;
@@ -860,6 +875,8 @@ function mapSubmissionDetail(
     pendingFirestoreSync: options?.pendingFirestoreSync ?? Boolean(d.pendingFirestoreSync),
     rubricText: options?.rubricText,
     examFullText: options?.examFullText,
+    examVisualPdfUrl: options?.examVisualPdfUrl ?? null,
+    examVisualPdfPageCount: options?.examVisualPdfPageCount ?? null,
   };
 }
 
@@ -2062,31 +2079,56 @@ async function fetchAllAdminClasses(): Promise<ClassInfo[]> {
 async function fetchAllAdminExams(): Promise<TeacherExam[]> {
   let examDocs: FirestoreExamDoc[] = [];
   let rubricMap = new Map<string, FirestoreRubricDoc>();
+  const visualMetaMap = new Map<string, ExamVisualMeta>();
+  const localVisualMap = new Map<string, { pageCount: number }>();
 
   try {
-    const [examSnap, rubricSnap] = await Promise.all([
+    const idToken = await getCurrentTeacherIdToken();
+    const [examSnap, rubricSnap, serverVisuals, localVisuals] = await Promise.all([
       getDocs(query(collection(db, 'exams'), limit(200))),
       getDocs(query(collection(db, 'examRubrics'), limit(200))),
+      listExamVisualMetasFromServer(idToken).catch(() => [] as ExamVisualMeta[]),
+      listExamVisualPdfs().catch(() => []),
     ]);
     examDocs = examSnap.docs.map((s) => s.data() as FirestoreExamDoc);
     for (const r of rubricSnap.docs) {
       const data = r.data() as FirestoreRubricDoc;
       rubricMap.set(data.examId || r.id, data);
     }
+    for (const vm of serverVisuals) {
+      if (vm?.examId) visualMetaMap.set(vm.examId, vm);
+    }
+    for (const lv of localVisuals) {
+      if (lv?.examId) localVisualMap.set(lv.examId, { pageCount: lv.pageCount });
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, 'exams');
   }
+
+  const webhookUrl = loadLocalDriveConfig().webhookUrl;
 
   return examDocs
     .sort((a, b) => a.gradeLevel - b.gradeLevel || a.examNumber - b.examNumber)
     .map((e) => {
       const rub = rubricMap.get(e.id);
+      const vm = visualMetaMap.get(e.id);
+      const lv = localVisualMap.get(e.id);
+      const rawUrl = vm?.pdfUrl || null;
+      const proxiedUrl =
+        rawUrl && extractGoogleDriveFileId(rawUrl)
+          ? toProxiedDriveFileUrl(rawUrl, webhookUrl)
+          : rawUrl;
       return {
         ...mapPublicExamDoc(e),
         rubricText: rub?.rubricText || '',
         skillPrompt: rub?.skillPrompt || '',
         sourceFilename: e.sourceFilename || '',
         updatedAt: timestampToIso(e.updatedAt),
+        hasVisualPdf: Boolean(vm || lv),
+        visualPdfPageCount: vm?.pageCount || lv?.pageCount || undefined,
+        visualPdfUrl: proxiedUrl,
+        visualPdfFileId: vm?.pdfFileId ?? null,
+        extractionMode: vm?.extractionMode,
       };
     });
 }
@@ -2666,6 +2708,7 @@ type ParsedExamsApiPayload = {
   warnings: string[];
   wordFilename: string;
   analysisMode?: 'ai' | 'fallback';
+  extractionMode?: 'xml' | 'xml_plus_visual_pdf' | 'visual_pdf';
   aiSummary?: string;
 };
 
@@ -2674,6 +2717,9 @@ export async function importExamsDocxFirestore(formData: FormData): Promise<{
   extractedCount: number;
   rubricsCount: number;
   analysisMode: 'ai' | 'fallback';
+  extractionMode?: 'xml' | 'xml_plus_visual_pdf' | 'visual_pdf';
+  visualPdfPageCount?: number;
+  visualPdfSaved?: boolean;
   aiSummary: string;
   warnings: string[];
 }> {
@@ -2685,6 +2731,23 @@ export async function importExamsDocxFirestore(formData: FormData): Promise<{
       : 'de-toan.docx';
   const isDocxFile = /\.docx$/i.test(uploadedFilename);
   const isPdfFile = /\.pdf$/i.test(uploadedFilename);
+  const warningsExtra: string[] = [];
+
+  // Build dual-format visual Image-PDF of the exam + answer key in browser before sending to server AI
+  let visualDoc: ExamDocumentVisualBuildResult | null = null;
+  if (uploadedFile instanceof File && (isDocxFile || isPdfFile)) {
+    try {
+      visualDoc = await prepareExamVisualDocument(uploadedFile);
+      if (visualDoc.visualPdfBlob && visualDoc.visualPdfBlob.size <= 19 * 1024 * 1024) {
+        formData.append('visualPdf', visualDoc.visualPdfBlob, visualDoc.visualPdfFileName);
+      }
+      formData.append('needsDeepPdfRead', String(visualDoc.needsDeepPdfRead));
+    } catch (visErr) {
+      warningsExtra.push(
+        `Chưa dựng được bản ảnh PDF đề thi cục bộ (${visErr instanceof Error ? visErr.message : 'lỗi trình duyệt'}); hệ thống vẫn tiếp tục trích xuất LaTeX.`
+      );
+    }
+  }
 
   let parsed: ParsedExamsApiPayload;
   try {
@@ -2802,10 +2865,78 @@ export async function importExamsDocxFirestore(formData: FormData): Promise<{
     handleFirestoreError(err, OperationType.WRITE, 'exams');
   }
 
+  // Save dual-format visual / original exam PDF off-Firestore: IndexedDB cache + Google Drive (04_DeThi_AnhPDF)
+  let visualPdfSaved = false;
+  let visualPdfPageCount: number | undefined;
+  const effectiveExtractionMode = parsed.extractionMode || (visualDoc?.needsDeepPdfRead ? 'xml_plus_visual_pdf' : 'xml');
+  const storedPdfBlob = visualDoc?.attachmentPdfBlob || visualDoc?.visualPdfBlob || null;
+  const storedPdfPageCount = visualDoc?.attachmentPageCount || visualDoc?.pageCount || 0;
+  const storedPdfFileName =
+    visualDoc?.fileKind === 'pdf' && visualDoc.attachmentPdfBlob === uploadedFile
+      ? uploadedFilename
+      : visualDoc?.visualPdfFileName || `${uploadedFilename.replace(/\.[^.]+$/, '')}_anh.pdf`;
+
+  if (storedPdfBlob && storedPdfBlob.size > 0) {
+    visualPdfPageCount = storedPdfPageCount;
+    try {
+      await Promise.all(
+        parsed.exams.map((exam) =>
+          saveExamVisualPdf({
+            examId: exam.id,
+            fileName: storedPdfFileName,
+            blob: storedPdfBlob,
+            pageCount: storedPdfPageCount,
+            sourceFilename: parsed.wordFilename || uploadedFilename,
+          })
+        )
+      );
+      visualPdfSaved = true;
+    } catch {
+      // Non-fatal IndexedDB error
+    }
+
+    // Upload the combined original / visual PDF ONCE to Google Drive, then store lightweight metadata pointer per exam
+    let uploadedFileId: string | null = null;
+    let uploadedPdfUrl: string | null = null;
+    try {
+      const uploaded = await uploadExamVisualPdfDirect(
+        storedPdfBlob,
+        storedPdfFileName
+      );
+      uploadedFileId = uploaded.fileId;
+      uploadedPdfUrl = uploaded.url;
+      visualPdfSaved = true;
+    } catch (driveErr) {
+      warningsExtra.push(
+        `Đã lưu bản PDF gốc/ảnh đề vào bộ nhớ máy để chấm ngay; chưa tải được lên Google Drive (${driveErr instanceof Error ? driveErr.message : 'lỗi mạng'}).`
+      );
+    }
+
+    const idToken = await getCurrentTeacherIdToken();
+    if (idToken) {
+      const nowIso = new Date().toISOString();
+      await Promise.all(
+        parsed.exams.map((exam) =>
+          saveExamVisualMetaOnServer(idToken, {
+            examId: exam.id,
+            gradeLevel,
+            pdfFileId: uploadedFileId,
+            pdfUrl: uploadedPdfUrl,
+            pageCount: storedPdfPageCount,
+            sourceFilename: parsed.wordFilename || uploadedFilename,
+            hasLaTeX: true,
+            extractionMode: effectiveExtractionMode,
+            updatedAt: nowIso,
+          }).catch(() => undefined)
+        )
+      );
+    }
+  }
+
   await upsertSettingsDoc({
     wordFilename: parsed.wordFilename || uploadedFilename,
     declaredExamCountInTitle: parsed.declaredExamCountInTitle ?? null,
-    importWarnings: parsed.warnings || [],
+    importWarnings: [...(parsed.warnings || []), ...warningsExtra],
   });
 
   invalidatePublicStatusCache();
@@ -2814,6 +2945,8 @@ export async function importExamsDocxFirestore(formData: FormData): Promise<{
     extractedCount: parsed.exams.length,
     rubricsCount,
     wordFilename: parsed.wordFilename || uploadedFilename,
+    extractionMode: effectiveExtractionMode,
+    visualPdfPageCount: visualPdfPageCount ?? 0,
   });
 
   return {
@@ -2821,10 +2954,118 @@ export async function importExamsDocxFirestore(formData: FormData): Promise<{
     extractedCount: parsed.exams.length,
     rubricsCount,
     analysisMode: parsed.analysisMode || 'ai',
+    extractionMode: effectiveExtractionMode,
+    visualPdfPageCount,
+    visualPdfSaved,
     aiSummary:
       parsed.aiSummary ||
-      `Đã lưu ${parsed.exams.length} đề và ${rubricsCount} hướng dẫn chấm của Khối ${gradeLevel} lên Firebase Firestore.`,
-    warnings: parsed.warnings || [],
+      `Đã lưu ${parsed.exams.length} đề và ${rubricsCount} hướng dẫn chấm của Khối ${gradeLevel} lên Firebase Firestore${visualPdfPageCount ? ` kèm bản PDF đề & ĐA (${visualPdfPageCount} trang)` : ''}.`,
+    warnings: [...(parsed.warnings || []), ...warningsExtra],
+  };
+}
+
+export async function attachExamVisualPdfFirestore(params: {
+  examId: string;
+  gradeLevel: number;
+  file: File;
+}): Promise<{
+  examId: string;
+  pageCount: number;
+  fileName: string;
+  pdfUrl: string | null;
+  syncedToDrive: boolean;
+  convertedFromWord?: boolean;
+  warning?: string;
+}> {
+  const { examId, gradeLevel, file } = params;
+  if (!examId) throw new Error('Thiếu mã đề thi.');
+  const lower = (file.name || '').toLowerCase();
+  const isPdf = lower.endsWith('.pdf') || file.type === 'application/pdf';
+  const isDocx =
+    lower.endsWith('.docx') ||
+    file.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  if (!isPdf && !isDocx) {
+    throw new Error('Vui lòng chọn tệp PDF (.pdf) hoặc Word (.docx) gốc của đề bài và đáp án.');
+  }
+  if (file.size === 0) {
+    throw new Error('Tệp tải lên bị rỗng.');
+  }
+  if (file.size > 19 * 1024 * 1024) {
+    throw new Error('Tệp vượt quá 19MB. Vui lòng nén nhỏ hơn trước khi đính kèm.');
+  }
+
+  let pdfBlob: Blob = file;
+  let pageCount = 1;
+  let fileName = file.name || `${examId}_de_dap_an_goc.pdf`;
+  let convertedFromWord = false;
+
+  if (isDocx) {
+    const converted = await prepareExamVisualDocument(file);
+    pdfBlob = converted.attachmentPdfBlob || converted.visualPdfBlob;
+    pageCount = converted.attachmentPageCount || converted.pageCount || 1;
+    fileName = converted.visualPdfFileName || `${file.name.replace(/\.[^.]+$/, '')}_de_dap_an.pdf`;
+    convertedFromWord = true;
+  } else {
+    try {
+      const { PDFDocument } = await import('pdf-lib');
+      const bytes = await file.arrayBuffer();
+      const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+      pageCount = Math.max(1, doc.getPageCount());
+    } catch {
+      throw new Error('Không đọc được cấu trúc tệp PDF. Vui lòng kiểm tra lại tệp.');
+    }
+  }
+
+  await saveExamVisualPdf({
+    examId,
+    fileName,
+    blob: pdfBlob,
+    pageCount,
+    sourceFilename: file.name || fileName,
+  });
+
+  let pdfFileId: string | null = null;
+  let rawPdfUrl: string | null = null;
+  let syncedToDrive = false;
+  let warning: string | undefined;
+
+  try {
+    const uploaded = await uploadExamVisualPdfDirect(pdfBlob, fileName);
+    pdfFileId = uploaded.fileId;
+    rawPdfUrl = uploaded.url;
+    syncedToDrive = true;
+  } catch (err) {
+    warning = `Đã lưu PDF trên máy để chấm ngay; chưa đồng bộ được lên Google Drive (${err instanceof Error ? err.message : 'lỗi mạng'}).`;
+  }
+
+  const idToken = await getCurrentTeacherIdToken();
+  if (idToken) {
+    await saveExamVisualMetaOnServer(idToken, {
+      examId,
+      gradeLevel: normalizeGradeLevel(gradeLevel, 7),
+      pdfFileId,
+      pdfUrl: rawPdfUrl,
+      pageCount,
+      sourceFilename: file.name || fileName,
+      hasLaTeX: true,
+      extractionMode: 'visual_pdf',
+      updatedAt: new Date().toISOString(),
+    }).catch(() => undefined);
+  }
+
+  const proxiedUrl =
+    rawPdfUrl && extractGoogleDriveFileId(rawPdfUrl)
+      ? toProxiedDriveFileUrl(rawPdfUrl, loadLocalDriveConfig().webhookUrl)
+      : rawPdfUrl;
+
+  return {
+    examId,
+    pageCount,
+    fileName,
+    pdfUrl: proxiedUrl,
+    syncedToDrive,
+    convertedFromWord,
+    warning,
   };
 }
 
@@ -2957,6 +3198,15 @@ export async function deleteExamFirestore(examId: string): Promise<{ ok: boolean
     await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `exams/${examId}`);
+  }
+  try {
+    await deleteExamVisualPdf(examId).catch(() => undefined);
+    const idToken = await getCurrentTeacherIdToken();
+    if (idToken) {
+      await deleteExamVisualMetaOnServer(idToken, examId).catch(() => undefined);
+    }
+  } catch {
+    // Non-fatal visual PDF metadata cleanup
   }
   invalidatePublicStatusCache();
   void publishPublicCatalogSnapshotFirestore();
@@ -3236,11 +3486,32 @@ export async function getSubmissionDetailAdminFirestore(
       ? toProxiedDriveFileUrl(rawPackagedUrl, driveCfg.webhookUrl)
       : rawPackagedUrl;
 
+  let examVisualPdfUrl: string | null = null;
+  let examVisualPdfPageCount: number | null = null;
+  try {
+    const idToken = await getCurrentTeacherIdToken();
+    if (idToken && subDoc.examId) {
+      const vm = await fetchExamVisualMetaFromServer(idToken, subDoc.examId);
+      if (vm) {
+        examVisualPdfPageCount = vm.pageCount || null;
+        if (vm.pdfUrl) {
+          examVisualPdfUrl = extractGoogleDriveFileId(vm.pdfUrl)
+            ? toProxiedDriveFileUrl(vm.pdfUrl, driveCfg.webhookUrl)
+            : vm.pdfUrl;
+        }
+      }
+    }
+  } catch {
+    // Non-fatal lookup for teacher visual PDF reference
+  }
+
   return {
     submission: mapSubmissionDetail(subDoc, {
       teacherPrivateNote,
       rubricText,
       examFullText,
+      examVisualPdfUrl,
+      examVisualPdfPageCount,
       hydratedImages,
       packagedPdfUrl: proxiedPackagedPdfUrl,
       pendingFirestoreSync: Boolean(driveMirror?.pendingFirestoreSync || !firestoreAttempt),

@@ -1,4 +1,4 @@
-const EXT_VERSION = '3.1.0';
+const EXT_VERSION = '3.2.0';
 
 function postToPage(type, extra = {}) {
   window.postMessage(
@@ -79,8 +79,6 @@ window.addEventListener('message', (event) => {
             attachmentDataUrl,
             attachmentFileName,
             attachmentMimeType,
-            imageDataUrl: attachmentDataUrl,
-            imageFileName: attachmentFileName,
           },
         },
         (response) => {

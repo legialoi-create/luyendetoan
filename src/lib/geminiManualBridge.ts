@@ -11,13 +11,18 @@ import { PDFDocument } from 'pdf-lib';
 import { buildUncompressedZipBlob } from './zipBuilder.ts';
 import { computeContentCropBounds, detectSidewaysRotationAngle } from './imageCropCore.ts';
 import { evaluateMcqSubmission, type McqSubmissionSummary } from './mcqSubmissionParser.ts';
-import { loadLocalDriveConfig, toProxiedDriveImageUrl } from './googleDriveStorage.ts';
+import { getExamVisualPdf } from './draftDb.ts';
+import {
+  loadLocalDriveConfig,
+  toProxiedDriveFileUrl,
+  toProxiedDriveImageUrl,
+} from './googleDriveStorage.ts';
 
 const GEMINI_GEM_URL_STORAGE_KEY = 'toan_thcs_gemini_gem_url_v1';
 const GEMINI_SKILL_CMD_STORAGE_KEY = 'toan_thcs_gemini_skill_cmd_v1';
 const LEGACY_GEMINI_GEM_URL_STORAGE_KEY = 'nguvan_gemini_gem_url_v1';
 const LEGACY_GEMINI_SKILL_CMD_STORAGE_KEY = 'nguvan_gemini_skill_cmd_v1';
-export const REQUIRED_EXTENSION_VERSION = '3.1.0';
+export const REQUIRED_EXTENSION_VERSION = '3.2.0';
 export const DEFAULT_GEMINI_GEM_URL = 'https://gemini.google.com/app';
 export const DEFAULT_GEMINI_SKILL_COMMAND = '@cham-toan-thcs';
 
@@ -650,13 +655,20 @@ function prepareCleanRotatedHandwritingCanvas(img: HTMLImageElement): ProcessedH
 function buildTextSectionsForComposite(
   detail: SubmissionDetail,
   mcqSummary: McqSubmissionSummary,
-  orderedPhotos: SubmissionImageMeta[] = []
+  orderedPhotos: SubmissionImageMeta[] = [],
+  visualPdfPageCountOverride?: number | null
 ): RenderTextSection[] {
+  const effectiveVisualPages =
+    visualPdfPageCountOverride && visualPdfPageCountOverride > 0
+      ? visualPdfPageCountOverride
+      : detail.examVisualPdfPageCount && detail.examVisualPdfPageCount > 0
+        ? detail.examVisualPdfPageCount
+        : 0;
   const typedText = mcqSummary.isMcqSubmission
     ? QUESTION_DEFINITIONS.filter((def) => !mcqSummary.mcqOnlySlotIds.has(def.id))
         .map((def) => {
           const typed = (detail.typedAnswers?.[def.id] || '').trim();
-          return `• ${def.label}: ${typed || '(Không gõ trực tiếp — xem ảnh chữ viết tay độ phân giải gốc ở Mục 4)'}`;
+          return `• ${def.label}: ${typed || '(Không gõ trực tiếp — xem ảnh chữ viết tay độ phân giải gốc ở Phụ lục B)'}`;
         })
         .join('\n')
     : QUESTION_DEFINITIONS.map((def) => {
@@ -667,17 +679,23 @@ function buildTextSectionsForComposite(
   const sections: RenderTextSection[] = [
     {
       title: `HỒ SƠ BÀI LÀM · ${detail.studentName.toUpperCase()} · LỚP ${detail.className}`,
-      body: `Đề: ${detail.examTitle}\nYêu cầu Gemini: (1) Trước khi chấm: Dò xem đề đã có sẵn trên mạng chưa. (2) Đọc Mục 1–4; tự lấy thang điểm & maxScore từng câu theo ĐÚNG Đề và Biểu điểm riêng của bài này (Phần I trắc nghiệm gộp reading_1..reading_4 theo từng nhóm câu). (3) Phần II Tự luận (writing_paragraph, writing_essay) BẮT BUỘC viết tay trên giấy — nếu đánh máy thì BỎ KHÔNG CHẤM, cho 0 điểm. (4) Ảnh chữ đánh máy/chụp màn hình có dấu hiệu AI rõ rệt -> KHÔNG chấm, cho 0 điểm; nghi vấn -> chấm kèm cảnh báo. (5) Sau khi chấm: Dò chép bài giải mẫu trên mạng (> 80% -> cảnh báo & cho 0 điểm); không suy diễn chỗ [KHÔNG ĐỌC RÕ]. (6) Thẩm định ngầm 05 lần / 01 câu rồi mới kết luận (viết phần đầu thật ngắn gọn, không mở Canvas). Kết thúc bằng DUY NHẤT 1 khối bọc trong cặp thẻ <GRADING_JSON>...</GRADING_JSON> hoàn chỉnh, hợp lệ (thoát dấu \\\\ nếu viết LaTeX, dùng \'...\' khi trích dẫn trong chuỗi JSON, tổng tối đa 10 làm tròn 0.25).`,
+      body: `Đề: ${detail.examTitle}\nCấu trúc gói PDF trọn bộ: (A) Tóm tắt + Bảng 16 câu trắc nghiệm${effectiveVisualPages > 0 ? ` -> (B) PHỤ LỤC A: PDF gốc đề bài & đáp án (${effectiveVisualPages} trang)` : ''} -> (C) Bài làm của học sinh (ảnh viết tay & PDF học sinh nộp).\nYêu cầu Gemini: (1) Trước khi chấm: Dò xem đề đã có sẵn trên mạng chưa. (2) Đọc kỹ Mục 1–4${effectiveVisualPages > 0 ? ' và đối chiếu trực tiếp PHỤ LỤC A (hình vẽ, bảng biểu, công thức gốc & biểu điểm)' : ''}; tự lấy thang điểm & maxScore từng câu theo ĐÚNG Đề và Biểu điểm riêng của bài này (Phần I trắc nghiệm gộp reading_1..reading_4 theo từng nhóm câu). (3) Phần II Tự luận (writing_paragraph, writing_essay) BẮT BUỘC viết tay trên giấy — nếu đánh máy thì BỎ KHÔNG CHẤM, cho 0 điểm. (4) Ảnh chữ đánh máy/chụp màn hình có dấu hiệu AI rõ rệt -> KHÔNG chấm, cho 0 điểm; nghi vấn -> chấm kèm cảnh báo. (5) Sau khi chấm: Dò chép bài giải mẫu trên mạng (> 80% -> cảnh báo & cho 0 điểm); không suy diễn chỗ [KHÔNG ĐỌC RÕ]. (6) Thẩm định ngầm 05 lần / 01 câu rồi mới kết luận (viết phần đầu thật ngắn gọn, không mở Canvas). Kết thúc bằng DUY NHẤT 1 khối bọc trong cặp thẻ <GRADING_JSON>...</GRADING_JSON> hoàn chỉnh, hợp lệ (thoát dấu \\\\ nếu viết LaTeX, dùng \'...\' khi trích dẫn trong chuỗi JSON, tổng tối đa 10 làm tròn 0.25).`,
     },
     {
-      title: '1. ĐỀ BÀI CHÍNH THỨC',
-      body: (detail.examFullText || detail.examTitle || '').trim(),
+      title: '1. ĐỀ BÀI CHÍNH THỨC (BẢN LATEX)',
+      body: (
+        `${(detail.examFullText || detail.examTitle || '').trim()}${
+          effectiveVisualPages > 0
+            ? `\n\n[Lưu ý: Đã gộp nguyên bản ${effectiveVisualPages} trang PDF gốc của Đề bài & Đáp án ngay ở PHỤ LỤC A để đối chiếu chính xác hình vẽ, bảng biểu, ký hiệu và biểu điểm.]`
+            : ''
+        }`
+      ).trim(),
     },
     {
       title: '2. HƯỚNG DẪN CHẤM / BIỂU ĐIỂM CHÍNH THỨC',
       body: (
         detail.rubricText ||
-        '(Chưa có văn bản biểu điểm riêng — bám sát phân bổ điểm từng câu ghi trực tiếp trong Mục 1. ĐỀ BÀI CHÍNH THỨC ở trên)'
+        '(Chưa có văn bản biểu điểm riêng — bám sát phân bổ điểm từng câu ghi trực tiếp trong Mục 1 và PHỤ LỤC A)'
       ).trim(),
     },
   ];
@@ -1150,6 +1168,9 @@ export interface StitchedPdfPackageResult {
   photoCount: number;
   mergedPdfCount: number;
   rotatedCount: number;
+  examVisualPageCount?: number;
+  examVisualSource?: 'local' | 'drive' | 'none';
+  examVisualWarning?: string;
 }
 
 function getOrderedPdfAttachments(images: SubmissionImageMeta[]): SubmissionImageMeta[] {
@@ -1224,6 +1245,78 @@ export async function buildSubmissionPdfPackage(
   const safeStudent = detail.studentName.trim().replace(/\s+/g, '_') || 'hoc_sinh';
   pdfDoc.setTitle(`${detail.className} - ${detail.studentName} - ${detail.examTitle}`);
 
+  // Pre-load original / visual Image-PDF of the Exam & Answer Key so Section 1 header states the exact page count
+  let examVisualDoc: PDFDocument | null = null;
+  let examVisualPageCount = 0;
+  let examVisualSource: 'local' | 'drive' | 'none' = 'none';
+  let examVisualWarning: string | undefined;
+  try {
+    let visualBytes: ArrayBuffer | null = null;
+    const localVisual = await getExamVisualPdf(detail.examId).catch(() => null);
+    if (localVisual?.blob && localVisual.blob.size > 500) {
+      visualBytes = await localVisual.blob.arrayBuffer();
+      examVisualSource = 'local';
+    } else if (detail.examVisualPdfUrl) {
+      const resolvedVisualUrl = toProxiedDriveFileUrl(
+        detail.examVisualPdfUrl,
+        loadLocalDriveConfig().webhookUrl
+      );
+      const isDriveProxy = resolvedVisualUrl.startsWith('/api/storage/');
+      const visRes = await fetch(
+        resolvedVisualUrl,
+        token && !isDriveProxy ? { headers: { Authorization: `Bearer ${token}` } } : undefined
+      );
+      if (visRes.ok) {
+        visualBytes = await visRes.arrayBuffer();
+        examVisualSource = 'drive';
+      } else {
+        examVisualWarning = `Không tải được PDF gốc đề & ĐA từ Google Drive (HTTP ${visRes.status}).`;
+      }
+    }
+    if (visualBytes && visualBytes.byteLength > 500) {
+      const loadedVisDoc = await PDFDocument.load(visualBytes, { ignoreEncryption: true });
+      if (loadedVisDoc.getPageCount() > 0) {
+        examVisualDoc = loadedVisDoc;
+        examVisualPageCount = loadedVisDoc.getPageCount();
+      }
+    }
+  } catch (visErr) {
+    examVisualSource = 'none';
+    if (detail.examVisualPdfUrl) {
+      examVisualWarning = `Không đọc được PDF gốc đề & ĐA (${visErr instanceof Error ? visErr.message : 'lỗi tệp'}).`;
+    }
+  }
+
+  // Helper: render a slim, crisp divider banner page for Gemini to separate Exam/Key vs Student Work
+  const addSectionDividerPage = async (
+    bgHex: string,
+    title: string,
+    subtitle: string
+  ) => {
+    const dCanvas = document.createElement('canvas');
+    dCanvas.width = 1240;
+    dCanvas.height = 240;
+    const dCtx = dCanvas.getContext('2d');
+    if (!dCtx) return;
+    dCtx.fillStyle = bgHex;
+    dCtx.fillRect(0, 0, dCanvas.width, dCanvas.height);
+    dCtx.fillStyle = '#FFFFFF';
+    dCtx.font =
+      'bold 34px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+    dCtx.textBaseline = 'middle';
+    dCtx.fillText(title, 56, 92);
+    dCtx.fillStyle = '#E2E8F0';
+    dCtx.font =
+      '22px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+    dCtx.fillText(subtitle, 56, 158);
+    const dBytes = await canvasToUint8Array(dCanvas, 'image/jpeg', 0.92);
+    const embedded = await pdfDoc.embedJpg(dBytes);
+    const pdfW = 595.28;
+    const pdfH = (dCanvas.height / dCanvas.width) * pdfW;
+    const dPage = pdfDoc.addPage([pdfW, pdfH]);
+    dPage.drawImage(embedded, { x: 0, y: 0, width: pdfW, height: pdfH });
+  };
+
   // 1. Render crisp paginated A4-proportioned canvases for text sections & 16-MCQ table
   const textPageW = 1240;
   const maxTextPageH = 1754;
@@ -1247,7 +1340,12 @@ export async function buildSubmissionPdfPackage(
   }
   mCtx.font = bodyFont;
 
-  const rawTextSections = buildTextSectionsForComposite(detail, mcqSummary, orderedPhotos);
+  const rawTextSections = buildTextSectionsForComposite(
+    detail,
+    mcqSummary,
+    orderedPhotos,
+    examVisualPageCount
+  );
 
   // Helper: allocate a fresh A4-proportioned white page canvas
   const textPageCanvases: HTMLCanvasElement[] = [];
@@ -1447,6 +1545,35 @@ export async function buildSubmissionPdfPackage(
     page.drawImage(embedded, { x: 0, y: 0, width: pdfW, height: pdfH });
   }
 
+  // 1B. Merge original / visual Image-PDF pages of the Exam & Answer Key with a clear divider banner
+  if (examVisualDoc && examVisualPageCount > 0) {
+    try {
+      const visIndices = examVisualDoc.getPageIndices();
+      if (visIndices.length > 0) {
+        await addSectionDividerPage(
+          '#1E3A8A',
+          `PHỤ LỤC A · PDF GỐC ĐỀ BÀI & ĐÁP ÁN (${examVisualPageCount} TRANG)`,
+          `${detail.examTitle} · Đối chiếu trực tiếp hình vẽ, bảng biểu, công thức và biểu điểm gốc`
+        );
+        const copiedVisPages = await pdfDoc.copyPages(examVisualDoc, visIndices);
+        copiedVisPages.forEach((p) => pdfDoc.addPage(p));
+      }
+    } catch {
+      examVisualPageCount = 0;
+      examVisualSource = 'none';
+      examVisualWarning = 'Không thể ghép các trang PDF gốc của đề & đáp án vào gói chấm.';
+    }
+  }
+
+  // Insert crisp divider banner before student work when exam PDF is included
+  if (examVisualPageCount > 0 && (orderedPhotos.length > 0 || orderedPdfs.length > 0)) {
+    await addSectionDividerPage(
+      '#0F766E',
+      `PHỤ LỤC B · BÀI LÀM CỦA HỌC SINH (${orderedPhotos.length} ẢNH${orderedPdfs.length > 0 ? ` + ${orderedPdfs.length} PDF` : ''})`,
+      `Học sinh: ${detail.studentName} · Lớp ${detail.className} · Chấm đối chiếu theo Đề & Đáp án ở Phụ lục A`
+    );
+  }
+
   // 2. Embed every handwriting photo (auto-rotated upright if 90°/270° & blank-margin cropped at native res)
   let rotatedCount = 0;
   for (let i = 0; i < orderedPhotos.length; i++) {
@@ -1534,6 +1661,9 @@ export async function buildSubmissionPdfPackage(
     photoCount: orderedPhotos.length,
     mergedPdfCount,
     rotatedCount,
+    examVisualPageCount,
+    examVisualSource,
+    examVisualWarning,
   };
 }
 

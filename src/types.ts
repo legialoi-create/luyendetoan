@@ -114,6 +114,11 @@ export interface TeacherExam extends PublicExam {
   skillPrompt?: string;
   sourceFilename: string;
   updatedAt: string;
+  hasVisualPdf?: boolean;
+  visualPdfPageCount?: number;
+  visualPdfUrl?: string | null;
+  visualPdfFileId?: string | null;
+  extractionMode?: 'xml' | 'xml_plus_visual_pdf' | 'visual_pdf';
 }
 
 export interface StudentRecord {
@@ -388,6 +393,8 @@ export interface SubmissionDetail {
   pendingFirestoreSync?: boolean;
   rubricText?: string;
   examFullText?: string;
+  examVisualPdfUrl?: string | null;
+  examVisualPdfPageCount?: number | null;
 }
 
 export interface GradebookRow {

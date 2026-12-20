@@ -64,7 +64,7 @@
     box.innerHTML = '';
     const title = document.createElement('div');
     title.style.cssText = 'font-weight:700;margin-bottom:4px;color:#93c5fd;';
-    title.textContent = opts.title || 'Toán THCS · Tự động chấm Skill (v3.1.0)';
+    title.textContent = opts.title || 'Toán THCS · Tự động chấm Skill (v3.2.0)';
     box.appendChild(title);
 
     const body = document.createElement('div');
@@ -108,6 +108,30 @@
     }, delayMs);
   }
 
+  function queryAllDeep(selector, root = document) {
+    const out = [];
+    const visited = new Set();
+    const visit = (node) => {
+      if (!node || visited.has(node) || !node.querySelectorAll) return;
+      visited.add(node);
+      try {
+        for (const item of node.querySelectorAll(selector)) {
+          if (!isInSidebar(item)) out.push(item);
+        }
+      } catch {
+        // Bỏ qua selector không hợp lệ trong shadowRoot
+      }
+      const all = node.querySelectorAll('*');
+      for (let i = 0; i < all.length; i++) {
+        if (all[i].shadowRoot && !isInSidebar(all[i])) {
+          visit(all[i].shadowRoot);
+        }
+      }
+    };
+    visit(root);
+    return out;
+  }
+
   function findComposer() {
     const selectors = [
       'rich-textarea div[contenteditable="true"]',
@@ -116,7 +140,7 @@
       'textarea[aria-label]',
     ];
     for (const sel of selectors) {
-      const nodes = document.querySelectorAll(sel);
+      const nodes = queryAllDeep(sel);
       for (const el of nodes) {
         if (isInSidebar(el)) continue;
         const rect = el.getBoundingClientRect();
@@ -142,20 +166,33 @@
 
   function hasUploadInProgress(composerArea) {
     if (!composerArea) return false;
-    const nodes = composerArea.querySelectorAll(
-      'mat-progress-bar, mat-spinner, [role="progressbar"], .loading-spinner'
+    const nodes = queryAllDeep(
+      'mat-progress-bar, mat-spinner, [role="progressbar"], .loading-spinner',
+      composerArea
     );
-    return Array.from(nodes).some((el) => isElementVisible(el) && !isInSidebar(el));
+    return nodes.some((el) => isElementVisible(el) && !isInSidebar(el));
   }
 
   function findSendButton(composerArea) {
     const scope = composerArea || document;
-    const candidates = Array.from(scope.querySelectorAll('button'));
+    const prioritized = queryAllDeep(
+      'button[data-test-id="send-button"], button.send-button, button[aria-label*="Send message"], button[aria-label*="Gửi tin nhắn"]',
+      scope
+    );
+    for (const btn of prioritized) {
+      if (!isElementVisible(btn) || isInSidebar(btn)) continue;
+      const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+      if (aria.includes('stop') || aria.includes('dừng')) continue;
+      return btn;
+    }
+
+    const candidates = queryAllDeep('button', scope);
     for (const btn of candidates) {
       if (!isElementVisible(btn) || isInSidebar(btn)) continue;
       const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
       const testId = (btn.getAttribute('data-test-id') || '').toLowerCase();
       const cls = (btn.className || '').toLowerCase();
+      if (aria.includes('stop') || aria.includes('dừng') || cls.includes('stop-button')) continue;
       if (
         aria.includes('send') ||
         aria.includes('gửi') ||
@@ -709,8 +746,12 @@
         job.attachmentMimeType ||
         (dataUrl.startsWith('data:application/pdf') ? 'application/pdf' : 'image/jpeg');
 
-      showOverlay('Đang đính kèm tệp PDF trọn bộ bài làm vào Gemini...', { onCancel });
-      const attached = await tryAttachPackageFile(dataUrl, fileName, mimeType);
+      showOverlay('Đang đính kèm tệp PDF trọn bộ (Đề & ĐA gốc + bài làm) vào Gemini...', { onCancel });
+      let attached = await tryAttachPackageFile(dataUrl, fileName, mimeType);
+      if (!attached && !cancelled) {
+        await sleep(700);
+        attached = await tryAttachPackageFile(dataUrl, fileName, mimeType);
+      }
 
       if (cancelled) return;
 
@@ -784,13 +825,13 @@
         { onCancel }
       );
 
-      let settledTicks = 0;
       let lastSnapshot = '';
       let stableTextTicks = 0;
+      let autoPromptedForJson = false;
       let noJsonWarningShown = false;
 
       for (let tick = 0; tick < 360 && !cancelled; tick++) {
-        await waitForMutationOrTick(900);
+        await waitForMutationOrTick(800);
 
         const responses = getModelResponseElements();
         if (responses.length === 0 || responses.length <= initialResponseCount) {
@@ -811,13 +852,23 @@
         if (latestText.length > 30 && ((!streaming && stableTextTicks >= 2) || stableTextTicks >= 5)) {
           const found = findValidGradeFromResponseOrPage(latestEl);
           if (found) {
-            settledTicks += 1;
-            if (settledTicks >= 2) {
-              await deliverParsedResult(found.parsed);
-              return;
-            }
+            await deliverParsedResult(found.parsed);
+            return;
           } else {
-            settledTicks = 0;
+            // Auto-nudge Gemini ONCE if it finished answering without the <GRADING_JSON> wrapper
+            if (!autoPromptedForJson && !streaming && latestText.length > 150 && stableTextTicks >= 4) {
+              autoPromptedForJson = true;
+              stableTextTicks = 0;
+              showOverlay('Gemini chưa bọc thẻ <GRADING_JSON> — đang tự động nhắc xuất JSON chuẩn...', {
+                onCancel,
+              });
+              const sentNudge = await submitFollowUpMessage(
+                'Hãy xuất kết quả chấm trên thành DUY NHẤT 1 khối bọc trong <GRADING_JSON>...</GRADING_JSON> đúng chuẩn hóa (gồm ocr, scores, đủ 6 mã reading_1..4, writing_paragraph, writing_essay với criteria từng câu, summary; thoát dấu \\\\ nếu viết LaTeX, tổng tối đa 10 làm tròn 0.25) để hệ thống lấy điểm về.'
+              );
+              if (sentNudge) {
+                continue;
+              }
+            }
             if (!noJsonWarningShown && stableTextTicks >= 7) {
               noJsonWarningShown = true;
               showOverlay(
@@ -831,7 +882,6 @@
                       onClick: async () => {
                         noJsonWarningShown = false;
                         stableTextTicks = 0;
-                        settledTicks = 0;
                         showOverlay(
                           'Đang gửi yêu cầu xuất <GRADING_JSON> đủ 6 mã điểm...',
                           { onCancel }
@@ -864,8 +914,6 @@
               );
             }
           }
-        } else {
-          settledTicks = 0;
         }
       }
     } finally {

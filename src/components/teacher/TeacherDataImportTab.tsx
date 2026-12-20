@@ -26,11 +26,12 @@ import type {
 import { GRADE_LEVELS } from '../../types.ts';
 import { apiJson, downloadProtectedFile } from '../../lib/api.ts';
 import {
+  attachExamVisualPdfFirestore,
   getDocSplitterAiStatusFirestore,
   ServerJsonError,
   type DocSplitterAiStatus,
 } from '../../lib/firestoreStore.ts';
-import { formatVnDateTime } from '../../lib/draftDb.ts';
+import { formatVnDateTime, getExamVisualPdf } from '../../lib/draftDb.ts';
 import { buildToan9SampleExamPayload } from '../../lib/sampleMathExams.ts';
 import { getNextSelectedClassAfterChange, normalizeClassCode } from '../../lib/classUtils.ts';
 import { MathText } from '../common/MathText.tsx';
@@ -196,11 +197,67 @@ export function TeacherDataImportTab({
     return () => window.clearInterval(id);
   }, [aiDocCooldown?.retryAtIso]);
 
+  const [attachingPdfExamId, setAttachingPdfExamId] = useState<string | null>(null);
+
+  async function handleAttachExamVisualPdf(ex: TeacherExam, file: File) {
+    setAttachingPdfExamId(ex.id);
+    setError(null);
+    setNotice(null);
+    try {
+      const attached = await attachExamVisualPdfFirestore({
+        examId: ex.id,
+        gradeLevel: ex.gradeLevel ?? 7,
+        file,
+      });
+      const prefix = attached.convertedFromWord
+        ? `Đã chuyển tệp Word sang PDF cấu trúc "${attached.fileName}"`
+        : `Đã gắn PDF gốc đề & ĐA "${attached.fileName}"`;
+      const msg = attached.warning
+        ? `${prefix} (${attached.pageCount} trang) cho "${ex.title}". ${attached.warning}`
+        : `${prefix} (${attached.pageCount} trang) cho "${ex.title}" — khi bấm "Chấm bằng AI" hệ thống sẽ tự gộp chung cùng bài làm học sinh.`;
+      setNotice(msg);
+      await onRefreshAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Không gắn được tệp PDF gốc đề & đáp án.');
+    } finally {
+      setAttachingPdfExamId(null);
+    }
+  }
+
+  async function handleDownloadExamVisualPdf(ex: TeacherExam) {
+    setError(null);
+    try {
+      const localRec = await getExamVisualPdf(ex.id).catch(() => null);
+      if (localRec?.blob && localRec.blob.size > 0) {
+        const objUrl = URL.createObjectURL(localRec.blob);
+        const a = document.createElement('a');
+        a.href = objUrl;
+        a.download = localRec.fileName || `de_${ex.gradeLevel ?? 7}_${ex.examNumber}_anh.pdf`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+        return;
+      }
+      if (ex.visualPdfUrl) {
+        await downloadProtectedFile(
+          ex.visualPdfUrl,
+          token,
+          `de_${ex.gradeLevel ?? 7}_${ex.examNumber}_anh.pdf`
+        );
+        return;
+      }
+      setError('Chưa tìm thấy tệp ảnh PDF đề & đáp án trên máy hoặc Google Drive.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Không tải được tệp ảnh PDF đề & đáp án.');
+    }
+  }
+
   async function handleUploadDocx(file: File) {
     setUploadingDocx(true);
     setDocxFeedback(null);
     setBusyMessage(
-      `Hệ thống & AI đang đọc tệp "${file.name}" cho Khối ${uploadGradeLevel} (tự động đọc công thức Word Equation OMML / PDF sang LaTeX) và tách đề kèm đáp án...`
+      `Đang đọc tệp "${file.name}" cho Khối ${uploadGradeLevel} — tự động tạo bản ảnh PDF (nếu thiếu chi tiết sẽ đọc KIE bằng Gemini) để xuất 1 bản LaTeX + 1 bản ảnh PDF đề & đáp án...`
     );
     setNotice(null);
     setError(null);
@@ -213,6 +270,9 @@ export function TeacherDataImportTab({
         extractedCount: number;
         rubricsCount: number;
         analysisMode: 'ai' | 'fallback';
+        extractionMode?: 'xml' | 'xml_plus_visual_pdf' | 'visual_pdf';
+        visualPdfPageCount?: number;
+        visualPdfSaved?: boolean;
         aiSummary: string;
         warnings: string[];
       }>(
@@ -225,10 +285,15 @@ export function TeacherDataImportTab({
         saveStoredAiDocCooldown(null);
       }
       const modeLabel =
-        res.analysisMode === 'ai'
-          ? 'AI đã tự động phân tích và tách'
-          : 'Hệ thống đã trích xuất theo cấu trúc tiêu đề';
-      const summaryMsg = `[Khối ${res.gradeLevel ?? uploadGradeLevel}] ${modeLabel} được ${res.extractedCount} đề thi và ${res.rubricsCount} đáp án / hướng dẫn chấm từ tệp "${file.name}". ${res.aiSummary || ''}`.trim();
+        res.extractionMode === 'visual_pdf' || res.extractionMode === 'xml_plus_visual_pdf'
+          ? 'AI đã đọc KIE qua bản ảnh PDF và xuất song song'
+          : res.analysisMode === 'ai'
+            ? 'AI đã tự động phân tích và tách'
+            : 'Hệ thống đã trích xuất theo cấu trúc tiêu đề';
+      const dualNote = res.visualPdfPageCount
+        ? ` Đã lưu song song 1 bản LaTeX + 1 bản ảnh PDF đề & đáp án (${res.visualPdfPageCount} trang) để đưa vào chấm AI.`
+        : '';
+      const summaryMsg = `[Khối ${res.gradeLevel ?? uploadGradeLevel}] ${modeLabel} được ${res.extractedCount} đề thi và ${res.rubricsCount} đáp án / hướng dẫn chấm từ tệp "${file.name}".${dualNote} ${res.aiSummary || ''}`.trim();
       setNotice(summaryMsg);
       setDocxFeedback({ type: 'success', text: summaryMsg });
       setExamGradeFilter(uploadGradeLevel);
@@ -743,8 +808,9 @@ export function TeacherDataImportTab({
           <div className="p-3.5 rounded-xl bg-blue-50 border border-blue-200 text-xs sm:text-sm text-blue-900 flex items-center gap-2.5">
             <Sparkles className="w-4 h-4 text-blue-700 shrink-0" />
             <span>
-              Hệ thống đang đọc tệp Word / PDF, chuẩn hóa công thức toán sang LaTeX và tách nguyên
-              văn từng đề thi kèm đáp án / hướng dẫn chấm. Quá trình này mất khoảng 5–15 giây...
+              Hệ thống đang đọc tệp Word / PDF: nếu phát hiện ảnh, công thức ẩn hoặc thiếu chi tiết sẽ
+              tự dựng bản ảnh PDF để đọc KIE bằng Gemini, sau đó xuất song song 1 bản LaTeX và 1 bản
+              ảnh PDF cả đề &amp; đáp án phục vụ chấm AI...
             </span>
           </div>
         )}
@@ -985,7 +1051,49 @@ export function TeacherDataImportTab({
                     <td className="py-2.5 px-4 font-mono font-semibold text-slate-700 whitespace-nowrap">
                       Đề {String(ex.examNumber).padStart(2, '0')}
                     </td>
-                    <td className="py-2.5 px-4 font-medium text-slate-900">{ex.title}</td>
+                    <td className="py-2.5 px-4 font-medium text-slate-900">
+                      <div>{ex.title}</div>
+                      <div className="mt-1 flex flex-wrap items-center gap-3">
+                        {ex.hasVisualPdf && (
+                          <button
+                            type="button"
+                            onClick={() => void handleDownloadExamVisualPdf(ex)}
+                            className="inline-flex items-center gap-1 text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
+                          >
+                            <Download className="w-3 h-3" />
+                            Bản kép: LaTeX + PDF đề &amp; ĐA
+                            {ex.visualPdfPageCount ? ` (${ex.visualPdfPageCount} trang)` : ''}
+                          </button>
+                        )}
+                        <label
+                          className={`inline-flex items-center gap-1 text-xs font-semibold text-slate-600 hover:text-blue-700 hover:underline ${
+                            attachingPdfExamId === ex.id
+                              ? 'opacity-60 pointer-events-none'
+                              : 'cursor-pointer'
+                          }`}
+                        >
+                          {attachingPdfExamId === ex.id ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Upload className="w-3 h-3" />
+                          )}
+                          <span>
+                            {ex.hasVisualPdf ? 'Đổi PDF / Word' : 'Gắn PDF / Word gốc'}
+                          </span>
+                          <input
+                            type="file"
+                            accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                            disabled={attachingPdfExamId === ex.id}
+                            className="hidden"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              if (f) void handleAttachExamVisualPdf(ex, f);
+                              e.target.value = '';
+                            }}
+                          />
+                        </label>
+                      </div>
+                    </td>
                     <td className="py-2.5 px-4 text-xs">
                       {ex.hasRubric ? (
                         <span className="text-emerald-700 font-semibold">

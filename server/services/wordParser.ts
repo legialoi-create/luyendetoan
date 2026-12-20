@@ -5,6 +5,7 @@ import { createAiClientForKey, getGeminiApiKeys } from './geminiGrading.js';
 import {
   extractTextWithOmmlFromDocxBuffer,
   normalizePlainMathOutsideDelimiters,
+  type DocxEmbeddedImage,
 } from './ommlToLatex.js';
 import {
   detectDeclaredExamCount,
@@ -60,12 +61,18 @@ export interface ParsedExamEntry {
   warnings: string[];
 }
 
+export interface ExamDocumentParseOptions {
+  visualPdfBuffer?: Buffer;
+  needsDeepPdfRead?: boolean;
+}
+
 export interface WordParseResult {
   declaredExamCountInTitle: number | null;
   exams: ParsedExamEntry[];
   warnings: string[];
   rawTextLength: number;
   analysisMode: 'ai' | 'fallback';
+  extractionMode?: 'xml' | 'xml_plus_visual_pdf' | 'visual_pdf';
   aiSummary: string;
 }
 
@@ -604,105 +611,123 @@ function parseExamsWithRegexFallback(
   };
 }
 
-/**
- * Primary Word (.docx) importer: parses native Word document XML directly via JSZip + XMLParser
- * so every Word Equation (OMML <m:oMath> / <m:oMathPara>) is converted cleanly into LaTeX
- * ($...$ / $$...$$), then invokes Gemini AI to separate exams and rubrics by line boundaries.
- */
-export async function parseExamsFromDocx(buffer: Buffer): Promise<WordParseResult> {
-  const baseWarnings: string[] = [];
-  let structuredText = '';
-  let ommlCount = 0;
-
-  try {
-    const ommlRes = await extractTextWithOmmlFromDocxBuffer(buffer);
-    if (ommlRes.usedXmlParser && ommlRes.text.trim().length > 0) {
-      structuredText = ommlRes.text;
-      ommlCount = ommlRes.ommlCount;
-    }
-  } catch {
-    // Fall through to mammoth fallback
+function isParsedResultDetailedEnough(
+  res: WordParseResult | null,
+  rawHintLength: number
+): boolean {
+  if (!res || res.exams.length === 0) return false;
+  for (const ex of res.exams) {
+    if ((ex.fullText || '').trim().length < 250) return false;
+    if (/\[HÌNH ẢNH MINH HỌA #\d+\]/.test(ex.fullText || '')) return false;
+    if (/\[HÌNH ẢNH MINH HỌA #\d+\]/.test(ex.rubricText || '')) return false;
   }
-
-  if (!structuredText) {
-    const htmlResult = await mammoth.convertToHtml({ buffer });
-    structuredText = normalizePlainMathOutsideDelimiters(htmlToStructuredText(htmlResult.value || ''));
-
-    if (htmlResult.messages.length > 0) {
-      const seriousWarnings = htmlResult.messages
-        .filter((msg) => msg.type === 'warning' || msg.type === 'error')
-        .slice(0, 5);
-      for (const w of seriousWarnings) {
-        baseWarnings.push(`Lưu ý đọc định dạng Word: ${w.message}`);
-      }
-    }
+  if (rawHintLength > 1200 && res.exams.every((e) => !e.hasRubric)) {
+    return false;
   }
-
-  const declaredCount = detectDeclaredExamCount(structuredText);
-
-  if (!structuredText || structuredText.length < 80) {
-    return {
-      declaredExamCountInTitle: declaredCount,
-      exams: [],
-      warnings: ['Tệp Word không có nội dung văn bản đọc được hoặc tệp bị trống.'],
-      rawTextLength: structuredText.length,
-      analysisMode: 'fallback',
-      aiSummary: '',
-    };
-  }
-
-  const lines = structuredText.split('\n');
-  const ommlNote =
-    ommlCount > 0
-      ? ` Đã đọc trực tiếp ${ommlCount} công thức Word Equation (OMML) và chuẩn hóa sang LaTeX.`
-      : '';
-
-  // Step 1: Run AI-powered verbatim splitting; surface quota/cooldown error instead of silently masking it
-  const aiResult = await analyzeDocxWithGemini(lines, declaredCount);
-  if (aiResult && aiResult.exams.length > 0) {
-    aiResult.warnings = [...baseWarnings, ...aiResult.warnings];
-    aiResult.aiSummary = `${aiResult.aiSummary}${ommlNote}`.trim();
-    return aiResult;
-  }
-
-  // Step 2: Only if AI returned empty structure without error, fall back to regex structure detection
-  const fallbackRes = parseExamsWithRegexFallback(
-    lines,
-    declaredCount !== null ? [declaredCount] : [],
-    baseWarnings
-  );
-  fallbackRes.aiSummary = `${fallbackRes.aiSummary}${ommlNote}`.trim();
-  return fallbackRes;
+  return true;
 }
 
-interface AiPdfExtractedExamResponse {
-  declaredExamCountInTitle: number;
-  summary: string;
-  warnings: string[];
-  exams: Array<{
-    examNumber: number;
-    title: string;
-    fullText: string;
-    rubricText: string;
-    warnings: string[];
-  }>;
+function mapAiExtractedExamsPayload(
+  parsed: AiPdfExtractedExamResponse,
+  sourceLabel: string,
+  extractionMode: 'xml' | 'xml_plus_visual_pdf' | 'visual_pdf'
+): WordParseResult {
+  const docWarnings: string[] = Array.isArray(parsed.warnings)
+    ? parsed.warnings.filter((w) => typeof w === 'string' && w.trim().length > 0)
+    : [];
+
+  const usedNumbers = new Set<number>();
+  const exams: ParsedExamEntry[] = [];
+  const rawExams = Array.isArray(parsed.exams) ? parsed.exams : [];
+
+  for (let idx = 0; idx < rawExams.length; idx++) {
+    const item = rawExams[idx];
+    let examNum = Number(item.examNumber);
+    if (!Number.isInteger(examNum) || examNum < 1 || examNum > 50 || usedNumbers.has(examNum)) {
+      examNum = idx + 1;
+      while (usedNumbers.has(examNum)) examNum += 1;
+    }
+    usedNumbers.add(examNum);
+
+    const examText = normalizePlainMathOutsideDelimiters((item.fullText || '').trim());
+    if (examText.length < 60) continue;
+
+    const rubricText = normalizePlainMathOutsideDelimiters((item.rubricText || '').trim());
+    const { readingPassage, questions } = extractQuestionsFromExamText(examText);
+    const hasRubric = rubricText.length >= 30;
+    const examWarnings: string[] = Array.isArray(item.warnings)
+      ? item.warnings.filter((w) => typeof w === 'string' && w.trim().length > 0)
+      : [];
+
+    if (!hasRubric) {
+      examWarnings.push(
+        `Đề ${examNum} chưa tìm thấy Hướng dẫn chấm tương ứng trong tệp ${sourceLabel}.`
+      );
+    }
+
+    const cleanTitle =
+      (item.title || '').trim() || `Đề ôn luyện số ${String(examNum).padStart(2, '0')}`;
+
+    exams.push({
+      examNumber: examNum,
+      id: `de-${String(examNum).padStart(2, '0')}`,
+      title: cleanTitle,
+      fullText: examText,
+      readingPassage,
+      questions,
+      rubricText,
+      hasRubric,
+      isValid: examText.length >= 60,
+      warnings: examWarnings,
+    });
+  }
+
+  exams.sort((a, b) => a.examNumber - b.examNumber);
+
+  const declaredCount =
+    Number.isInteger(parsed.declaredExamCountInTitle) && parsed.declaredExamCountInTitle > 0
+      ? parsed.declaredExamCountInTitle
+      : null;
+
+  if (declaredCount !== null && declaredCount !== exams.length) {
+    docWarnings.push(
+      `Mâu thuẫn số lượng đề: Tiêu đề tài liệu ghi ${declaredCount} đề nhưng AI trích xuất được ${exams.length} đề thực tế.`
+    );
+  }
+
+  return {
+    declaredExamCountInTitle: declaredCount,
+    exams,
+    warnings: docWarnings,
+    rawTextLength: exams.reduce((acc, e) => acc + e.fullText.length + e.rubricText.length, 0),
+    analysisMode: 'ai',
+    extractionMode,
+    aiSummary:
+      (parsed.summary || '').trim() ||
+      `AI đã đọc sâu ${sourceLabel} (công thức chuẩn hóa LaTeX) và tách ${exams.length} đề thi cùng ${exams.filter((e) => e.hasRubric).length} hướng dẫn chấm.`,
+  };
 }
 
 /**
- * Primary PDF (.pdf) importer using @google/genai Interactions API:
- * extracts verbatim exam text & rubrics and standardizes EVERY mathematical equation/formula
- * (even PDF exports of Word OMML equations) into clean LaTeX ($...$ inline, $$...$$ display).
+ * Deep visual KIE extraction using Gemini Interactions API on the rendered Image-PDF
+ * (plus optional high-resolution embedded DOCX raster images) so equations, MathType screenshots,
+ * geometry diagrams, tables, MCQ options, and answer keys are transcribed cleanly into LaTeX.
  */
-export async function parseExamsFromPdf(buffer: Buffer): Promise<WordParseResult> {
-  if (!buffer || buffer.length < 100) {
-    return {
-      declaredExamCountInTitle: null,
-      exams: [],
-      warnings: ['Tệp PDF bị trống hoặc không hợp lệ.'],
-      rawTextLength: 0,
-      analysisMode: 'ai',
-      aiSummary: '',
-    };
+async function parseExamsWithGeminiVisualPdf(params: {
+  pdfBuffer?: Buffer;
+  sourceKind: 'docx' | 'pdf';
+  xmlHintText?: string;
+  extraImages?: DocxEmbeddedImage[];
+  thinkingLevel: 'medium' | 'high';
+}): Promise<WordParseResult | null> {
+  const { pdfBuffer, sourceKind, xmlHintText = '', extraImages = [], thinkingLevel } = params;
+  const hasPdf = Boolean(pdfBuffer && pdfBuffer.length >= 100);
+  const validExtraImages = extraImages
+    .filter((img) => img && img.bytes && img.bytes.length > 0 && img.bytes.length <= 1_800_000)
+    .slice(0, 8);
+
+  if (!hasPdf && validExtraImages.length === 0) {
+    return null;
   }
 
   let apiKeys: string[];
@@ -712,21 +737,55 @@ export async function parseExamsFromPdf(buffer: Buffer): Promise<WordParseResult
     throw new DocSplitterAiError(classifyDocSplitterError(err));
   }
 
-  const prompt = `Bạn là chuyên gia số hóa đề thi Toán THCS (Việt Nam) từ tệp PDF.
+  const hintSnippet = xmlHintText.trim().slice(0, 24_000);
+  const prompt = `Bạn là chuyên gia số hóa & trích xuất thông tin (KIE) đề thi Toán THCS (Việt Nam) từ tài liệu hình ảnh / PDF.
 
 NHIỆM VỤ:
-Đọc toàn bộ tệp PDF đính kèm (có thể chứa 1 hoặc nhiều đề thi Toán kèm Hướng dẫn chấm / Đáp án), trích xuất NGUYÊN VĂN nội dung từng đề và đáp án tương ứng, ĐỒNG THỜI CHUẨN HÓA MỌI CÔNG THỨC TOÁN HỌC sang cú pháp LaTeX chuẩn.
+Hãy QUAN SÁT KỸ TỪNG TRANG của tệp ${hasPdf ? 'PDF ảnh đính kèm' : 'hình ảnh đính kèm'}${validExtraImages.length > 0 ? ' (kèm các ảnh minh họa/công thức gốc trích xuất từ tệp Word)' : ''} và trích xuất ĐẦY ĐỦ, NGUYÊN VĂN mọi đề thi Toán + Hướng dẫn chấm / Đáp án, ĐỒNG THỜI CHUẨN HÓA TOÀN BỘ CÔNG THỨC TOÁN sang LaTeX chuẩn.
 
 QUY TẮC BẮT BUỘC:
-1. Chuẩn hóa công thức toán (tương đương chuẩn Word Equation OMML -> LaTeX):
-   - Công thức cùng dòng đặt trong cặp dấu \`$...$\` (ví dụ: \`$x^2 - 4x + 3 = 0$\`, \`$\\frac{x+1}{x-2}$\`, \`$\\sqrt{x+1}$\`, \`$\\widehat{ABC} = 60^\\circ$\`, \`$\\triangle ABC \\sim \\triangle DEF$\`, \`$\\overline{AB} \\perp \\overline{CD}$\`, \`$x \\ge 0$\`, \`$x \\ne 2$\`).
-   - Hệ phương trình hoặc công thức độc lập xuống dòng đặt trong cặp \`$$...$$\` (ví dụ: \`$$\\begin{cases} 2x + y = 5 \\\\ x - y = 1 \\end{cases}$$\`).
-   - KHÔNG làm mất số mũ, chỉ số dưới, phân số, dấu căn, ký hiệu góc, đoạn thẳng, độ, hay bất đẳng thức.
-2. Giữ nguyên văn tiếng Việt có dấu, đánh số câu hỏi (Phần I, Phần II, Câu 1, Câu 2...), điểm số từng câu, và định dạng bảng biểu điểm bằng dấu \`|\` giữa các cột.
-3. Tách chính xác từng đề (\`fullText\`) và ghép đúng Hướng dẫn chấm / Đáp án (\`rubricText\`) của đúng số đề đó (không lẫn đáp án vào \`fullText\`). Nếu đề không có đáp án trong PDF, để \`rubricText = ""\`.
-4. Nếu tiêu đề tài liệu ghi rõ số lượng đề, ghi vào \`declaredExamCountInTitle\` (ngược lại để 0). Không tự bịa thêm đề hoặc đáp án không có trong PDF.`;
+1. Chuẩn hóa công thức toán sang LaTeX:
+   - Công thức trong dòng đặt trong cặp \`$...$\` (ví dụ: \`$x^2 - 4x + 3 = 0$\`, \`$\\frac{x+1}{x-2}$\`, \`$\\sqrt{x+1}$\`, \`$\\widehat{ABC} = 60^\\circ$\`, \`$\\triangle ABC \\sim \\triangle DEF$\`, \`$AB \\perp CD$\`, \`$x \\ge 0$\`, \`$x \\ne 2$\`).
+   - Hệ phương trình hoặc công thức độc lập xuống dòng đặt trong \`$$...$$\` (ví dụ: \`$$\\begin{cases} 2x + y = 5 \\\\ x - y = 1 \\end{cases}$$\`).
+   - Đọc cẩn thận cả các công thức chụp ảnh (MathType/OLE/scan), số mũ, chỉ số dưới, dấu căn, phân số, ký hiệu góc, đoạn thẳng, độ.
+2. Hình vẽ hình học, đồ thị, bảng số liệu:
+   - KHÔNG bỏ qua hình vẽ và bảng! Chuyển bảng thành dạng hàng phân tách bằng dấu \`|\`.
+   - Với hình vẽ hình học / đồ thị / sơ đồ, mô tả đầy đủ thông số nhìn thấy trên hình (tên điểm, cạnh, góc, độ dài, tọa độ, nhãn...) trong ngoặc vuông dạng \`[Hình vẽ: ...]\` ngay sau câu hỏi tương ứng.
+   - Tuyệt đối KHÔNG để sót nhãn rỗng dạng \`[HÌNH ẢNH MINH HỌA #...]\`.
+3. Đủ 100% nội dung đề và đáp án:
+   - Giữ nguyên tiếng Việt có dấu, đánh số câu hỏi (Phần I Trắc nghiệm đủ đáp án A, B, C, D; Phần II Tự luận đủ ý a, b, c...), điểm số từng câu.
+   - Ghép đúng Hướng dẫn chấm / Đáp án (\`rubricText\`) vào đúng đề (\`fullText\`), KHÔNG lẫn đáp án vào \`fullText\`. Nếu đề không có đáp án, để \`rubricText = ""\`.
+4. Nếu tiêu đề tài liệu ghi rõ số lượng đề, ghi vào \`declaredExamCountInTitle\` (ngược lại để 0). Không tự bịa thêm đề hoặc đáp án không có trong tài liệu.${
+    hintSnippet
+      ? `\n\n=== VĂN BẢN THAM KHẢO TRÍCH XUẤT TỪ XML WORD (dùng để đối chiếu chính tả & công thức OMML) ===\n${hintSnippet}`
+      : ''
+  }`;
 
-  const pdfBase64 = buffer.toString('base64');
+  const inputBlocks: Array<
+    | { type: 'document'; mime_type: 'application/pdf'; data: string }
+    | { type: 'image'; mime_type: string; data: string }
+    | { type: 'text'; text: string }
+  > = [];
+
+  if (hasPdf && pdfBuffer) {
+    inputBlocks.push({
+      type: 'document',
+      mime_type: 'application/pdf',
+      data: pdfBuffer.toString('base64'),
+    });
+  }
+  for (const img of validExtraImages) {
+    inputBlocks.push({
+      type: 'image',
+      mime_type: img.mimeType || 'image/png',
+      data: Buffer.from(img.bytes).toString('base64'),
+    });
+  }
+  inputBlocks.push({
+    type: 'text',
+    text: prompt,
+  });
+
   let rawOutputText = '';
   let lastDocErr: unknown;
 
@@ -735,19 +794,9 @@ QUY TẮC BẮT BUỘC:
     try {
       const interaction = await ai.interactions.create({
         model: GEMINI_DOC_MODEL,
-        input: [
-          {
-            type: 'document',
-            mime_type: 'application/pdf',
-            data: pdfBase64,
-          },
-          {
-            type: 'text',
-            text: prompt,
-          },
-        ],
+        input: inputBlocks,
         store: false,
-        generation_config: { thinking_level: 'low' },
+        generation_config: { thinking_level: thinkingLevel },
         response_format: {
           type: 'text',
           mime_type: 'application/json',
@@ -808,86 +857,254 @@ QUY TẮC BẮT BUỘC:
   try {
     parsed = JSON.parse(stripJsonCodeFence(rawOutputText || '{}')) as AiPdfExtractedExamResponse;
   } catch {
+    return null;
+  }
+
+  const mode = sourceKind === 'docx' ? 'xml_plus_visual_pdf' : 'visual_pdf';
+  const mapped = mapAiExtractedExamsPayload(
+    parsed,
+    sourceKind === 'docx' ? 'bản ảnh PDF của tệp Word' : 'PDF',
+    mode
+  );
+  return mapped.exams.length > 0 ? mapped : null;
+}
+
+/**
+ * Primary Word (.docx) importer: parses native Word document XML directly via JSZip + XMLParser
+ * so every Word Equation (OMML <m:oMath> / <m:oMathPara>) is converted cleanly into LaTeX
+ * ($...$ / $$...$$). Automatically escalates to visual Image-PDF KIE via Gemini when the file
+ * contains embedded images, MathType/OLE objects, shapes, or incomplete text extraction.
+ */
+export async function parseExamsFromDocx(
+  buffer: Buffer,
+  options?: ExamDocumentParseOptions
+): Promise<WordParseResult> {
+  const baseWarnings: string[] = [];
+  let structuredText = '';
+  let ommlCount = 0;
+  let mediaCount = 0;
+  let oleObjectCount = 0;
+  let shapeCount = 0;
+  let isDetailedText = false;
+  let embeddedImages: DocxEmbeddedImage[] = [];
+
+  try {
+    const ommlRes = await extractTextWithOmmlFromDocxBuffer(buffer);
+    ommlCount = ommlRes.ommlCount;
+    mediaCount = ommlRes.mediaCount;
+    oleObjectCount = ommlRes.oleObjectCount;
+    shapeCount = ommlRes.shapeCount;
+    isDetailedText = ommlRes.isDetailedText;
+    embeddedImages = ommlRes.embeddedImages || [];
+    if (ommlRes.usedXmlParser && ommlRes.text.trim().length > 0) {
+      structuredText = ommlRes.text;
+    }
+  } catch {
+    // Fall through to mammoth fallback
+  }
+
+  if (!structuredText) {
+    try {
+      const htmlResult = await mammoth.convertToHtml({ buffer });
+      structuredText = normalizePlainMathOutsideDelimiters(
+        htmlToStructuredText(htmlResult.value || '')
+      );
+
+      if (htmlResult.messages.length > 0) {
+        const seriousWarnings = htmlResult.messages
+          .filter((msg) => msg.type === 'warning' || msg.type === 'error')
+          .slice(0, 5);
+        for (const w of seriousWarnings) {
+          baseWarnings.push(`Lưu ý đọc định dạng Word: ${w.message}`);
+        }
+      }
+    } catch {
+      // Allow visual PDF escalation below if text extraction fails completely
+    }
+  }
+
+  const hasVisualAssets = mediaCount > 0 || oleObjectCount > 0 || shapeCount > 0;
+  const shouldEscalateVisualPdf =
+    Boolean(options?.needsDeepPdfRead) ||
+    !isDetailedText ||
+    hasVisualAssets ||
+    structuredText.length < 400;
+  const hasVisualInput =
+    Boolean(options?.visualPdfBuffer && options.visualPdfBuffer.length >= 100) ||
+    embeddedImages.length > 0;
+
+  if (shouldEscalateVisualPdf && hasVisualInput) {
+    const visualNoteParts: string[] = [];
+    if (mediaCount > 0) visualNoteParts.push(`${mediaCount} ảnh nhúng`);
+    if (oleObjectCount > 0) visualNoteParts.push(`${oleObjectCount} đối tượng MathType/OLE`);
+    if (shapeCount > 0) visualNoteParts.push(`${shapeCount} hình vẽ/hộp chữ`);
+    const visualNote = ` Đã đọc sâu bằng bản ảnh PDF (${visualNoteParts.join(', ') || 'bảo toàn bố cục'}) để xuất trọn vẹn 1 bản LaTeX chi tiết.`;
+
+    let visualRes = await parseExamsWithGeminiVisualPdf({
+      pdfBuffer: options?.visualPdfBuffer,
+      sourceKind: 'docx',
+      xmlHintText: structuredText,
+      extraImages: embeddedImages,
+      thinkingLevel: 'medium',
+    });
+
+    if (!isParsedResultDetailedEnough(visualRes, structuredText.length)) {
+      const retryRes = await parseExamsWithGeminiVisualPdf({
+        pdfBuffer: options?.visualPdfBuffer,
+        sourceKind: 'docx',
+        xmlHintText: structuredText,
+        extraImages: embeddedImages,
+        thinkingLevel: 'high',
+      });
+      if (retryRes && retryRes.exams.length > 0) {
+        visualRes = retryRes;
+      }
+    }
+
+    if (visualRes && visualRes.exams.length > 0) {
+      visualRes.warnings = [...baseWarnings, ...visualRes.warnings];
+      visualRes.aiSummary = `${visualRes.aiSummary}${visualNote}`.trim();
+      visualRes.extractionMode = 'xml_plus_visual_pdf';
+      return visualRes;
+    }
+  }
+
+  const declaredCount = detectDeclaredExamCount(structuredText);
+
+  if (!structuredText || structuredText.length < 80) {
     return {
-      declaredExamCountInTitle: null,
+      declaredExamCountInTitle: declaredCount,
       exams: [],
-      warnings: ['AI chưa đọc được cấu trúc văn bản từ tệp PDF này. Cô/thầy thử lưu PDF dạng văn bản (không phải ảnh scan mờ) hoặc dùng tệp Word (.docx).'],
-      rawTextLength: 0,
-      analysisMode: 'ai',
+      warnings: ['Tệp Word không có nội dung văn bản đọc được hoặc tệp bị trống.'],
+      rawTextLength: structuredText.length,
+      analysisMode: 'fallback',
+      extractionMode: 'xml',
       aiSummary: '',
     };
   }
 
-  const docWarnings: string[] = Array.isArray(parsed.warnings)
-    ? parsed.warnings.filter((w) => typeof w === 'string' && w.trim().length > 0)
-    : [];
+  const lines = structuredText.split('\n');
+  const ommlNote =
+    ommlCount > 0
+      ? ` Đã đọc trực tiếp ${ommlCount} công thức Word Equation (OMML) và chuẩn hóa sang LaTeX.`
+      : '';
 
-  const usedNumbers = new Set<number>();
-  const exams: ParsedExamEntry[] = [];
-  const rawExams = Array.isArray(parsed.exams) ? parsed.exams : [];
-
-  for (let idx = 0; idx < rawExams.length; idx++) {
-    const item = rawExams[idx];
-    let examNum = Number(item.examNumber);
-    if (!Number.isInteger(examNum) || examNum < 1 || examNum > 50 || usedNumbers.has(examNum)) {
-      examNum = idx + 1;
-      while (usedNumbers.has(examNum)) examNum += 1;
+  // Step 1: Run AI-powered verbatim splitting; surface quota/cooldown error instead of silently masking it
+  const aiResult = await analyzeDocxWithGemini(lines, declaredCount);
+  if (aiResult && aiResult.exams.length > 0) {
+    if (!isParsedResultDetailedEnough(aiResult, structuredText.length) && hasVisualInput) {
+      const deepRes = await parseExamsWithGeminiVisualPdf({
+        pdfBuffer: options?.visualPdfBuffer,
+        sourceKind: 'docx',
+        xmlHintText: structuredText,
+        extraImages: embeddedImages,
+        thinkingLevel: 'high',
+      });
+      if (deepRes && deepRes.exams.length > 0) {
+        deepRes.warnings = [...baseWarnings, ...deepRes.warnings];
+        deepRes.aiSummary = `${deepRes.aiSummary} Đã tự động nâng cấp đọc sâu bằng bản ảnh PDF (LaTeX đầy đủ).`.trim();
+        deepRes.extractionMode = 'xml_plus_visual_pdf';
+        return deepRes;
+      }
     }
-    usedNumbers.add(examNum);
-
-    const examText = normalizePlainMathOutsideDelimiters((item.fullText || '').trim());
-    if (examText.length < 60) continue;
-
-    const rubricText = normalizePlainMathOutsideDelimiters((item.rubricText || '').trim());
-    const { readingPassage, questions } = extractQuestionsFromExamText(examText);
-    const hasRubric = rubricText.length >= 30;
-    const examWarnings: string[] = Array.isArray(item.warnings)
-      ? item.warnings.filter((w) => typeof w === 'string' && w.trim().length > 0)
-      : [];
-
-    if (!hasRubric) {
-      examWarnings.push(`Đề ${examNum} chưa tìm thấy Hướng dẫn chấm tương ứng trong tệp PDF.`);
-    }
-
-    const cleanTitle =
-      (item.title || '').trim() || `Đề ôn luyện số ${String(examNum).padStart(2, '0')}`;
-
-    exams.push({
-      examNumber: examNum,
-      id: `de-${String(examNum).padStart(2, '0')}`,
-      title: cleanTitle,
-      fullText: examText,
-      readingPassage,
-      questions,
-      rubricText,
-      hasRubric,
-      isValid: examText.length >= 60,
-      warnings: examWarnings,
-    });
+    aiResult.warnings = [...baseWarnings, ...aiResult.warnings];
+    aiResult.aiSummary = `${aiResult.aiSummary}${ommlNote}`.trim();
+    aiResult.extractionMode = 'xml';
+    return aiResult;
   }
 
-  exams.sort((a, b) => a.examNumber - b.examNumber);
+  // Step 2: Only if AI returned empty structure without error, fall back to regex structure detection
+  const fallbackRes = parseExamsWithRegexFallback(
+    lines,
+    declaredCount !== null ? [declaredCount] : [],
+    baseWarnings
+  );
+  fallbackRes.aiSummary = `${fallbackRes.aiSummary}${ommlNote}`.trim();
+  fallbackRes.extractionMode = 'xml';
+  return fallbackRes;
+}
 
-  const declaredCount =
-    Number.isInteger(parsed.declaredExamCountInTitle) && parsed.declaredExamCountInTitle > 0
-      ? parsed.declaredExamCountInTitle
-      : null;
+interface AiPdfExtractedExamResponse {
+  declaredExamCountInTitle: number;
+  summary: string;
+  warnings: string[];
+  exams: Array<{
+    examNumber: number;
+    title: string;
+    fullText: string;
+    rubricText: string;
+    warnings: string[];
+  }>;
+}
 
-  if (declaredCount !== null && declaredCount !== exams.length) {
-    docWarnings.push(
-      `Mâu thuẫn số lượng đề: Tiêu đề tài liệu ghi ${declaredCount} đề nhưng AI trích xuất được ${exams.length} đề thực tế.`
-    );
+/**
+ * Primary PDF (.pdf) importer using @google/genai Interactions API:
+ * extracts verbatim exam text & rubrics and standardizes EVERY mathematical equation/formula
+ * into clean LaTeX ($...$ inline, $$...$$ display). Automatically runs a high-thinking
+ * visual Image-PDF second pass when Pass 1 misses details, rubrics, or scanned formulas.
+ */
+export async function parseExamsFromPdf(
+  buffer: Buffer,
+  options?: ExamDocumentParseOptions
+): Promise<WordParseResult> {
+  if (!buffer || buffer.length < 100) {
+    return {
+      declaredExamCountInTitle: null,
+      exams: [],
+      warnings: ['Tệp PDF bị trống hoặc không hợp lệ.'],
+      rawTextLength: 0,
+      analysisMode: 'ai',
+      extractionMode: 'visual_pdf',
+      aiSummary: '',
+    };
+  }
+
+  const visualPdf =
+    options?.visualPdfBuffer && options.visualPdfBuffer.length >= 100
+      ? options.visualPdfBuffer
+      : buffer;
+  const pass1Buffer = options?.needsDeepPdfRead ? visualPdf : buffer;
+
+  // Pass 1: medium thinking KIE extraction
+  const pass1 = await parseExamsWithGeminiVisualPdf({
+    pdfBuffer: pass1Buffer,
+    sourceKind: 'pdf',
+    thinkingLevel: 'medium',
+  });
+
+  if (isParsedResultDetailedEnough(pass1, 0) && pass1) {
+    pass1.extractionMode = 'visual_pdf';
+    return pass1;
+  }
+
+  // Pass 2: high thinking escalation on rendered Image-PDF for scanned/complex documents
+  const pass2 = await parseExamsWithGeminiVisualPdf({
+    pdfBuffer: visualPdf,
+    sourceKind: 'pdf',
+    thinkingLevel: 'high',
+  });
+
+  if (pass2 && pass2.exams.length > 0) {
+    pass2.extractionMode = 'visual_pdf';
+    pass2.aiSummary = `${pass2.aiSummary} Đã chạy vòng đọc sâu KIE (thinking cao) trên bản ảnh PDF.`.trim();
+    return pass2;
+  }
+
+  if (pass1 && pass1.exams.length > 0) {
+    pass1.extractionMode = 'visual_pdf';
+    return pass1;
   }
 
   return {
-    declaredExamCountInTitle: declaredCount,
-    exams,
-    warnings: docWarnings,
-    rawTextLength: exams.reduce((acc, e) => acc + e.fullText.length + e.rubricText.length, 0),
+    declaredExamCountInTitle: null,
+    exams: [],
+    warnings: [
+      'AI chưa đọc được cấu trúc chi tiết từ tệp PDF này. Cô/thầy thử kiểm tra độ rõ nét của bản PDF hoặc dùng tệp Word (.docx).',
+    ],
+    rawTextLength: 0,
     analysisMode: 'ai',
-    aiSummary:
-      (parsed.summary || '').trim() ||
-      `AI đã trích xuất từ PDF được ${exams.length} đề thi (công thức toán đã chuẩn hóa sang LaTeX) và ${exams.filter((e) => e.hasRubric).length} hướng dẫn chấm.`,
+    extractionMode: 'visual_pdf',
+    aiSummary: '',
   };
 }
 
@@ -896,11 +1113,12 @@ QUY TẮC BẮT BUỘC:
  */
 export async function parseExamsFromDocument(
   buffer: Buffer,
-  filename: string
+  filename: string,
+  options?: ExamDocumentParseOptions
 ): Promise<WordParseResult> {
   const lower = (filename || '').toLowerCase();
   if (lower.endsWith('.pdf')) {
-    return parseExamsFromPdf(buffer);
+    return parseExamsFromPdf(buffer, options);
   }
-  return parseExamsFromDocx(buffer);
+  return parseExamsFromDocx(buffer, options);
 }

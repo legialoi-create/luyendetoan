@@ -33,7 +33,8 @@ function clearWatchdog() {
 async function saveActiveJob(job) {
   inMemoryJob = job;
   try {
-    await chrome.storage.local.set({ [JOB_STORAGE_KEY]: job });
+    // Only persist lightweight metadata to disk — keep heavy multi-MB base64 PDF strictly in RAM
+    await chrome.storage.local.set({ [JOB_STORAGE_KEY]: stripHeavyAttachmentFields(job) });
   } catch (err) {
     console.warn('Không thể ghi chrome.storage.local, dùng bộ nhớ tạm Service Worker:', err);
   }
@@ -137,9 +138,19 @@ async function openOrReuseGeminiTab(targetUrl) {
   try {
     const existingTabs = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
     if (existingTabs && existingTabs.length > 0 && existingTabs[0].id) {
-      const tabId = existingTabs[0].id;
+      const existing = existingTabs[0];
+      const tabId = existing.id;
+      const curUrl = String(existing.url || '');
+      // Avoid slow full reload when an active Gemini /app tab is already open — automator clicks New Chat inside SPA
+      const alreadyOnTarget =
+        curUrl.startsWith(targetUrl) ||
+        (targetUrl === 'https://gemini.google.com/app' && curUrl.startsWith('https://gemini.google.com/app'));
+      if (alreadyOnTarget) {
+        await chrome.tabs.update(tabId, { active: true });
+        return tabId;
+      }
       await chrome.tabs.update(tabId, { url: targetUrl, active: true });
-      await waitForTabLoaded(tabId, 18000);
+      await waitForTabLoaded(tabId, 16000);
       return tabId;
     }
   } catch {
@@ -147,7 +158,7 @@ async function openOrReuseGeminiTab(targetUrl) {
   }
   const createdTab = await chrome.tabs.create({ url: targetUrl, active: true });
   if (createdTab.id) {
-    await waitForTabLoaded(createdTab.id, 20000);
+    await waitForTabLoaded(createdTab.id, 18000);
   }
   return createdTab.id;
 }
@@ -389,13 +400,13 @@ async function attachFileInMainWorld(tabId, dataUrl, fileName, mimeType) {
         try {
           window.__geminiInterceptedFileInput = null;
           const uploadTriggers = queryAllDeep(
-            'button[aria-label*="Add"], button[aria-label*="Thêm"], button[aria-label*="Upload"], button[aria-label*="Tải"], button[mattooltip*="Add"], button[mattooltip*="Upload"], [data-test-id*="upload"], [data-test-id*="add-file"], .upload-card-button',
+            'button[aria-label*="Open upload file menu"], button[aria-label*="Upload file"], button[aria-label*="Add"], button[aria-label*="Thêm"], button[aria-label*="Upload"], button[aria-label*="Tải"], button[mattooltip*="Add"], button[mattooltip*="Upload"], [data-test-id*="upload-file"], [data-test-id*="upload"], [data-test-id*="add-file"], .upload-card-button',
             composerArea
           ).filter((el) => isVisible(el) && !isInSidebar(el));
 
           for (const btn of uploadTriggers) {
             btn.click();
-            await sleep(320);
+            await sleep(240);
 
             input = window.__geminiInterceptedFileInput || pickBestFileInput();
             if (input) break;
@@ -516,8 +527,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         attachmentDataUrl,
         attachmentFileName,
         attachmentMimeType,
-        imageDataUrl: attachmentDataUrl,
-        imageFileName: attachmentFileName,
         sourceTabId,
         sourceFrameId,
         geminiTabId: null,
@@ -657,10 +666,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       const outcome = await attachFileInMainWorld(tabId, dataUrl, fileName, mimeType);
-      // Giải phóng ngay chuỗi base64 PDF lớn khỏi RAM và storage sau khi đã gắn xong vào Gemini
-      const active = await getActiveJob();
-      if (active && outcome?.attached) {
-        await saveActiveJob(stripHeavyAttachmentFields(active));
+      // Giải phóng ngay chuỗi base64 PDF lớn khỏi RAM sau khi đã gắn xong vào Gemini
+      if (outcome?.attached && inMemoryJob) {
+        const stripped = stripHeavyAttachmentFields(inMemoryJob);
+        await saveActiveJob(stripped);
       }
       sendResponse({ ok: true, ...outcome });
     })().catch((err) => {

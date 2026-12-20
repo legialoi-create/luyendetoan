@@ -1298,22 +1298,36 @@ app.get('/api/teacher/exams', requireTeacherAuth(), (_req, res) => {
 app.post(
   '/api/teacher/exams/import-docx',
   requireTeacherAuth(),
-  memoryDocUpload.single('file'),
+  memoryDocUpload.fields([
+    { name: 'file', maxCount: 1 },
+    { name: 'visualPdf', maxCount: 1 },
+  ]),
   async (req: AuthenticatedTeacherRequest, res) => {
-    if (!req.file) {
+    const fileMap = req.files as Record<string, Express.Multer.File[]> | undefined;
+    const mainFile = fileMap?.file?.[0];
+    const visualPdfFile = fileMap?.visualPdf?.[0];
+    if (!mainFile) {
       res.status(400).json({ error: 'Vui lòng chọn tệp Word (.docx) hoặc PDF (.pdf).' });
       return;
     }
-    const ext = path.extname(req.file.originalname || '').toLowerCase();
+    const ext = path.extname(mainFile.originalname || '').toLowerCase();
     if (ext !== '.docx' && ext !== '.pdf') {
       res.status(400).json({ error: 'Chỉ hỗ trợ tệp Word (.docx) hoặc tệp PDF (.pdf).' });
       return;
     }
 
     const gradeLevel = parseGradeLevelInput(req.body?.gradeLevel, 7);
+    const needsDeepPdfRead = String(req.body?.needsDeepPdfRead || '').toLowerCase() === 'true';
 
     try {
-      const parsed = await parseExamsFromDocument(req.file.buffer, req.file.originalname || '');
+      const parsed = await parseExamsFromDocument(
+        mainFile.buffer,
+        mainFile.originalname || '',
+        {
+          visualPdfBuffer: visualPdfFile?.buffer,
+          needsDeepPdfRead,
+        }
+      );
       if (parsed.exams.length === 0) {
         res.status(400).json({
           error: parsed.warnings[0] || 'Không trích xuất được đề nào từ tệp đã tải lên.',
@@ -1388,7 +1402,7 @@ app.post(
             JSON.stringify(ex.questions),
             ex.isValid ? 1 : 0,
             ex.hasRubric ? 1 : 0,
-            req.file!.originalname,
+            mainFile.originalname,
             now,
             now
           );
@@ -1399,19 +1413,20 @@ app.post(
           }
         }
 
-        setConfig('word_source_filename', req.file!.originalname);
-        setConfig(`word_source_filename_k${gradeLevel}`, req.file!.originalname);
+        setConfig('word_source_filename', mainFile.originalname);
+        setConfig(`word_source_filename_k${gradeLevel}`, mainFile.originalname);
         db.prepare("DELETE FROM system_config WHERE key = 'declared_exam_count'").run();
         setImportWarnings(issues);
       });
 
       tx();
 
-      logAudit('teacher', req.teacher!.username, 'docx_exams_imported', 'exams', req.file.originalname, {
+      logAudit('teacher', req.teacher!.username, 'docx_exams_imported', 'exams', mainFile.originalname, {
         gradeLevel,
         extractedCount: parsed.exams.length,
         rubricsCount: parsed.exams.filter((e) => e.hasRubric).length,
         analysisMode: parsed.analysisMode,
+        extractionMode: parsed.extractionMode || 'xml',
         declaredExamCountInTitle: parsed.declaredExamCountInTitle,
       });
 
@@ -1421,6 +1436,7 @@ app.post(
         extractedCount: parsed.exams.length,
         rubricsCount: parsed.exams.filter((e) => e.hasRubric).length,
         analysisMode: parsed.analysisMode,
+        extractionMode: parsed.extractionMode || 'xml',
         aiSummary: parsed.aiSummary,
         declaredExamCountInTitle: parsed.declaredExamCountInTitle,
         warnings: parsed.warnings,
@@ -2089,70 +2105,85 @@ app.get('/api/ai/parse-exams/status', (_req, res) => {
   res.json({ cooldown: getDocSplitterAiCooldown() });
 });
 
-app.post('/api/ai/parse-exams', memoryDocUpload.single('file'), async (req, res) => {
-  if (!req.file) {
-    res.status(400).json({ error: 'Vui lòng chọn tệp Word (.docx) hoặc PDF (.pdf).' });
-    return;
-  }
-  const ext = path.extname(req.file.originalname || '').toLowerCase();
-  if (ext !== '.docx' && ext !== '.pdf') {
-    res.status(400).json({ error: 'Chỉ hỗ trợ tệp Word (.docx) hoặc tệp PDF (.pdf).' });
-    return;
-  }
-  const rawGrade = Number(req.body?.gradeLevel);
-  const gradeLevel = [6, 7, 8, 9].includes(rawGrade) ? rawGrade : 7;
+app.post(
+  '/api/ai/parse-exams',
+  memoryDocUpload.fields([
+    { name: 'file', maxCount: 1 },
+    { name: 'visualPdf', maxCount: 1 },
+  ]),
+  async (req, res) => {
+    const fileMap = req.files as Record<string, Express.Multer.File[]> | undefined;
+    const mainFile = fileMap?.file?.[0];
+    const visualPdfFile = fileMap?.visualPdf?.[0];
+    if (!mainFile) {
+      res.status(400).json({ error: 'Vui lòng chọn tệp Word (.docx) hoặc PDF (.pdf).' });
+      return;
+    }
+    const ext = path.extname(mainFile.originalname || '').toLowerCase();
+    if (ext !== '.docx' && ext !== '.pdf') {
+      res.status(400).json({ error: 'Chỉ hỗ trợ tệp Word (.docx) hoặc tệp PDF (.pdf).' });
+      return;
+    }
+    const rawGrade = Number(req.body?.gradeLevel);
+    const gradeLevel = [6, 7, 8, 9].includes(rawGrade) ? rawGrade : 7;
+    const needsDeepPdfRead = String(req.body?.needsDeepPdfRead || '').toLowerCase() === 'true';
 
-  try {
-    const parsed = await parseExamsFromDocument(req.file.buffer, req.file.originalname || '');
-    if (parsed.exams.length === 0) {
-      res.status(400).json({
-        error: parsed.warnings[0] || 'Không trích xuất được đề nào từ tệp đã tải lên.',
+    try {
+      const parsed = await parseExamsFromDocument(mainFile.buffer, mainFile.originalname || '', {
+        visualPdfBuffer: visualPdfFile?.buffer,
+        needsDeepPdfRead,
+      });
+      if (parsed.exams.length === 0) {
+        res.status(400).json({
+          error: parsed.warnings[0] || 'Không trích xuất được đề nào từ tệp đã tải lên.',
+          warnings: parsed.warnings,
+        });
+        return;
+      }
+
+      const sourceFilename = mainFile.originalname || `de-toan${ext}`;
+      const exams = parsed.exams.map((entry) => {
+        const numStr = String(entry.examNumber).padStart(2, '0');
+        const examId = gradeLevel === 7 ? `de-${numStr}` : `k${gradeLevel}-de-${numStr}`;
+        const rubricText = (entry.rubricText || '').trim();
+        return {
+          id: examId,
+          gradeLevel,
+          examNumber: entry.examNumber,
+          title: entry.title,
+          fullText: entry.fullText,
+          readingPassage: entry.readingPassage,
+          questions: entry.questions,
+          isValid: entry.isValid,
+          hasRubric: rubricText.length > 0,
+          rubricText,
+          encryptedRubric: encryptRubric(rubricText),
+          sourceFilename,
+        };
+      });
+
+      res.json({
+        exams,
+        declaredExamCountInTitle: parsed.declaredExamCountInTitle,
         warnings: parsed.warnings,
+        wordFilename: sourceFilename,
+        analysisMode: parsed.analysisMode,
+        extractionMode: parsed.extractionMode || (ext === '.pdf' ? 'visual_pdf' : 'xml'),
+        aiSummary: parsed.aiSummary,
       });
-      return;
+    } catch (err) {
+      if (err instanceof DocSplitterAiError) {
+        res.status(err.cooldown.httpStatus).json({
+          error: err.cooldown.reason,
+          aiStatus: err.cooldown,
+        });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Lỗi đọc tệp Word.';
+      res.status(500).json({ error: msg });
     }
-
-    const sourceFilename = req.file.originalname || `de-toan${ext}`;
-    const exams = parsed.exams.map((entry) => {
-      const numStr = String(entry.examNumber).padStart(2, '0');
-      const examId = gradeLevel === 7 ? `de-${numStr}` : `k${gradeLevel}-de-${numStr}`;
-      const rubricText = (entry.rubricText || '').trim();
-      return {
-        id: examId,
-        gradeLevel,
-        examNumber: entry.examNumber,
-        title: entry.title,
-        fullText: entry.fullText,
-        readingPassage: entry.readingPassage,
-        questions: entry.questions,
-        isValid: entry.isValid,
-        hasRubric: rubricText.length > 0,
-        rubricText,
-        encryptedRubric: encryptRubric(rubricText),
-        sourceFilename,
-      };
-    });
-
-    res.json({
-      exams,
-      declaredExamCountInTitle: parsed.declaredExamCountInTitle,
-      warnings: parsed.warnings,
-      wordFilename: sourceFilename,
-      analysisMode: parsed.analysisMode,
-      aiSummary: parsed.aiSummary,
-    });
-  } catch (err) {
-    if (err instanceof DocSplitterAiError) {
-      res.status(err.cooldown.httpStatus).json({
-        error: err.cooldown.reason,
-        aiStatus: err.cooldown,
-      });
-      return;
-    }
-    const msg = err instanceof Error ? err.message : 'Lỗi đọc tệp Word.';
-    res.status(500).json({ error: msg });
   }
-});
+);
 
 app.post('/api/ai/encrypt-rubric', (req, res) => {
   const rubricText = typeof req.body?.rubricText === 'string' ? req.body.rubricText : '';
@@ -3203,6 +3234,123 @@ app.post('/api/storage/teacher-mirror', async (req, res) => {
     syncedToDrive = syncRes.syncedToDrive;
   }
   res.json({ ok: true, syncedToDrive });
+});
+
+const EXAM_VISUAL_DRIVE_FOLDER = '04_DeThi_AnhPDF';
+const memExamVisuals = new Map<string, { updatedMs: number; data: Record<string, unknown> }>();
+
+function sanitizeExamVisualId(raw: unknown): string {
+  return String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+}
+
+app.get('/api/storage/exam-visual', async (req, res) => {
+  const teacher = await verifyFirebaseTeacherRequest(req);
+  if (!teacher) {
+    res.status(401).json({ available: false, error: 'Yêu cầu tài khoản giáo viên hợp lệ.' });
+    return;
+  }
+  const webhookUrl = parseValidDriveWebhook(req.query.webhook);
+
+  if (String(req.query.list || '') === '1') {
+    const byId = new Map<string, Record<string, unknown>>();
+    for (const [id, entry] of memExamVisuals.entries()) {
+      byId.set(id, entry.data);
+    }
+    if (webhookUrl) {
+      const items = await driveListJsonSafe(webhookUrl, EXAM_VISUAL_DRIVE_FOLDER, 200);
+      for (const item of items) {
+        const id = sanitizeExamVisualId(item.examId);
+        if (id && !byId.has(id)) {
+          byId.set(id, item);
+          memExamVisuals.set(id, { updatedMs: Date.now(), data: item });
+        }
+      }
+    }
+    res.json({ items: Array.from(byId.values()) });
+    return;
+  }
+
+  const examId = sanitizeExamVisualId(req.query.examId);
+  if (!examId) {
+    res.status(400).json({ available: false, error: 'Thiếu mã đề thi.' });
+    return;
+  }
+
+  const cached = memExamVisuals.get(examId);
+  if (cached) {
+    res.json({ available: true, source: 'memory', meta: cached.data });
+    return;
+  }
+
+  if (webhookUrl) {
+    const driveMeta = await driveGetJsonSafe(webhookUrl, EXAM_VISUAL_DRIVE_FOLDER, `${examId}.json`);
+    if (driveMeta) {
+      memExamVisuals.set(examId, { updatedMs: Date.now(), data: driveMeta });
+      res.json({ available: true, source: 'drive', meta: driveMeta });
+      return;
+    }
+  }
+
+  res.json({ available: false });
+});
+
+app.post('/api/storage/exam-visual', async (req, res) => {
+  const teacher = await verifyFirebaseTeacherRequest(req);
+  if (!teacher) {
+    res.status(401).json({ ok: false, error: 'Yêu cầu tài khoản giáo viên hợp lệ.' });
+    return;
+  }
+  const webhookUrl = parseValidDriveWebhook(req.body?.webhookUrl);
+  const rawMeta = req.body?.meta && typeof req.body.meta === 'object' ? req.body.meta : req.body;
+  const examId = sanitizeExamVisualId(rawMeta?.examId);
+  if (!examId) {
+    res.status(400).json({ ok: false, error: 'Mã đề thi không hợp lệ.' });
+    return;
+  }
+
+  const pdfFileId = parseValidDriveFileId(rawMeta?.pdfFileId) || '';
+  const meta: Record<string, unknown> = {
+    examId,
+    gradeLevel: Number(rawMeta?.gradeLevel) || 7,
+    pdfFileId,
+    pdfUrl: String(
+      rawMeta?.pdfUrl ||
+        (pdfFileId ? `https://drive.google.com/uc?export=download&id=${pdfFileId}` : '')
+    ).slice(0, 500),
+    pageCount: Math.max(0, Math.min(200, Number(rawMeta?.pageCount) || 0)),
+    sourceFilename: String(rawMeta?.sourceFilename || '').slice(0, 200),
+    hasLaTeX: rawMeta?.hasLaTeX !== false,
+    extractionMode: String(rawMeta?.extractionMode || 'visual_pdf').slice(0, 40),
+    updatedAt: new Date().toISOString(),
+  };
+
+  memExamVisuals.set(examId, { updatedMs: Date.now(), data: meta });
+  let syncedToDrive = false;
+  if (webhookUrl) {
+    const syncRes = await drivePutJsonSafe(webhookUrl, EXAM_VISUAL_DRIVE_FOLDER, `${examId}.json`, meta);
+    syncedToDrive = syncRes.syncedToDrive;
+  }
+  res.json({ ok: true, syncedToDrive, meta });
+});
+
+app.delete('/api/storage/exam-visual/:examId', async (req, res) => {
+  const teacher = await verifyFirebaseTeacherRequest(req);
+  if (!teacher) {
+    res.status(401).json({ ok: false, error: 'Yêu cầu tài khoản giáo viên hợp lệ.' });
+    return;
+  }
+  const examId = sanitizeExamVisualId(req.params.examId);
+  const webhookUrl = parseValidDriveWebhook(req.query.webhook);
+  if (!examId) {
+    res.status(400).json({ ok: false, error: 'Mã đề thi không hợp lệ.' });
+    return;
+  }
+  memExamVisuals.delete(examId);
+  let deletedOnDrive = false;
+  if (webhookUrl) {
+    deletedOnDrive = await driveDeleteJsonSafe(webhookUrl, EXAM_VISUAL_DRIVE_FOLDER, `${examId}.json`);
+  }
+  res.json({ ok: true, deletedOnDrive });
 });
 
 // ============================================================================

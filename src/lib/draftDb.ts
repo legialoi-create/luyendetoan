@@ -85,6 +85,15 @@ export interface TempGradingPdfRecord {
   lastAccessedAt: string;
 }
 
+export interface ExamVisualPdfRecord {
+  examId: string;
+  fileName: string;
+  blob: Blob;
+  pageCount: number;
+  sourceFilename: string;
+  updatedAt: string;
+}
+
 interface ToanThcsDB extends DBSchema {
   drafts: {
     key: string;
@@ -102,11 +111,16 @@ interface ToanThcsDB extends DBSchema {
     key: string;
     value: TempGradingPdfRecord;
   };
+  exam_visual_pdfs: {
+    key: string;
+    value: ExamVisualPdfRecord;
+  };
 }
 
 const DB_NAME = 'toan_thcs_store';
 const LEGACY_DB_NAME = 'nguvan7_student_store';
 const MAX_TEMP_GRADING_PDFS = 5;
+const MAX_EXAM_VISUAL_PDFS = 30;
 
 let dbPromise: Promise<IDBPDatabase<ToanThcsDB>> | null = null;
 let legacyMigrated = false;
@@ -143,7 +157,7 @@ async function migrateLegacyStoreIfNeeded(targetDb: IDBPDatabase<ToanThcsDB>): P
 
 function getDraftDb(): Promise<IDBPDatabase<ToanThcsDB>> {
   if (!dbPromise) {
-    dbPromise = openDB<ToanThcsDB>(DB_NAME, 1, {
+    dbPromise = openDB<ToanThcsDB>(DB_NAME, 2, {
       upgrade(db) {
         if (!db.objectStoreNames.contains('drafts')) {
           db.createObjectStore('drafts', { keyPath: 'key' });
@@ -156,6 +170,9 @@ function getDraftDb(): Promise<IDBPDatabase<ToanThcsDB>> {
         }
         if (!db.objectStoreNames.contains('temp_grading_pdfs')) {
           db.createObjectStore('temp_grading_pdfs', { keyPath: 'submissionId' });
+        }
+        if (!db.objectStoreNames.contains('exam_visual_pdfs')) {
+          db.createObjectStore('exam_visual_pdfs', { keyPath: 'examId' });
         }
       },
     }).then(async (db) => {
@@ -254,6 +271,44 @@ export async function deleteTempGradingPdf(submissionId: string): Promise<void> 
 export async function clearAllTempGradingPdfs(): Promise<void> {
   const db = await getDraftDb();
   await db.clear('temp_grading_pdfs');
+}
+
+export async function saveExamVisualPdf(
+  record: Omit<ExamVisualPdfRecord, 'updatedAt'>
+): Promise<void> {
+  const db = await getDraftDb();
+  await db.put('exam_visual_pdfs', {
+    ...record,
+    updatedAt: new Date().toISOString(),
+  });
+  const all = await db.getAll('exam_visual_pdfs');
+  if (all.length > MAX_EXAM_VISUAL_PDFS) {
+    const sortedOldestFirst = [...all].sort((a, b) =>
+      a.updatedAt.localeCompare(b.updatedAt)
+    );
+    const excess = sortedOldestFirst.slice(0, all.length - MAX_EXAM_VISUAL_PDFS);
+    for (const item of excess) {
+      await db.delete('exam_visual_pdfs', item.examId);
+    }
+  }
+}
+
+export async function getExamVisualPdf(examId: string): Promise<ExamVisualPdfRecord | null> {
+  if (!examId) return null;
+  const db = await getDraftDb();
+  const found = await db.get('exam_visual_pdfs', examId);
+  return found ?? null;
+}
+
+export async function listExamVisualPdfs(): Promise<ExamVisualPdfRecord[]> {
+  const db = await getDraftDb();
+  return await db.getAll('exam_visual_pdfs');
+}
+
+export async function deleteExamVisualPdf(examId: string): Promise<void> {
+  if (!examId) return;
+  const db = await getDraftDb();
+  await db.delete('exam_visual_pdfs', examId);
 }
 
 export function createEmptyTypedAnswers(): Record<QuestionId, string> {

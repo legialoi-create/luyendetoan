@@ -640,7 +640,115 @@ interface ParagraphRenderContext {
   counters: Map<string, Map<number, number>>;
 }
 
-function extractTextFromWRun(runNode: OrderedXmlNode): {
+export interface DocxEmbeddedImage {
+  index: number;
+  rId: string;
+  targetPath: string;
+  fileName: string;
+  mimeType: string;
+  bytes: Uint8Array;
+}
+
+export interface DocxExtractionResult {
+  text: string;
+  ommlCount: number;
+  usedXmlParser: boolean;
+  mediaCount: number;
+  oleObjectCount: number;
+  shapeCount: number;
+  isDetailedText: boolean;
+  embeddedImages: DocxEmbeddedImage[];
+}
+
+function inferImageMimeFromPath(targetPath: string): string | null {
+  const lower = targetPath.toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.bmp')) return 'image/bmp';
+  return null;
+}
+
+async function parseDocumentRelsMap(zip: JSZip): Promise<Map<string, string>> {
+  const relMap = new Map<string, string>();
+  const relFile = zip.file('word/_rels/document.xml.rels');
+  if (!relFile) return relMap;
+  try {
+    const relXml = await relFile.async('string');
+    const parsed = xmlParser.parse(relXml) as OrderedXmlNode[];
+    const root = findFirstChild(parsed, 'Relationships');
+    if (!root) return relMap;
+    for (const rel of findAllChildren(getChildren(root, 'Relationships'), 'Relationship')) {
+      const id = getAttr(rel, 'Id');
+      const target = getAttr(rel, 'Target');
+      if (!id || !target) continue;
+      const cleanTarget = target.replace(/^\/+/, '').replace(/^\.\//, '');
+      const normalized = cleanTarget.startsWith('word/') ? cleanTarget : `word/${cleanTarget}`;
+      relMap.set(id, normalized);
+    }
+  } catch {
+    // Ignore malformed rels
+  }
+  return relMap;
+}
+
+function collectEmbeddedRelIdsAndTextboxes(
+  node: OrderedXmlNode,
+  outRelIds: string[],
+  outTxbxContents: OrderedXmlNode[]
+): void {
+  const tag = getNodeTag(node);
+  if (!tag) return;
+
+  if (tag === 'w:txbxContent') {
+    outTxbxContents.push(node);
+    return;
+  }
+
+  if (tag === 'a:blip') {
+    const embedId = getAttr(node, 'r:embed') || getAttr(node, 'r:link');
+    if (embedId) outRelIds.push(embedId);
+  } else if (tag === 'v:imagedata' || tag === 'a14:imgLayer') {
+    const relId = getAttr(node, 'r:id') || getAttr(node, 'o:relid') || getAttr(node, 'r:embed');
+    if (relId) outRelIds.push(relId);
+  }
+
+  for (const child of getChildren(node, tag)) {
+    collectEmbeddedRelIdsAndTextboxes(child, outRelIds, outTxbxContents);
+  }
+}
+
+interface ExtractNodeContext {
+  paragraphCtx: ParagraphRenderContext;
+  relMap: Map<string, string>;
+  zip: JSZip;
+  seenImagePaths: Set<string>;
+  embeddedImages: DocxEmbeddedImage[];
+  onInlineImagePlaceholder: (marker: string) => void;
+}
+
+function extractTextBoxNodesToLines(
+  txbxNode: OrderedXmlNode,
+  ctx: ParagraphRenderContext
+): string[] {
+  const out: string[] = [];
+  for (const child of getChildren(txbxNode, 'w:txbxContent')) {
+    const tag = getNodeTag(child);
+    if (tag === 'w:p') {
+      const l = extractParagraphLine(child, ctx).trim();
+      if (l) out.push(l);
+    } else if (tag === 'w:tbl') {
+      out.push(...extractTableLines(child, ctx));
+    }
+  }
+  return out;
+}
+
+function extractTextFromWRun(
+  runNode: OrderedXmlNode,
+  extraCtx?: ExtractNodeContext
+): {
   text: string;
   vertAlign?: string;
 } {
@@ -668,11 +776,31 @@ function extractTextFromWRun(runNode: OrderedXmlNode): {
           text += String.fromCharCode(code);
         }
       }
+    } else if (tag === 'w:drawing' || tag === 'w:pict' || tag === 'w:object') {
+      if (extraCtx) {
+        const relIds: string[] = [];
+        const txbxNodes: OrderedXmlNode[] = [];
+        collectEmbeddedRelIdsAndTextboxes(child, relIds, txbxNodes);
+        for (const tb of txbxNodes) {
+          const tbLines = extractTextBoxNodesToLines(tb, extraCtx.paragraphCtx);
+          if (tbLines.length > 0) {
+            text += `\n${tbLines.join('\n')}\n`;
+          }
+        }
+        for (const rId of relIds) {
+          const targetPath = extraCtx.relMap.get(rId);
+          if (!targetPath) continue;
+          const mime = inferImageMimeFromPath(targetPath);
+          if (mime) {
+            extraCtx.onInlineImagePlaceholder(`__DOCX_IMG_REL__:${rId}__`);
+          }
+        }
+      }
     } else if (tag === 'mc:AlternateContent') {
       const altChildren = getChildren(child, 'mc:AlternateContent');
       const choice = findFirstChild(altChildren, 'mc:Choice') || findFirstChild(altChildren, 'mc:Fallback');
       if (choice) {
-        const subText = extractTextFromNodes(getChildren(choice, getNodeTag(choice)!));
+        const subText = extractTextFromNodes(getChildren(choice, getNodeTag(choice)!), extraCtx);
         text += subText;
       }
     }
@@ -711,14 +839,14 @@ function appendRunWithVertAlign(acc: string, runText: string, vertAlign?: string
   return `${acc}$${op}{${safeContent}}$`;
 }
 
-function extractTextFromNodes(nodes: OrderedXmlNode[]): string {
+function extractTextFromNodes(nodes: OrderedXmlNode[], extraCtx?: ExtractNodeContext): string {
   let out = '';
   for (const node of nodes) {
     const tag = getNodeTag(node);
     if (!tag || tag.endsWith('Pr')) continue;
 
     if (tag === 'w:r') {
-      const { text, vertAlign } = extractTextFromWRun(node);
+      const { text, vertAlign } = extractTextFromWRun(node, extraCtx);
       out = appendRunWithVertAlign(out, text, vertAlign);
     } else if (tag === 'm:oMath') {
       const latex = ommlNodeToLatex(node).trim();
@@ -731,12 +859,12 @@ function extractTextFromNodes(nodes: OrderedXmlNode[]): string {
         out += `$$${latex}$$`;
       }
     } else if (tag === 'w:hyperlink' || tag === 'w:smartTag' || tag === 'w:ins' || tag === 'w:sdt' || tag === 'w:sdtContent') {
-      out += extractTextFromNodes(getChildren(node, tag));
+      out += extractTextFromNodes(getChildren(node, tag), extraCtx);
     } else if (tag === 'mc:AlternateContent') {
       const altChildren = getChildren(node, 'mc:AlternateContent');
       const choice = findFirstChild(altChildren, 'mc:Choice') || findFirstChild(altChildren, 'mc:Fallback');
       if (choice) {
-        out += extractTextFromNodes(getChildren(choice, getNodeTag(choice)!));
+        out += extractTextFromNodes(getChildren(choice, getNodeTag(choice)!), extraCtx);
       }
     }
   }
@@ -780,7 +908,11 @@ function getParagraphListPrefix(pNode: OrderedXmlNode, ctx: ParagraphRenderConte
   return `${label} `;
 }
 
-function extractParagraphLine(pNode: OrderedXmlNode, ctx: ParagraphRenderContext): string {
+function extractParagraphLine(
+  pNode: OrderedXmlNode,
+  ctx: ParagraphRenderContext,
+  extraCtx?: ExtractNodeContext
+): string {
   const children = getChildren(pNode, 'w:p');
   const prefix = getParagraphListPrefix(pNode, ctx);
 
@@ -794,11 +926,15 @@ function extractParagraphLine(pNode: OrderedXmlNode, ctx: ParagraphRenderContext
     return latex ? `${prefix}$$${latex}$$` : '';
   }
 
-  const content = extractTextFromNodes(children);
+  const content = extractTextFromNodes(children, extraCtx);
   return `${prefix}${content}`.replace(/[ \t]+$/g, '');
 }
 
-function extractTableLines(tblNode: OrderedXmlNode, ctx: ParagraphRenderContext): string[] {
+function extractTableLines(
+  tblNode: OrderedXmlNode,
+  ctx: ParagraphRenderContext,
+  extraCtx?: ExtractNodeContext
+): string[] {
   const tblChildren = getChildren(tblNode, 'w:tbl');
   const rows = findAllChildren(tblChildren, 'w:tr');
   const lines: string[] = [];
@@ -811,10 +947,10 @@ function extractTableLines(tblNode: OrderedXmlNode, ctx: ParagraphRenderContext)
       for (const child of cellChildren) {
         const tag = getNodeTag(child);
         if (tag === 'w:p') {
-          const line = extractParagraphLine(child, ctx).trim();
+          const line = extractParagraphLine(child, ctx, extraCtx).trim();
           if (line) parts.push(line);
         } else if (tag === 'w:tbl') {
-          parts.push(...extractTableLines(child, ctx));
+          parts.push(...extractTableLines(child, ctx, extraCtx));
         }
       }
       return parts.join(' ').replace(/\s*\|\s*/g, ' ').trim();
@@ -858,39 +994,86 @@ export function normalizePlainMathOutsideDelimiters(text: string): string {
 
 /**
  * Isomorphic (browser + Node) extractor: reads a Word (.docx) binary archive and converts
- * native Word Equations (OMML: <m:oMath>, <m:oMathPara>) and super/subscripts into
- * standardized LaTeX ($...$ inline, $$...$$ display) while preserving tables and Vietnamese text.
+ * native Word Equations (OMML: <m:oMath>, <m:oMathPara>), textboxes, and super/subscripts into
+ * standardized LaTeX ($...$ inline, $$...$$ display) while preserving tables, Vietnamese text,
+ * and detecting/extracting embedded media/shapes/OLE equations.
  */
 export async function extractTextWithOmmlFromDocxBytes(
   bytes: ArrayBuffer | Uint8Array
-): Promise<{
-  text: string;
-  ommlCount: number;
-  usedXmlParser: boolean;
-}> {
+): Promise<DocxExtractionResult> {
   const zip = await JSZip.loadAsync(bytes);
   const docFile = zip.file('word/document.xml');
   if (!docFile) {
-    return { text: '', ommlCount: 0, usedXmlParser: false };
+    return {
+      text: '',
+      ommlCount: 0,
+      usedXmlParser: false,
+      mediaCount: 0,
+      oleObjectCount: 0,
+      shapeCount: 0,
+      isDetailedText: false,
+      embeddedImages: [],
+    };
   }
 
   const xmlContent = await docFile.async('string');
   const ommlCount = (xmlContent.match(/<m:oMath\b/g) || []).length;
+  const oleObjectCount = (xmlContent.match(/<(?:w:object|o:OLEObject)\b/g) || []).length;
+  const shapeCount = (xmlContent.match(/<(?:w:drawing|w:pict|v:shape)\b/g) || []).length;
+  const mediaFiles = zip.file(/^word\/media\//i) || [];
+  const mediaCount = mediaFiles.length;
 
   const parsed = xmlParser.parse(xmlContent) as OrderedXmlNode[];
   const docRoot = findFirstChild(parsed, 'w:document');
   if (!docRoot) {
-    return { text: '', ommlCount, usedXmlParser: false };
+    return {
+      text: '',
+      ommlCount,
+      usedXmlParser: false,
+      mediaCount,
+      oleObjectCount,
+      shapeCount,
+      isDetailedText: false,
+      embeddedImages: [],
+    };
   }
   const body = findFirstChild(getChildren(docRoot, 'w:document'), 'w:body');
   if (!body) {
-    return { text: '', ommlCount, usedXmlParser: false };
+    return {
+      text: '',
+      ommlCount,
+      usedXmlParser: false,
+      mediaCount,
+      oleObjectCount,
+      shapeCount,
+      isDetailedText: false,
+      embeddedImages: [],
+    };
   }
 
-  const numberingMap = await parseDocxNumbering(zip);
+  const [numberingMap, relMap] = await Promise.all([
+    parseDocxNumbering(zip),
+    parseDocumentRelsMap(zip),
+  ]);
+
   const ctx: ParagraphRenderContext = {
     numberingMap,
     counters: new Map(),
+  };
+
+  const inlineRelOrder: string[] = [];
+  const embeddedImages: DocxEmbeddedImage[] = [];
+  const seenImagePaths = new Set<string>();
+
+  const extraCtx: ExtractNodeContext = {
+    paragraphCtx: ctx,
+    relMap,
+    zip,
+    seenImagePaths,
+    embeddedImages,
+    onInlineImagePlaceholder: (marker) => {
+      inlineRelOrder.push(marker);
+    },
   };
 
   const lines: string[] = [];
@@ -898,27 +1081,86 @@ export async function extractTextWithOmmlFromDocxBytes(
   for (const child of bodyChildren) {
     const tag = getNodeTag(child);
     if (tag === 'w:p') {
-      lines.push(extractParagraphLine(child, ctx));
+      lines.push(extractParagraphLine(child, ctx, extraCtx));
     } else if (tag === 'w:tbl') {
-      lines.push(...extractTableLines(child, ctx));
+      lines.push(...extractTableLines(child, ctx, extraCtx));
     } else if (tag === 'w:sdt') {
       const sdtContent = findFirstChild(getChildren(child, 'w:sdt'), 'w:sdtContent');
       if (sdtContent) {
         for (const inner of getChildren(sdtContent, 'w:sdtContent')) {
           const innerTag = getNodeTag(inner);
           if (innerTag === 'w:p') {
-            lines.push(extractParagraphLine(inner, ctx));
+            lines.push(extractParagraphLine(inner, ctx, extraCtx));
           } else if (innerTag === 'w:tbl') {
-            lines.push(...extractTableLines(inner, ctx));
+            lines.push(...extractTableLines(inner, ctx, extraCtx));
           }
         }
       }
     }
   }
 
+  // Materialize embedded raster images in document appearance order
+  const relToIndex = new Map<string, number>();
+  for (const marker of inlineRelOrder) {
+    const rId = marker.replace(/^__DOCX_IMG_REL__:|__$/g, '');
+    if (relToIndex.has(rId)) continue;
+    const targetPath = relMap.get(rId);
+    if (!targetPath || seenImagePaths.has(targetPath)) continue;
+    const mimeType = inferImageMimeFromPath(targetPath);
+    if (!mimeType) continue;
+    const zipEntry = zip.file(targetPath);
+    if (!zipEntry) continue;
+    try {
+      const imgBytes = await zipEntry.async('uint8array');
+      if (imgBytes.length > 0) {
+        seenImagePaths.add(targetPath);
+        const idx = embeddedImages.length + 1;
+        relToIndex.set(rId, idx);
+        embeddedImages.push({
+          index: idx,
+          rId,
+          targetPath,
+          fileName: targetPath.split('/').pop() || `image_${idx}`,
+          mimeType,
+          bytes: imgBytes,
+        });
+      }
+    } catch {
+      // Skip unreadable embedded image
+    }
+  }
+
+  // Append any unreferenced media files (e.g. headers/equations stored in word/media/)
+  for (const entry of mediaFiles) {
+    if (seenImagePaths.has(entry.name)) continue;
+    const mimeType = inferImageMimeFromPath(entry.name);
+    if (!mimeType) continue;
+    try {
+      const imgBytes = await entry.async('uint8array');
+      if (imgBytes.length > 0) {
+        seenImagePaths.add(entry.name);
+        const idx = embeddedImages.length + 1;
+        embeddedImages.push({
+          index: idx,
+          rId: `media_${idx}`,
+          targetPath: entry.name,
+          fileName: entry.name.split('/').pop() || `image_${idx}`,
+          mimeType,
+          bytes: imgBytes,
+        });
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
   const normalized: string[] = [];
   let emptyRun = 0;
-  for (const line of lines) {
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/__DOCX_IMG_REL__:([^_]+)__/g, (_, rId: string) => {
+      const imgIdx = relToIndex.get(rId);
+      return imgIdx ? `\n[HÌNH ẢNH MINH HỌA #${imgIdx}]\n` : '';
+    });
     if (line.trim() === '') {
       emptyRun += 1;
       if (emptyRun <= 1 && normalized.length > 0) {
@@ -931,9 +1173,20 @@ export async function extractTextWithOmmlFromDocxBytes(
   }
 
   const joined = normalizePlainMathOutsideDelimiters(normalized.join('\n').trim());
+  const isDetailedText =
+    joined.trim().length >= 300 &&
+    mediaCount === 0 &&
+    oleObjectCount === 0 &&
+    shapeCount === 0;
+
   return {
     text: joined,
     ommlCount,
     usedXmlParser: true,
+    mediaCount,
+    oleObjectCount,
+    shapeCount,
+    isDetailedText,
+    embeddedImages,
   };
 }

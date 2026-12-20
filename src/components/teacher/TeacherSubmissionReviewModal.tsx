@@ -11,6 +11,7 @@ import {
   Puzzle,
   Sparkles,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import type {
@@ -27,9 +28,11 @@ import {
   deleteTempGradingPdf,
   formatVnDateTime,
   formatVnScore,
+  getExamVisualPdf,
   getTempGradingPdf,
   saveTempGradingPdf,
 } from '../../lib/draftDb.ts';
+import { attachExamVisualPdfFirestore } from '../../lib/firestoreStore.ts';
 import {
   buildSubmissionPdfPackage,
   downloadBlobFile,
@@ -96,6 +99,11 @@ export function TeacherSubmissionReviewModal({
   const [downloadingExt, setDownloadingExt] = useState(false);
   const [packagingPdf, setPackagingPdf] = useState(false);
   const [packagedPdf, setPackagedPdf] = useState<StitchedPdfPackageResult | null>(null);
+  const [localExamVisual, setLocalExamVisual] = useState<{
+    pageCount: number;
+    fileName: string;
+  } | null>(null);
+  const [attachingExamPdf, setAttachingExamPdf] = useState(false);
   const tokenRef = useRef(token);
   tokenRef.current = token;
   const onUpdatedRef = useRef(onUpdated);
@@ -128,6 +136,17 @@ export function TeacherSubmissionReviewModal({
       setAdjustmentReason(res.submission.adjustmentReason || '');
       setNeedsTeacherReview(Boolean(res.submission.needsTeacherReview));
       setReviewReason(res.submission.reviewReason || null);
+      if (res.submission.examId) {
+        void getExamVisualPdf(res.submission.examId)
+          .then((rec) =>
+            setLocalExamVisual(
+              rec ? { pageCount: rec.pageCount, fileName: rec.fileName } : null
+            )
+          )
+          .catch(() => setLocalExamVisual(null));
+      } else {
+        setLocalExamVisual(null);
+      }
 
       const sourceGrading = res.submission.teacherAdjustedResult || res.submission.aiResult;
       const initialWarnings =
@@ -610,7 +629,51 @@ export function TeacherSubmissionReviewModal({
     });
   }
 
-  const PDF_PACKAGE_VERSION = 2;
+  const PDF_PACKAGE_VERSION = 4;
+
+  async function handleAttachExamPdf(file: File) {
+    if (!detail) return;
+    setAttachingExamPdf(true);
+    setBridgeFeedback(null);
+    setError(null);
+    try {
+      const gradeMatch = String(detail.className || '').match(/^([6-9])/);
+      const inferredGrade = gradeMatch ? Number(gradeMatch[1]) : 7;
+      const attached = await attachExamVisualPdfFirestore({
+        examId: detail.examId,
+        gradeLevel: inferredGrade,
+        file,
+      });
+      setLocalExamVisual({ pageCount: attached.pageCount, fileName: attached.fileName });
+      setDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              examVisualPdfUrl: attached.pdfUrl || prev.examVisualPdfUrl,
+              examVisualPdfPageCount: attached.pageCount,
+            }
+          : prev
+      );
+      setPackagedPdf(null);
+      await deleteTempGradingPdf(detail.id).catch(() => undefined);
+      const labelPrefix = attached.convertedFromWord
+        ? `Đã chuyển Word sang PDF "${attached.fileName}"`
+        : `Đã gắn PDF gốc đề & ĐA "${attached.fileName}"`;
+      setBridgeFeedback({
+        tone: attached.warning ? 'warning' : 'success',
+        text: attached.warning
+          ? `${labelPrefix} (${attached.pageCount} trang). ${attached.warning}`
+          : `${labelPrefix} (${attached.pageCount} trang). Bấm "Chấm bằng AI" để gộp chung cùng bài làm gửi sang Gemini.`,
+      });
+    } catch (err) {
+      setBridgeFeedback({
+        tone: 'warning',
+        text: err instanceof Error ? err.message : 'Không thể gắn tệp PDF gốc của đề & đáp án.',
+      });
+    } finally {
+      setAttachingExamPdf(false);
+    }
+  }
 
   async function getOrBuildCachedPackagedPdf(
     currentDetail: SubmissionDetail
@@ -729,10 +792,17 @@ export function TeacherSubmissionReviewModal({
       );
 
       const isOlderExt = Boolean(extVer && extVer !== REQUIRED_EXTENSION_VERSION);
+      const visualSuffix =
+        pdfPkg.examVisualPageCount && pdfPkg.examVisualPageCount > 0
+          ? `, kèm ${pdfPkg.examVisualPageCount} trang PDF gốc đề/ĐA`
+          : '';
+      const warningSuffix = pdfPkg.examVisualWarning
+        ? ` (Lưu ý: ${pdfPkg.examVisualWarning})`
+        : '';
       setBridgeFeedback({
-        tone: 'info',
+        tone: pdfPkg.examVisualWarning ? 'warning' : 'info',
         needsExtensionHelp: isOlderExt,
-        text: `Đã tạo PDF trọn bộ (${pdfPkg.pageCount} trang${pdfPkg.rotatedCount > 0 ? `, tự xoay thẳng ${pdfPkg.rotatedCount} ảnh` : ''}${pdfPkg.mergedPdfCount > 0 ? `, gộp ${pdfPkg.mergedPdfCount} PDF HS` : ''}) lưu vào bộ nhớ tạm và đang gửi sang Gemini gọi ${skillCommand}${extVer ? ` qua Tiện ích v${extVer}` : ''}... Kết quả chấm xong sẽ tự động lưu về trạng thái "Chờ giáo viên xác nhận".`,
+        text: `Đã tạo PDF trọn bộ (${pdfPkg.pageCount} trang${visualSuffix}${pdfPkg.rotatedCount > 0 ? `, tự xoay thẳng ${pdfPkg.rotatedCount} ảnh` : ''}${pdfPkg.mergedPdfCount > 0 ? `, gộp ${pdfPkg.mergedPdfCount} PDF HS` : ''}) lưu vào bộ nhớ tạm và đang gửi sang Gemini gọi ${skillCommand}${extVer ? ` qua Tiện ích v${extVer}` : ''}...${warningSuffix} Kết quả chấm xong sẽ tự động lưu về trạng thái "Chờ giáo viên xác nhận".`,
       });
     } catch (err) {
       if (jobStartTimeoutRef.current !== null) {
@@ -921,11 +991,23 @@ export function TeacherSubmissionReviewModal({
                     <span>Chấm tự động bằng Google Gemini ({skillCommand})</span>
                   </div>
                   <span className="text-[11px] text-slate-500">
-                    {imageAttachmentCount > 0 || pdfAttachmentCount > 0
-                      ? `Đề + Đáp án${imageAttachmentCount > 0 ? ` + ${imageAttachmentCount} ảnh` : ''}${pdfAttachmentCount > 0 ? ` + ${pdfAttachmentCount} PDF` : ''}`
-                      : isSubmissionConfirmedStatus(detail.status)
-                        ? 'Bài đã chốt (ảnh đã dọn sau kỳ thi)'
-                        : 'Đề + Đáp án + Trắc nghiệm / Bài gõ'}
+                    {(() => {
+                      const examPdfPages =
+                        localExamVisual?.pageCount || detail.examVisualPdfPageCount || 0;
+                      const examPdfLabel =
+                        examPdfPages > 0
+                          ? `PDF gốc đề & ĐA (${examPdfPages} trang)`
+                          : detail.examVisualPdfUrl
+                            ? 'PDF gốc đề & ĐA'
+                            : 'Đề + Đáp án (LaTeX)';
+                      if (imageAttachmentCount > 0 || pdfAttachmentCount > 0) {
+                        return `${examPdfLabel}${imageAttachmentCount > 0 ? ` + ${imageAttachmentCount} ảnh bài làm` : ''}${pdfAttachmentCount > 0 ? ` + ${pdfAttachmentCount} PDF HS` : ''}`;
+                      }
+                      if (isSubmissionConfirmedStatus(detail.status)) {
+                        return 'Bài đã chốt (ảnh đã dọn sau kỳ thi)';
+                      }
+                      return `${examPdfLabel} + Trắc nghiệm / Bài gõ`;
+                    })()}
                   </span>
                 </div>
 
@@ -943,7 +1025,7 @@ export function TeacherSubmissionReviewModal({
                     )}
                     <span>
                       {packagingPdf
-                        ? 'Đang tạo PDF lưu tạm...'
+                        ? 'Đang gộp PDF đề & bài làm...'
                         : skillAutoPending
                           ? 'Đang gửi Gemini chấm & lấy điểm...'
                           : savingPendingAi
@@ -951,6 +1033,33 @@ export function TeacherSubmissionReviewModal({
                             : 'Chấm bằng AI'}
                     </span>
                   </button>
+                  <label
+                    className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold whitespace-nowrap ${
+                      attachingExamPdf ? 'opacity-60 pointer-events-none' : 'cursor-pointer'
+                    }`}
+                  >
+                    {attachingExamPdf ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Upload className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {localExamVisual || detail.examVisualPdfUrl
+                        ? 'Đổi PDF / Word gốc'
+                        : 'Gắn PDF / Word gốc'}
+                    </span>
+                    <input
+                      type="file"
+                      accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                      disabled={attachingExamPdf}
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) void handleAttachExamPdf(f);
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
                 </div>
 
                 {bridgeFeedback && (
