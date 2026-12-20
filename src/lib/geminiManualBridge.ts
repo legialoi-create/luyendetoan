@@ -47,8 +47,8 @@ QUY TẮC CHẤM (NGHIÊM NGẶT & CHÍNH XÁC):
    - \`writing_paragraph\`: Cụm các câu Tự luận đầu (VD: Câu 17–18).
    - \`writing_essay\`: Cụm các câu Tự luận sau (VD: Câu 19–21: thực tế, hình học, nâng cao).
    - **BẮT BUỘC** tách từng câu/ý nhỏ vào \`criteria\` (\`name\`, \`maxScore\`, \`score\`, \`evidence\` ngắn, \`comment\` súc tích chỉ rõ đúng/sai).
-4. **Quy định bắt buộc VIẾT TAY cho Phần II:**
-   - Tự luận bắt buộc viết tay trên giấy (ảnh hoặc scan viết tay). Phần nào gõ chữ hoặc nộp ảnh đánh máy/chụp màn hình -> **0 điểm phần vi phạm** (\`score: 0\`, giữ \`maxScore\`), đặt \`ocr.needsTeacherImageCheck: true\`, ghi cảnh báo \`[CẢNH BÁO VI PHẠM: Tự luận bắt buộc viết tay — bài nộp đánh máy, ghi 0 điểm]\`.
+4. **Quy định bắt buộc VIẾT TAY cho Phần II (tuyệt đối nghiêm ngặt):**
+   - Phần II Tự luận (\`writing_paragraph\`, \`writing_essay\`) **BẮT BUỘC phải viết tay trên giấy** (ảnh chụp hoặc scan bài viết tay thật). Bất kỳ câu/phần tự luận nào **đánh máy** (gõ trực tiếp ở Mục 3B, tệp Word/PDF đánh máy, hoặc ảnh chụp văn bản đánh máy) -> **KHÔNG chấm, cho 0 điểm** (\`score: 0\`, tất cả \`criteria[].score: 0\`, giữ nguyên \`maxScore\`), đặt \`ocr.needsTeacherImageCheck: true\`, và ghi cảnh báo \`[CẢNH BÁO VI PHẠM: Tự luận bắt buộc viết tay — bài nộp đánh máy, ghi 0 điểm]\`.
 5. **Chống gian lận AI & chép mạng:**
    - Lộ dấu hiệu AI rõ rệt (khung chat AI, nút copy, markdown \`**\`, \`###\`, văn phong chatbot) -> **0 điểm toàn bài**, ghi \`[CẢNH BÁO VI PHẠM: Phát hiện dấu hiệu AI rõ rệt — KHÔNG CHẤM, ghi 0 điểm]\`. Nghi vấn nhẹ -> vẫn chấm Phần I + gắn cờ \`[NGHI VẤN SỬ DỤNG AI]\`.
    - Chép lời giải mẫu trên mạng **> 80%** -> \`0\` điểm câu vi phạm + cảnh báo.
@@ -354,7 +354,7 @@ export function buildGeminiManualSubmissionPrompt(detail: SubmissionDetail): str
   parts.push(
     '',
     '=== 6. YÊU CẦU KIỂM TRA & ĐẦU RA JSON BẮT BUỘC ===',
-    '1) Trước khi chấm: Dò xem đề đã có trên mạng chưa. 2) Lấy đúng maxScore từng câu theo đề/biểu điểm bài này (Phần I gộp vào reading_1..reading_4 theo nhóm 4 câu). 3) Phần II Tự luận (writing_paragraph, writing_essay) BẮT BUỘC phải viết tay trên giấy — nếu đánh máy (gõ trực tiếp ở Mục 4 hoặc ảnh chữ đánh máy/chụp màn hình) thì BỎ KHÔNG CHẤM và cho 0 điểm câu đó. 4) Ảnh đánh máy/chụp màn hình có dấu hiệu AI rõ rệt -> 0 điểm toàn bài; nghi vấn -> chấm kèm cảnh báo. 5) Sau khi chấm: Dò chép bài giải mẫu trên mạng — nếu > 80% thì cảnh báo nổi bật và cho 0 điểm phần/bài vi phạm. 6) Tự thẩm định ngầm 05 lần / 01 câu, hiệu chỉnh nhận xét rồi mới kết luận (viết phần đầu thật ngắn gọn 8-12 dòng, không mở Canvas). Kết thúc bằng DUY NHẤT 1 khối <GRADING_JSON>...</GRADING_JSON> chuẩn cú pháp (nếu viết LaTeX trong JSON phải thoát \\\\, dùng dấu nháy đơn \'...\' nếu trích dẫn trong chuỗi JSON, số thập phân dùng dấu chấm, tổng tối đa 10 làm tròn 0.25) gồm: ocr (status, warnings, needsTeacherImageCheck), scores (reading, paragraph, essay, rawTotal, total), questions (mã: reading_1, reading_2, reading_3, reading_4, writing_paragraph, writing_essay; mỗi câu ghi đúng maxScore, score, criteria, strengths, improvements, suggestion) và summary (strengths, mistakes, studySuggestions, encouragement).'
+    '1) Trước khi chấm: Dò xem đề đã có trên mạng chưa. 2) Lấy đúng maxScore từng câu theo đề/biểu điểm bài này (Phần I gộp vào reading_1..reading_4 theo nhóm 4 câu). 3) Phần II Tự luận (writing_paragraph, writing_essay) BẮT BUỘC phải viết tay trên giấy — nếu đánh máy (gõ trực tiếp ở Mục 3B/4, tệp đánh máy hoặc ảnh chữ đánh máy/chụp màn hình) thì KHÔNG chấm và cho 0 điểm câu đó kèm cảnh báo [CẢNH BÁO VI PHẠM: Tự luận bắt buộc viết tay — bài nộp đánh máy, ghi 0 điểm]. 4) Ảnh đánh máy/chụp màn hình có dấu hiệu AI rõ rệt -> 0 điểm toàn bài; nghi vấn -> chấm kèm cảnh báo. 5) Sau khi chấm: Dò chép bài giải mẫu trên mạng — nếu > 80% thì cảnh báo nổi bật và cho 0 điểm phần/bài vi phạm. 6) Tự thẩm định ngầm 05 lần / 01 câu, hiệu chỉnh nhận xét rồi mới kết luận (viết phần đầu thật ngắn gọn 8-12 dòng, không mở Canvas). Kết thúc bằng DUY NHẤT 1 khối <GRADING_JSON>...</GRADING_JSON> chuẩn cú pháp (nếu viết LaTeX trong JSON phải thoát \\\\, dùng dấu nháy đơn \'...\' nếu trích dẫn trong chuỗi JSON, số thập phân dùng dấu chấm, tổng tối đa 10 làm tròn 0.25) gồm: ocr (status, warnings, needsTeacherImageCheck), scores (reading, paragraph, essay, rawTotal, total), questions (mã: reading_1, reading_2, reading_3, reading_4, writing_paragraph, writing_essay; mỗi câu ghi đúng maxScore, score, criteria, strengths, improvements, suggestion) và summary (strengths, mistakes, studySuggestions, encouragement).'
   );
 
   return parts.join('\n');
@@ -619,7 +619,7 @@ function buildTextSectionsForComposite(
   const sections: RenderTextSection[] = [
     {
       title: `HỒ SƠ BÀI LÀM · ${detail.studentName.toUpperCase()} · LỚP ${detail.className}`,
-      body: `Đề: ${detail.examTitle}\nCấu trúc gói PDF trọn bộ: (A) Tóm tắt + Bảng 16 câu trắc nghiệm${effectiveVisualPages > 0 ? ` -> (B) PHỤ LỤC A: PDF gốc đề bài & đáp án (${effectiveVisualPages} trang)` : ''} -> (C) Bài làm của học sinh (ảnh viết tay & PDF học sinh nộp).\nYêu cầu Gemini: (1) Trước khi chấm: Dò xem đề đã có sẵn trên mạng chưa. (2) Đọc kỹ Mục 1–4${effectiveVisualPages > 0 ? ' và đối chiếu trực tiếp PHỤ LỤC A (hình vẽ, bảng biểu, công thức gốc & biểu điểm)' : ''}; tự lấy thang điểm & maxScore từng câu theo ĐÚNG Đề và Biểu điểm riêng của bài này (Phần I trắc nghiệm gộp reading_1..reading_4 theo từng nhóm câu). (3) Phần II Tự luận (writing_paragraph, writing_essay) BẮT BUỘC viết tay trên giấy — nếu đánh máy thì BỎ KHÔNG CHẤM, cho 0 điểm. (4) Ảnh chữ đánh máy/chụp màn hình có dấu hiệu AI rõ rệt -> KHÔNG chấm, cho 0 điểm; nghi vấn -> chấm kèm cảnh báo. (5) Sau khi chấm: Dò chép bài giải mẫu trên mạng (> 80% -> cảnh báo & cho 0 điểm); không suy diễn chỗ [KHÔNG ĐỌC RÕ]. (6) Thẩm định ngầm 05 lần / 01 câu rồi mới kết luận (viết phần đầu thật ngắn gọn, không mở Canvas). Kết thúc bằng DUY NHẤT 1 khối bọc trong cặp thẻ <GRADING_JSON>...</GRADING_JSON> hoàn chỉnh, hợp lệ (thoát dấu \\\\ nếu viết LaTeX, dùng \'...\' khi trích dẫn trong chuỗi JSON, tổng tối đa 10 làm tròn 0.25).`,
+      body: `Đề: ${detail.examTitle}\nCấu trúc gói PDF trọn bộ: (A) Tóm tắt + Bảng 16 câu trắc nghiệm${effectiveVisualPages > 0 ? ` -> (B) PHỤ LỤC A: PDF gốc đề bài & đáp án (${effectiveVisualPages} trang)` : ''} -> (C) Bài làm của học sinh (ảnh viết tay & PDF học sinh nộp).\nYêu cầu Gemini: (1) Trước khi chấm: Dò xem đề đã có sẵn trên mạng chưa. (2) Đọc kỹ Mục 1–3${effectiveVisualPages > 0 ? ' và đối chiếu trực tiếp PHỤ LỤC A (hình vẽ, bảng biểu, công thức gốc & biểu điểm)' : ''}; tự lấy thang điểm & maxScore từng câu theo ĐÚNG Đề và Biểu điểm riêng của bài này (Phần I trắc nghiệm gộp reading_1..reading_4 theo từng nhóm câu). (3) Phần II Tự luận (writing_paragraph, writing_essay) BẮT BUỘC viết tay trên giấy — nếu đánh máy (gõ chữ ở Mục 3B, tệp đánh máy hoặc ảnh chữ đánh máy/chụp màn hình) thì KHÔNG chấm, cho 0 điểm kèm cảnh báo [CẢNH BÁO VI PHẠM: Tự luận bắt buộc viết tay — bài nộp đánh máy, ghi 0 điểm]. (4) Ảnh chữ đánh máy/chụp màn hình có dấu hiệu AI rõ rệt -> KHÔNG chấm, cho 0 điểm toàn bài; nghi vấn -> chấm kèm cảnh báo. (5) Sau khi chấm: Dò chép bài giải mẫu trên mạng (> 80% -> cảnh báo & cho 0 điểm); không suy diễn chỗ [KHÔNG ĐỌC RÕ]. (6) Thẩm định ngầm 05 lần / 01 câu rồi mới kết luận (viết phần đầu thật ngắn gọn, không mở Canvas). Kết thúc bằng DUY NHẤT 1 khối bọc trong cặp thẻ <GRADING_JSON>...</GRADING_JSON> hoàn chỉnh, hợp lệ (thoát dấu \\\\ nếu viết LaTeX, dùng \'...\' khi trích dẫn trong chuỗi JSON, tổng tối đa 10 làm tròn 0.25).`,
     },
     {
       title: '1. ĐỀ BÀI CHÍNH THỨC (BẢN LATEX)',
@@ -2006,5 +2006,94 @@ export function parseGeminiManualResultJson(rawText: string): ParsedGeminiManual
     ocrWarnings,
     needsTeacherReview,
     reviewReason: needsTeacherReview ? reviewReasons.join(' | ') : null,
+  };
+}
+
+const HANDWRITTEN_ESSAY_SLOTS: ReadonlyArray<QuestionId> = [
+  'writing_paragraph',
+  'writing_essay',
+];
+
+const HANDWRITTEN_VIOLATION_MSG =
+  '[CẢNH BÁO VI PHẠM: Tự luận bắt buộc viết tay — bài nộp đánh máy, ghi 0 điểm]';
+
+/**
+ * Deterministically assigns 0 points to any essay slot submitted as typed text
+ * without any attached handwritten image/PDF covering that slot (or full_submission).
+ */
+export function enforceHandwrittenEssayRule(
+  parsed: ParsedGeminiManualGrade,
+  detail: Pick<SubmissionDetail, 'typedAnswers' | 'images'> | null | undefined
+): ParsedGeminiManualGrade {
+  if (!detail) return parsed;
+  const images = Array.isArray(detail.images) ? detail.images : [];
+  const hasFullSubmissionFile = images.some((img) => img.questionId === 'full_submission');
+  const violatedLabels: string[] = [];
+
+  const nextQuestions = parsed.questions.map((q) => {
+    if (!HANDWRITTEN_ESSAY_SLOTS.includes(q.questionId)) return q;
+    const typedText = (detail.typedAnswers?.[q.questionId] || '').trim();
+    if (!typedText) return q;
+    const hasSlotFile =
+      hasFullSubmissionFile || images.some((img) => img.questionId === q.questionId);
+    if (hasSlotFile) return q;
+
+    violatedLabels.push(q.label);
+    const hasMsg = q.improvements.includes('Tự luận bắt buộc viết tay');
+    const nextImprovements = hasMsg
+      ? q.improvements
+      : [HANDWRITTEN_VIOLATION_MSG, q.improvements].filter(Boolean).join(' ');
+    return {
+      ...q,
+      score: 0,
+      criteria: q.criteria.map((c) => ({
+        ...c,
+        score: 0,
+        comment: c.comment?.includes('viết tay')
+          ? c.comment
+          : '0 điểm (bài nộp đánh máy, bắt buộc viết tay)',
+      })),
+      improvements: nextImprovements,
+    };
+  });
+
+  if (violatedLabels.length === 0) return parsed;
+
+  const warningLine = `${HANDWRITTEN_VIOLATION_MSG} (${violatedLabels.join(', ')})`;
+  const nextWarnings = parsed.ocrWarnings.includes(warningLine)
+    ? parsed.ocrWarnings
+    : [warningLine, ...parsed.ocrWarnings];
+
+  const reading = roundToTwo(
+    nextQuestions
+      .filter((q) => q.questionId.startsWith('reading_'))
+      .reduce((sum, q) => sum + q.score, 0)
+  );
+  const paragraph = roundToTwo(
+    nextQuestions.find((q) => q.questionId === 'writing_paragraph')?.score ?? 0
+  );
+  const essay = roundToTwo(
+    nextQuestions.find((q) => q.questionId === 'writing_essay')?.score ?? 0
+  );
+  const rawTotal = roundToTwo(
+    Math.min(parsed.maxScores.reading || reading, reading) +
+      Math.min(parsed.maxScores.paragraph || paragraph, paragraph) +
+      Math.min(parsed.maxScores.essay || essay, essay)
+  );
+  const maxTotal = parsed.maxScores.total || 10;
+  const total = Math.min(10, Math.min(maxTotal, Math.round(rawTotal * 4) / 4));
+
+  const mistakesText = parsed.summary.mistakes.includes('Tự luận bắt buộc viết tay')
+    ? parsed.summary.mistakes
+    : [warningLine, parsed.summary.mistakes].filter(Boolean).join(' ');
+
+  return {
+    ...parsed,
+    questions: nextQuestions,
+    scores: { reading, paragraph, essay, rawTotal, total },
+    summary: { ...parsed.summary, mistakes: mistakesText },
+    ocrWarnings: nextWarnings,
+    needsTeacherReview: true,
+    reviewReason: parsed.reviewReason ? `${warningLine} | ${parsed.reviewReason}` : warningLine,
   };
 }

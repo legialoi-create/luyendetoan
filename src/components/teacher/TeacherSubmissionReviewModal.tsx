@@ -38,6 +38,7 @@ import {
   buildSubmissionPdfPackage,
   downloadBlobFile,
   downloadChromeExtensionZip,
+  enforceHandwrittenEssayRule,
   extractIntegrityAlert,
   getSavedGeminiGemUrl,
   getSavedGeminiSkillCommand,
@@ -107,6 +108,8 @@ export function TeacherSubmissionReviewModal({
   const [attachingExamPdf, setAttachingExamPdf] = useState(false);
   const tokenRef = useRef(token);
   tokenRef.current = token;
+  const detailRef = useRef(detail);
+  detailRef.current = detail;
   const onUpdatedRef = useRef(onUpdated);
   onUpdatedRef.current = onUpdated;
   const handledResultJobsRef = useRef<Set<string>>(new Set());
@@ -278,7 +281,10 @@ export function TeacherSubmissionReviewModal({
         setGeminiPasteText(raw);
         setGeminiParseError(null);
         try {
-          const parsed = parseGeminiManualResultJson(raw);
+          const parsed = enforceHandwrittenEssayRule(
+            parseGeminiManualResultJson(raw),
+            detailRef.current
+          );
           const warningsText = parsed.ocrWarnings.length > 0 ? parsed.ocrWarnings.join(' | ') : '';
           const alertCheck = extractIntegrityAlert({
             ocrWarnings: parsed.ocrWarnings,
@@ -827,7 +833,10 @@ export function TeacherSubmissionReviewModal({
     setGeminiParseError(null);
     setSaveMessage(null);
     try {
-      const parsed = parseGeminiManualResultJson(geminiPasteText);
+      const parsed = enforceHandwrittenEssayRule(
+        parseGeminiManualResultJson(geminiPasteText),
+        detail
+      );
       const warningsText = parsed.ocrWarnings.length > 0 ? parsed.ocrWarnings.join(' | ') : '';
       const alertCheck = extractIntegrityAlert({
         ocrWarnings: parsed.ocrWarnings,

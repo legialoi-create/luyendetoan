@@ -321,7 +321,11 @@ async function rawServerJson<T>(
   const contentType = (response.headers.get('content-type') || '').toLowerCase();
   if (!contentType.includes('application/json')) {
     if (!response.ok) {
-      throw new ServerJsonError(`Yêu cầu thất bại (mã ${response.status}).`, response.status, null);
+      const msg =
+        response.status === 413
+          ? 'Dung lượng tệp gửi lên máy chủ vượt giới hạn (mã 413). Hệ thống sẽ tự xử lý cục bộ đối với Word (.docx), hoặc cô/thầy nén tệp PDF nhỏ hơn 4 MB.'
+          : `Yêu cầu thất bại (mã ${response.status}).`;
+      throw new ServerJsonError(msg, response.status, null);
     }
     throw new NonJsonApiError(url, response.status, contentType);
   }
@@ -2730,12 +2734,24 @@ export async function importExamsDocxFirestore(formData: FormData): Promise<{
 
   // Build dual-format visual Image-PDF of the exam + answer key in browser before sending to server AI
   let visualDoc: ExamDocumentVisualBuildResult | null = null;
+  let didAttachVisualPdf = false;
+  const isVercelHost =
+    typeof window !== 'undefined' && /\.vercel\.app$/i.test(window.location.hostname);
+  const maxServerPayloadBytes = isVercelHost ? 3.5 * 1024 * 1024 : 18 * 1024 * 1024;
+  const baseFileSize = uploadedFile instanceof Blob ? uploadedFile.size : 0;
+
   if (uploadedFile instanceof File && (isDocxFile || isPdfFile)) {
     try {
       const { prepareExamVisualDocument } = await import('./examDocumentVisualBuilder.ts');
       visualDoc = await prepareExamVisualDocument(uploadedFile);
-      if (visualDoc.visualPdfBlob && visualDoc.visualPdfBlob.size <= 19 * 1024 * 1024) {
+      const visualSize = visualDoc.visualPdfBlob?.size || 0;
+      if (visualDoc.visualPdfBlob && baseFileSize + visualSize <= maxServerPayloadBytes) {
         formData.append('visualPdf', visualDoc.visualPdfBlob, visualDoc.visualPdfFileName);
+        didAttachVisualPdf = true;
+      } else if (visualDoc.visualPdfBlob && isVercelHost) {
+        warningsExtra.push(
+          'Bản ảnh PDF đề gốc lớn hơn giới hạn tải máy chủ Vercel (~4,5 MB) nên đã được lưu cục bộ trên máy & Google Drive để chấm AI; máy chủ chỉ tách từ tệp gốc nhẹ hơn.'
+        );
       }
       formData.append('needsDeepPdfRead', String(visualDoc.needsDeepPdfRead));
     } catch (visErr) {
@@ -2745,33 +2761,75 @@ export async function importExamsDocxFirestore(formData: FormData): Promise<{
     }
   }
 
-  let parsed: ParsedExamsApiPayload;
+  let parsed!: ParsedExamsApiPayload;
   try {
     parsed = await rawServerJson<ParsedExamsApiPayload>('/api/ai/parse-exams', {
       method: 'POST',
       body: formData,
     });
   } catch (err) {
-    const canFallbackToBrowserDocx =
-      err instanceof NonJsonApiError ||
-      (err instanceof ServerJsonError &&
-        !err.aiStatus &&
-        (err.status === 404 || err.status === 405 || err.status >= 500)) ||
-      (err instanceof TypeError && !('status' in err));
+    let activeErr: unknown = err;
 
-    if (canFallbackToBrowserDocx) {
-      if (isDocxFile && uploadedFile instanceof Blob) {
-        const { parseExamsFromDocxClient } = await import('./docxClientParser.ts');
-        parsed = await parseExamsFromDocxClient(uploadedFile, uploadedFilename, gradeLevel);
-      } else if (isPdfFile) {
-        throw new Error(
-          'Trích xuất PDF cần máy chủ AI (/api/ai/parse-exams). Trên bản xem trước tĩnh hoặc khi máy chủ AI tạm gián đoạn, cô/thầy vui lòng tải tệp Word (.docx) để hệ thống đọc trực tiếp công thức OMML và tách đề ngay.'
-        );
-      } else {
-        throw err;
+    // If the server rejected the payload as too large (413) while visualPdf was attached,
+    // immediately retry with only the original Word/PDF file.
+    if (
+      activeErr instanceof ServerJsonError &&
+      activeErr.status === 413 &&
+      didAttachVisualPdf &&
+      uploadedFile instanceof Blob
+    ) {
+      const slimForm = new FormData();
+      slimForm.append('file', uploadedFile, uploadedFilename);
+      slimForm.append('gradeLevel', String(gradeLevel));
+      if (visualDoc) {
+        slimForm.append('needsDeepPdfRead', String(visualDoc.needsDeepPdfRead));
       }
-    } else {
-      throw err;
+      try {
+        parsed = await rawServerJson<ParsedExamsApiPayload>('/api/ai/parse-exams', {
+          method: 'POST',
+          body: slimForm,
+        });
+        warningsExtra.push(
+          'Đã tự động gửi lại tệp gốc không kèm bản ảnh PDF nặng để tránh lỗi dung lượng 413; bản ảnh PDF vẫn được giữ đầy đủ cho bước chấm AI.'
+        );
+        activeErr = null;
+      } catch (retryErr) {
+        activeErr = retryErr;
+      }
+    }
+
+    if (activeErr !== null) {
+      const canFallbackToBrowserDocx =
+        activeErr instanceof NonJsonApiError ||
+        (activeErr instanceof ServerJsonError &&
+          !activeErr.aiStatus &&
+          (activeErr.status === 404 ||
+            activeErr.status === 405 ||
+            activeErr.status === 413 ||
+            activeErr.status >= 500)) ||
+        (activeErr instanceof TypeError && !('status' in activeErr));
+
+      if (canFallbackToBrowserDocx) {
+        if (isDocxFile && uploadedFile instanceof Blob) {
+          const { parseExamsFromDocxClient } = await import('./docxClientParser.ts');
+          parsed = await parseExamsFromDocxClient(uploadedFile, uploadedFilename, gradeLevel);
+          if (activeErr instanceof ServerJsonError && activeErr.status === 413) {
+            warningsExtra.push(
+              'Tệp Word vượt giới hạn tải máy chủ (~4,5 MB) nên hệ thống đã tự tách trực tiếp trên trình duyệt và giữ nguyên toàn bộ công thức OMML.'
+            );
+          }
+        } else if (isPdfFile) {
+          throw new Error(
+            activeErr instanceof ServerJsonError && activeErr.status === 413
+              ? 'Tệp PDF vượt quá giới hạn tải của máy chủ (~4,5 MB trên Vercel). Cô/thầy vui lòng nén nhẹ tệp PDF hoặc tải lên tệp Word (.docx) để hệ thống tách trực tiếp ngay trên trình duyệt.'
+              : 'Trích xuất PDF cần máy chủ AI (/api/ai/parse-exams). Trên bản xem trước tĩnh hoặc khi máy chủ AI tạm gián đoạn, cô/thầy vui lòng tải tệp Word (.docx) để hệ thống đọc trực tiếp công thức OMML và tách đề ngay.'
+          );
+        } else {
+          throw activeErr;
+        }
+      } else {
+        throw activeErr;
+      }
     }
   }
 

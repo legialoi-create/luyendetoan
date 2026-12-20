@@ -198,6 +198,7 @@ export function TeacherDataImportTab({
   }, [aiDocCooldown?.retryAtIso]);
 
   const [attachingPdfExamId, setAttachingPdfExamId] = useState<string | null>(null);
+  const [exportingOmmlExamId, setExportingOmmlExamId] = useState<string | null>(null);
 
   async function handleAttachExamVisualPdf(ex: TeacherExam, file: File) {
     setAttachingPdfExamId(ex.id);
@@ -250,6 +251,24 @@ export function TeacherDataImportTab({
       setError('Chưa tìm thấy tệp ảnh PDF đề & đáp án trên máy hoặc Google Drive.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Không tải được tệp ảnh PDF đề & đáp án.');
+    }
+  }
+
+  async function handleExportExamOmmlDocx(ex: TeacherExam) {
+    setError(null);
+    setExportingOmmlExamId(ex.id);
+    try {
+      const { downloadExamAsOmmlDocx } = await import('../../lib/aiWordExporter.ts');
+      const fileName = await downloadExamAsOmmlDocx(ex);
+      setNotice(`Đã xuất bản Word chuẩn Equation (OMML) cho AI đọc hiểu: "${fileName}".`);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Không xuất được tệp Word chuẩn OMML. Vui lòng thử lại.'
+      );
+    } finally {
+      setExportingOmmlExamId(null);
     }
   }
 
@@ -1065,6 +1084,20 @@ export function TeacherDataImportTab({
                             {ex.visualPdfPageCount ? ` (${ex.visualPdfPageCount} trang)` : ''}
                           </button>
                         )}
+                        <button
+                          type="button"
+                          disabled={exportingOmmlExamId === ex.id}
+                          onClick={() => void handleExportExamOmmlDocx(ex)}
+                          className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:underline cursor-pointer disabled:opacity-60"
+                          title="Xuất tệp Word (.docx) chuẩn Equation OMML sạch để AI và Microsoft Word đọc hiểu chính xác"
+                        >
+                          {exportingOmmlExamId === ex.id ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <FileText className="w-3 h-3" />
+                          )}
+                          <span>Xuất Word chuẩn OMML (AI)</span>
+                        </button>
                         <label
                           className={`inline-flex items-center gap-1 text-xs font-semibold text-slate-600 hover:text-blue-700 hover:underline ${
                             attachingPdfExamId === ex.id

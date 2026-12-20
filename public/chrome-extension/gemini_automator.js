@@ -763,7 +763,7 @@
         }
         const mcqHint = mcqHintParts.length > 0 ? ` (${mcqHintParts.join(', ')})` : '';
         const singleInstruction =
-          `Chấm bài PDF đính kèm (Mục 1–3, PHỤ LỤC A = đề & đáp án gốc, PHỤ LỤC B = bài viết tay HS)${mcqHint}. KHÔNG mở Canvas, KHÔNG chép lại đề; tóm tắt tối đa 3 dòng rồi trả NGAY 1 khối <GRADING_JSON>...</GRADING_JSON> đủ 6 mã chuẩn hóa.`;
+          `Chấm bài PDF đính kèm (Mục 1–3, PHỤ LỤC A = đề & đáp án gốc, PHỤ LỤC B = bài viết tay HS)${mcqHint}. Phần II Tự luận BẮT BUỘC viết tay — nếu đánh máy hoặc ảnh văn bản đánh máy thì cho 0đ kèm cảnh báo. KHÔNG mở Canvas, KHÔNG chép lại đề; tóm tắt tối đa 3 dòng rồi trả NGAY 1 khối <GRADING_JSON>...</GRADING_JSON> đủ 6 mã chuẩn hóa.`;
         if (!getComposerText(composer).includes('<GRADING_JSON>')) {
           insertTextIntoComposer(composer, singleInstruction);
         }
