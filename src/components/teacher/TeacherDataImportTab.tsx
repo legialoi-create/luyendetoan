@@ -258,9 +258,31 @@ export function TeacherDataImportTab({
     setError(null);
     setExportingOmmlExamId(ex.id);
     try {
+      let visualPdfBlob: Blob | null = null;
+      const localRec = await getExamVisualPdf(ex.id).catch(() => null);
+      if (localRec?.blob && localRec.blob.size > 0) {
+        visualPdfBlob = localRec.blob;
+      } else if (ex.visualPdfUrl) {
+        try {
+          const resp = await fetch(ex.visualPdfUrl, {
+            headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+          });
+          if (resp.ok) {
+            const fetched = await resp.blob();
+            if (fetched.size > 0) visualPdfBlob = fetched;
+          }
+        } catch {
+          // Non-fatal: still export Word OMML with text & inline images
+        }
+      }
+
       const { downloadExamAsOmmlDocx } = await import('../../lib/aiWordExporter.ts');
-      const fileName = await downloadExamAsOmmlDocx(ex);
-      setNotice(`Đã xuất bản Word chuẩn Equation (OMML) cho AI đọc hiểu: "${fileName}".`);
+      const res = await downloadExamAsOmmlDocx(ex, { visualPdfBlob });
+      const parts: string[] = [];
+      if (res.inlineImageCount > 0) parts.push(`${res.inlineImageCount} hình minh hoạ`);
+      if (res.appendixPageCount > 0) parts.push(`${res.appendixPageCount} trang phụ lục hình gốc`);
+      const mediaNote = parts.length > 0 ? ` (đã nhúng kèm ${parts.join(' và ')})` : '';
+      setNotice(`Đã xuất bản Word chuẩn Equation (OMML): "${res.fileName}"${mediaNote}.`);
     } catch (err) {
       setError(
         err instanceof Error
