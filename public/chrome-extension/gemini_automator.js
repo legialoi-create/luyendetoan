@@ -64,7 +64,7 @@
     box.innerHTML = '';
     const title = document.createElement('div');
     title.style.cssText = 'font-weight:700;margin-bottom:4px;color:#93c5fd;';
-    title.textContent = opts.title || 'Toán THCS · Tự động chấm Skill (v3.2.0)';
+    title.textContent = opts.title || 'Toán THCS · Tự động chấm Skill (v3.6.0)';
     box.appendChild(title);
 
     const body = document.createElement('div');
@@ -123,8 +123,9 @@
       }
       const all = node.querySelectorAll('*');
       for (let i = 0; i < all.length; i++) {
-        if (all[i].shadowRoot && !isInSidebar(all[i])) {
-          visit(all[i].shadowRoot);
+        const el = all[i];
+        if (el.shadowRoot && el.tagName && el.tagName.includes('-') && !isInSidebar(el)) {
+          visit(el.shadowRoot);
         }
       }
     };
@@ -335,7 +336,7 @@
         }
       }
 
-      if (node.shadowRoot) {
+      if (node.shadowRoot && node.tagName && node.tagName.includes('-')) {
         walk(node.shadowRoot);
       }
 
@@ -604,11 +605,11 @@
     return true;
   }
 
-  async function tryAttachPackageFile(rawDataUrl, fileName, mimeType) {
+  async function tryAttachPackageFile(jobId, fileName, mimeType) {
     try {
       const mainRes = await chrome.runtime.sendMessage({
         type: 'ATTACH_FILE_MAIN_WORLD',
-        attachmentDataUrl: rawDataUrl,
+        jobId,
         fileName,
         mimeType,
       });
@@ -734,66 +735,60 @@
 
       // Luôn mở phiên chat mới để tránh lẫn ngữ cảnh giữa các học sinh
       await startNewChatIfNeeded();
-      await sleep(250);
       composer = findComposer() || composer;
 
       const composerArea = resolveComposerArea(composer);
       const initialResponseCount = getModelResponseElements().length;
 
-      const dataUrl = job.attachmentDataUrl || job.imageDataUrl || '';
       const fileName = job.attachmentFileName || job.imageFileName || 'bai_lam_tron_bo.pdf';
-      const mimeType =
-        job.attachmentMimeType ||
-        (dataUrl.startsWith('data:application/pdf') ? 'application/pdf' : 'image/jpeg');
-
-      showOverlay('Đang đính kèm tệp PDF trọn bộ (Đề & ĐA gốc + bài làm) vào Gemini...', { onCancel });
-      let attached = await tryAttachPackageFile(dataUrl, fileName, mimeType);
-      if (!attached && !cancelled) {
-        await sleep(700);
-        attached = await tryAttachPackageFile(dataUrl, fileName, mimeType);
-      }
-
-      if (cancelled) return;
+      const mimeType = job.attachmentMimeType || 'application/pdf';
 
       const rawSkillCmd = String(job.skillCommand || '@cham-toan-thcs').trim();
-      const skillCmd =
-        !rawSkillCmd || rawSkillCmd === '@@cham-ngu-van-thcs' || rawSkillCmd === '@cham-ngu-van-thcs'
-          ? '@cham-toan-thcs'
-          : rawSkillCmd;
+      const skillCmd = rawSkillCmd || '@cham-toan-thcs';
 
-      showOverlay(`Đang gọi duy nhất 1 Skill ${skillCmd}...`, { onCancel });
-
-      // Chỉ nhập DUY NHẤT 1 lệnh gọi skill chuẩn hóa (không dán lặp thêm skill thứ 2)
+      // 1. Insert @cham-toan-thcs skill chip & instruction FIRST (prevents + upload menu from stealing focus/closing mention dropdown)
+      showOverlay(`Đang chọn Skill ${skillCmd} và nhập hướng dẫn ngắn...`, { onCancel });
       if (!TYPED_JOBS.has(job.jobId)) {
         TYPED_JOBS.add(job.jobId);
         const existingText = getComposerText(composer).trim();
         if (!existingText.includes(skillCmd)) {
           insertTextIntoComposer(composer, `${skillCmd} `);
-          await sleep(450);
+          await sleep(240);
           await selectMatchingSkillSuggestionIfOpen(skillCmd);
         }
+        const mcqHintParts = [];
+        if (job.mcqSummary) mcqHintParts.push(`TN máy đối chiếu: ${job.mcqSummary}`);
+        if (typeof job.mcqScore === 'number' && Number.isFinite(job.mcqScore)) {
+          mcqHintParts.push(`điểm gợi ý ${job.mcqScore}đ`);
+        }
+        const mcqHint = mcqHintParts.length > 0 ? ` (${mcqHintParts.join(', ')})` : '';
         const singleInstruction =
-          'Hãy chấm bài làm Toán THCS trong file PDF đính kèm theo đúng quy chuẩn và trả về đúng 1 khối JSON chuẩn hóa.';
-        if (!getComposerText(composer).includes('trả về đúng 1 khối JSON')) {
+          `Chấm bài PDF đính kèm (Mục 1–3, PHỤ LỤC A = đề & đáp án gốc, PHỤ LỤC B = bài viết tay HS)${mcqHint}. KHÔNG mở Canvas, KHÔNG chép lại đề; tóm tắt tối đa 3 dòng rồi trả NGAY 1 khối <GRADING_JSON>...</GRADING_JSON> đủ 6 mã chuẩn hóa.`;
+        if (!getComposerText(composer).includes('<GRADING_JSON>')) {
           insertTextIntoComposer(composer, singleInstruction);
-          await sleep(200);
         }
       }
 
-      if (!attached) {
-        showOverlay(
-          `Đã điền lệnh ${skillCmd} nhưng trình duyệt chưa tự gắn được tệp PDF. Cô/thầy kéo tệp PDF vào khung chat rồi bấm Gửi — tiện ích vẫn tự động chờ lấy điểm về!`,
-          { onCancel }
-        );
-      } else {
-        showOverlay(`Đã đính kèm PDF & gọi ${skillCmd}. Đang tự bấm Gửi...`, { onCancel });
+      await sleep(160);
+      if (cancelled) return;
 
+      // 2. Now attach the PDF from Service Worker RAM (menu & focus are cleanly available)
+      showOverlay('Đang đính kèm tệp PDF trọn bộ từ bộ nhớ tạm...', { onCancel });
+      let attached = await tryAttachPackageFile(job.jobId, fileName, mimeType);
+      if (!attached && !cancelled) {
+        await sleep(450);
+        attached = await tryAttachPackageFile(job.jobId, fileName, mimeType);
+      }
+
+      if (cancelled) return;
+
+      const clickSendPrompt = async () => {
         let sendBtn = null;
-        for (let i = 0; i < 32 && !cancelled; i++) {
+        for (let i = 0; i < 65 && !cancelled; i++) {
           const uploading = hasUploadInProgress(composerArea);
           sendBtn = findSendButton(composerArea);
           if (!uploading && sendBtn && isButtonEnabled(sendBtn)) break;
-          await sleep(450);
+          await sleep(140);
         }
         if (cancelled) return;
 
@@ -811,27 +806,63 @@
             })
           );
         }
+      };
+
+      if (!attached) {
+        showOverlay(
+          `Chưa tự đính kèm được tệp PDF (${fileName}). Cô/thầy bấm "Thử gắn lại PDF" hoặc kéo thả tệp PDF vào khung chat rồi bấm Gửi — tiện ích vẫn tự kéo điểm JSON về!`,
+          {
+            onCancel,
+            actions: [
+              {
+                label: 'Thử gắn lại PDF',
+                primary: true,
+                onClick: async () => {
+                  showOverlay('Đang thử gắn lại tệp PDF từ bộ nhớ tạm...', { onCancel });
+                  const retried = await tryAttachPackageFile(job.jobId, fileName, mimeType);
+                  if (retried) {
+                    showOverlay(`Đã gắn PDF & gọi ${skillCmd}. Đang bấm Gửi...`, { onCancel });
+                    await clickSendPrompt();
+                    showOverlay(
+                      `Gemini đang chấm bài bằng ${skillCmd}... Hệ thống sẽ tự động lấy JSON về trạng thái Chờ giáo viên xác nhận.`,
+                      { onCancel }
+                    );
+                  } else {
+                    showOverlay(
+                      'Vẫn chưa tự gắn được tệp PDF (có thể Gemini vừa đổi giao diện hoặc RAM nền đã giải phóng). Cô/thầy bấm nút "+" -> Tải tệp lên rồi bấm Gửi nhé!',
+                      { onCancel }
+                    );
+                  }
+                },
+              },
+            ],
+          }
+        );
+      } else {
+        showOverlay(`Đã gắn PDF & gọi ${skillCmd}. Đang bấm Gửi...`, { onCancel });
+        await clickSendPrompt();
+
+        await chrome.runtime.sendMessage({
+          type: 'UPDATE_JOB_STAGE',
+          jobId: job.jobId,
+          stage: 'waiting_for_reply',
+          message: `Gemini đang chấm bài bằng ${skillCmd}...`,
+        });
+
+        showOverlay(
+          `Gemini đang chấm bài bằng ${skillCmd}... Hệ thống sẽ tự động lấy JSON về trạng thái Chờ giáo viên xác nhận.`,
+          { onCancel }
+        );
       }
 
-      await chrome.runtime.sendMessage({
-        type: 'UPDATE_JOB_STAGE',
-        jobId: job.jobId,
-        stage: 'waiting_for_reply',
-        message: `Gemini đang chấm bài bằng ${skillCmd}...`,
-      });
-
-      showOverlay(
-        `Gemini đang chấm bài bằng ${skillCmd}... Hệ thống sẽ tự động lấy JSON về trạng thái Chờ giáo viên xác nhận.`,
-        { onCancel }
-      );
-
       let lastSnapshot = '';
+      let lastFailedScanText = '';
       let stableTextTicks = 0;
       let autoPromptedForJson = false;
       let noJsonWarningShown = false;
 
-      for (let tick = 0; tick < 360 && !cancelled; tick++) {
-        await waitForMutationOrTick(800);
+      for (let tick = 0; tick < 420 && !cancelled; tick++) {
+        await waitForMutationOrTick(600);
 
         const responses = getModelResponseElements();
         if (responses.length === 0 || responses.length <= initialResponseCount) {
@@ -846,11 +877,22 @@
           stableTextTicks += 1;
         } else {
           lastSnapshot = latestText;
+          lastFailedScanText = '';
           stableTextTicks = 0;
         }
 
-        if (latestText.length > 30 && ((!streaming && stableTextTicks >= 2) || stableTextTicks >= 5)) {
-          const found = findValidGradeFromResponseOrPage(latestEl);
+        const hasClosingJsonTag = /<\/GRADING_JSON>/i.test(latestText);
+        if (
+          latestText.length > 30 &&
+          ((!streaming && hasClosingJsonTag && stableTextTicks >= 1) ||
+            (!streaming && stableTextTicks >= 2) ||
+            stableTextTicks >= 5)
+        ) {
+          let found = null;
+          if (latestText !== lastFailedScanText) {
+            found = findValidGradeFromResponseOrPage(latestEl);
+            if (!found) lastFailedScanText = latestText;
+          }
           if (found) {
             await deliverParsedResult(found.parsed);
             return;
@@ -950,10 +992,10 @@
         polling = false;
         clearInterval(probeTimer);
         void runAutomation(res.job);
-      } else if (attempts >= 24) {
+      } else if (attempts >= 50) {
         polling = false;
         clearInterval(probeTimer);
       }
     });
-  }, 500);
+  }, 150);
 })();

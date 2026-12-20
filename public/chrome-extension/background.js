@@ -17,10 +17,7 @@ function stripHeavyAttachmentFields(job) {
 
 function normalizeSkillCommand(raw) {
   const s = String(raw || '').trim();
-  if (!s || s === '@@cham-ngu-van-thcs' || s === '@cham-ngu-van-thcs') {
-    return '@cham-toan-thcs';
-  }
-  return s;
+  return s || '@cham-toan-thcs';
 }
 
 function clearWatchdog() {
@@ -164,11 +161,12 @@ async function openOrReuseGeminiTab(targetUrl) {
 }
 
 async function pushJobToGeminiTab(tabId, job) {
-  for (let attempt = 0; attempt < 8; attempt++) {
+  const lightJob = stripHeavyAttachmentFields(job);
+  for (let attempt = 0; attempt < 12; attempt++) {
     try {
       const res = await chrome.tabs.sendMessage(tabId, {
         type: 'EXECUTE_GEMINI_JOB',
-        job,
+        job: lightJob,
       });
       if (res && res.accepted) {
         return true;
@@ -176,7 +174,7 @@ async function pushJobToGeminiTab(tabId, job) {
     } catch {
       // Content script có thể đang khởi tạo sau khi tải trang
     }
-    await new Promise((r) => setTimeout(r, 450));
+    await new Promise((r) => setTimeout(r, 200));
   }
   return false;
 }
@@ -267,9 +265,11 @@ async function attachFileInMainWorld(tabId, dataUrl, fileName, mimeType) {
           } catch {
             // Bỏ qua selector không hợp lệ trong shadowRoot
           }
+          // Only custom elements (hyphenated tag names) host open shadowRoots on Gemini
           const all = node.querySelectorAll('*');
-          for (const el of all) {
-            if (el.shadowRoot && !isInSidebar(el)) {
+          for (let i = 0; i < all.length; i++) {
+            const el = all[i];
+            if (el.shadowRoot && el.tagName && el.tagName.includes('-') && !isInSidebar(el)) {
               visit(el.shadowRoot);
             }
           }
@@ -312,12 +312,15 @@ async function attachFileInMainWorld(tabId, dataUrl, fileName, mimeType) {
 
       const countComposerAttachments = () => {
         const chipNodes = queryAllDeep(
-          'uploader-file-preview, file-preview, [data-test-id*="file-preview"], [data-test-id*="attachment"], .file-preview, .attachment-preview, .attachment-chip, .file-chip, img[src^="blob:"], [data-test-id*="image-preview"], button[aria-label*="Remove"], button[aria-label*="Xóa tệp"], button[aria-label*="Xóa ảnh"]',
+          'uploader-file-preview, file-preview, [data-test-id*="file-preview"], [data-test-id*="attachment-chip"], .file-preview, .attachment-preview, .attachment-chip, .file-chip, img[src^="blob:"], [data-test-id*="image-preview"], button[aria-label*="Remove file"], button[aria-label*="Remove attachment"], button[aria-label*="Xóa tệp"], button[aria-label*="Xóa ảnh"], button[aria-label*="Gỡ tệp"], button[aria-label*="Remove"]',
           composerArea
         );
         let score = chipNodes.length;
         const areaText = (composerArea.innerText || composerArea.textContent || '').toLowerCase();
         if (cleanBaseName && areaText.includes(cleanBaseName)) {
+          score += 2;
+        }
+        if (isPdf && areaText.includes('.pdf')) {
           score += 1;
         }
         return score;
@@ -336,25 +339,32 @@ async function attachFileInMainWorld(tabId, dataUrl, fileName, mimeType) {
         while (Date.now() - start < timeoutMs) {
           if (countComposerAttachments() > beforeScore) {
             const uploadStart = Date.now();
-            while (hasUploadProgressInComposer() && Date.now() - uploadStart < 12000) {
-              await sleep(300);
+            while (hasUploadProgressInComposer() && Date.now() - uploadStart < 15000) {
+              await sleep(120);
             }
-            await sleep(250);
+            await sleep(120);
             return true;
           }
-          await sleep(250);
+          await sleep(110);
         }
         return false;
       };
 
-      // Chuyển dataUrl base64 thành đối tượng File & DataTransfer
+      // Native fast base64 -> Blob decoding (avoids slow JS charCodeAt loop on multi-MB PDFs)
       const parts = String(rawUrl).split(',');
       const mimeMatch = (parts[0] || '').match(/:(.*?);/);
       const mime = explicitMime || (mimeMatch ? mimeMatch[1] : 'application/pdf');
-      const bstr = atob(parts[1] || '');
-      const u8 = new Uint8Array(bstr.length);
-      for (let i = 0; i < bstr.length; i++) u8[i] = bstr.charCodeAt(i);
-      const file = new File([u8], targetName, { type: mime });
+      let file;
+      try {
+        const blobRes = await fetch(rawUrl);
+        const blob = await blobRes.blob();
+        file = new File([blob], targetName, { type: mime });
+      } catch {
+        const bstr = atob(parts[1] || '');
+        const u8 = new Uint8Array(bstr.length);
+        for (let i = 0; i < bstr.length; i++) u8[i] = bstr.charCodeAt(i);
+        file = new File([u8], targetName, { type: mime });
+      }
       const dt = new DataTransfer();
       dt.items.add(file);
 
@@ -375,82 +385,54 @@ async function attachFileInMainWorld(tabId, dataUrl, fileName, mimeType) {
         return allInputs[allInputs.length - 1];
       };
 
-      if (!isPdf) {
-        composer.focus();
-        const pasteEvt = new ClipboardEvent('paste', {
-          bubbles: true,
-          cancelable: true,
-          clipboardData: dt,
-        });
-        composer.dispatchEvent(pasteEvt);
-        if (await waitForAttachmentConfirm(before, 1800)) {
-          return { attached: true, via: 'main_paste' };
-        }
-      }
+      const findUploadTriggers = (scope) => {
+        const explicit = queryAllDeep(
+          'button[aria-label*="Open upload file menu"], button[aria-label*="Upload file"], button[aria-label*="Add files"], button[aria-label*="Add"], button[aria-label*="Thêm"], button[aria-label*="Upload"], button[aria-label*="Tải"], button[aria-label*="tệp"], button[aria-label*="đính kèm"], button[aria-label*="trình đơn"], button[mattooltip*="Add"], button[mattooltip*="Upload"], button[mattooltip*="Thêm"], button[mattooltip*="Tải"], [data-test-id*="upload-file"], [data-test-id*="upload"], [data-test-id*="add-file"], .upload-card-button',
+          scope
+        ).filter((el) => isVisible(el) && !isInSidebar(el));
 
-      // Chiến lược 1: Tìm hoặc kích hoạt <input type="file"> mà không bật hộp thoại chọn file của hệ điều hành
-      let input = pickBestFileInput();
-      if (!input) {
-        const origInputClick = HTMLInputElement.prototype.click;
-        HTMLInputElement.prototype.click = function interceptedInputClick() {
-          window.__geminiInterceptedFileInput = this;
-          return undefined;
-        };
-
-        try {
-          window.__geminiInterceptedFileInput = null;
-          const uploadTriggers = queryAllDeep(
-            'button[aria-label*="Open upload file menu"], button[aria-label*="Upload file"], button[aria-label*="Add"], button[aria-label*="Thêm"], button[aria-label*="Upload"], button[aria-label*="Tải"], button[mattooltip*="Add"], button[mattooltip*="Upload"], [data-test-id*="upload-file"], [data-test-id*="upload"], [data-test-id*="add-file"], .upload-card-button',
-            composerArea
-          ).filter((el) => isVisible(el) && !isInSidebar(el));
-
-          for (const btn of uploadTriggers) {
-            btn.click();
-            await sleep(240);
-
-            input = window.__geminiInterceptedFileInput || pickBestFileInput();
-            if (input) break;
-
-            const menuItems = queryAllDeep(
-              '[role="menuitem"], .mat-mdc-menu-item, .cdk-overlay-pane button, .cdk-overlay-pane [role="option"]'
-            ).filter((el) => isVisible(el) && !isInSidebar(el));
-
-            const fileMenuItem = menuItems.find((m) => {
-              const txt = `${m.textContent || ''} ${m.getAttribute('aria-label') || ''}`.toLowerCase();
-              return (
-                txt.includes('upload') ||
-                txt.includes('tải tệp') ||
-                txt.includes('tải lên') ||
-                txt.includes('from computer') ||
-                txt.includes('từ máy tính') ||
-                txt.includes('file')
-              );
-            });
-
-            if (fileMenuItem) {
-              fileMenuItem.click();
-              await sleep(350);
-              input = window.__geminiInterceptedFileInput || pickBestFileInput();
-              if (input) break;
-            }
+        // Also catch the bare "+" / "add" icon button inside Gemini's rounded composer box
+        const iconButtons = queryAllDeep('button', scope).filter((el) => {
+          if (!isVisible(el) || isInSidebar(el)) return false;
+          const rawTxt = (el.textContent || '').trim().toLowerCase();
+          const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+          if (aria.includes('stop') || aria.includes('dừng') || aria.includes('send') || aria.includes('gửi') || aria.includes('mic')) {
+            return false;
           }
-        } finally {
-          HTMLInputElement.prototype.click = origInputClick;
-          delete window.__geminiInterceptedFileInput;
-        }
-      }
+          return rawTxt === '+' || rawTxt === 'add' || rawTxt === 'add_circle' || rawTxt === 'attach_file' || rawTxt === 'upload_file';
+        });
 
-      if (input) {
+        const seen = new Set();
+        const merged = [];
+        for (const el of [...explicit, ...iconButtons]) {
+          if (!seen.has(el)) {
+            seen.add(el);
+            merged.push(el);
+          }
+        }
+        return merged;
+      };
+
+      const tryAssignInput = async (inp, viaLabel) => {
+        if (!inp) return false;
         try {
-          input.files = dt.files;
-          input.dispatchEvent(new Event('input', { bubbles: true }));
-          input.dispatchEvent(new Event('change', { bubbles: true }));
-          if (await waitForAttachmentConfirm(before, 4000)) {
-            return { attached: true, via: 'main_file_input' };
+          inp.files = dt.files;
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          inp.dispatchEvent(new Event('change', { bubbles: true }));
+          if (await waitForAttachmentConfirm(before, 4200)) {
+            return { attached: true, via: viaLabel };
           }
         } catch {
-          // Chuyển sang chiến lược kéo-thả bên dưới
+          // Chuyển sang chiến lược khác
         }
+        return false;
+      };
+
+      // Chiến lược 1: Dùng sẵn <input type="file"> nếu Gemini đã mount sẵn trong DOM (nhanh nhất, không nháy menu)
+      const existingInput = pickBestFileInput();
+      if (existingInput) {
+        const res1 = await tryAssignInput(existingInput, 'main_existing_file_input');
+        if (res1) return res1;
       }
 
       // Chiến lược 2: Mô phỏng kéo-thả (dragenter -> dragover -> drop) trực tiếp vào vùng nhập liệu Gemini
@@ -477,18 +459,95 @@ async function attachFileInMainWorld(tabId, dataUrl, fileName, mimeType) {
             }
           }
           zone.dispatchEvent(evt);
-          await sleep(80);
+          await sleep(90);
         }
-        if (await waitForAttachmentConfirm(before, 2400)) {
+        if (await waitForAttachmentConfirm(before, 2600)) {
           return { attached: true, via: 'main_dropzone' };
         }
       }
 
-      if (input && input.files && input.files.length > 0 && countComposerAttachments() > 0) {
-        return { attached: true, via: 'main_file_input_chip' };
+      // Chiến lược 3: Mở nút "+" / menu tải tệp (tiếng Việt & tiếng Anh) và chặn hộp thoại file của hệ điều hành
+      let input = null;
+      const origInputClick = HTMLInputElement.prototype.click;
+      HTMLInputElement.prototype.click = function interceptedInputClick() {
+        window.__geminiInterceptedFileInput = this;
+        return undefined;
+      };
+
+      try {
+        window.__geminiInterceptedFileInput = null;
+        let uploadTriggers = findUploadTriggers(composerArea);
+        if (uploadTriggers.length === 0) {
+          uploadTriggers = findUploadTriggers(document);
+        }
+
+        for (const btn of uploadTriggers) {
+          btn.click();
+          await sleep(220);
+
+          input = window.__geminiInterceptedFileInput || pickBestFileInput();
+          if (input) break;
+
+          const menuItems = queryAllDeep(
+            '[role="menuitem"], .mat-mdc-menu-item, .cdk-overlay-pane button, .cdk-overlay-pane [role="option"], .cdk-overlay-pane li'
+          ).filter((el) => isVisible(el) && !isInSidebar(el));
+
+          const fileMenuItem = menuItems.find((m) => {
+            const txt = `${m.textContent || ''} ${m.getAttribute('aria-label') || ''}`.toLowerCase();
+            return (
+              txt.includes('upload') ||
+              txt.includes('tải tệp') ||
+              txt.includes('tải lên') ||
+              txt.includes('tải file') ||
+              txt.includes('chọn tệp') ||
+              txt.includes('from computer') ||
+              txt.includes('từ máy tính') ||
+              txt.includes('thêm tệp') ||
+              txt.includes('file')
+            );
+          });
+
+          if (fileMenuItem) {
+            fileMenuItem.click();
+            await sleep(260);
+            input = window.__geminiInterceptedFileInput || pickBestFileInput();
+            if (input) break;
+          }
+        }
+      } finally {
+        HTMLInputElement.prototype.click = origInputClick;
+        delete window.__geminiInterceptedFileInput;
       }
 
-      return { attached: false, reason: 'no_composer_attachment_detected' };
+      if (input) {
+        const res3 = await tryAssignInput(input, 'main_menu_file_input');
+        if (res3) return res3;
+      }
+
+      // Chiến lược 4: Fallback cuối cùng bằng sự kiện paste trực tiếp vào composer
+      try {
+        composer.focus();
+        const pasteEvt = new ClipboardEvent('paste', {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt,
+        });
+        composer.dispatchEvent(pasteEvt);
+        if (await waitForAttachmentConfirm(before, 2000)) {
+          return { attached: true, via: 'main_paste_fallback' };
+        }
+      } catch {
+        // Bỏ qua lỗi paste
+      }
+
+      // Đóng menu "+" nếu còn mở để giao diện sạch sẽ cho cô/thầy
+      try {
+        document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      } catch {
+        // Ignore
+      }
+
+      return { attached: false, reason: input ? 'input_found_no_chip' : 'no_file_input_found' };
     },
   });
 
@@ -521,6 +580,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         submissionId: payload.submissionId,
         studentName: payload.studentName || '',
         examTitle: payload.examTitle || '',
+        mcqScore: payload.mcqScore ?? null,
+        mcqSummary: payload.mcqSummary || null,
         targetUrl,
         skillCommand: normalizeSkillCommand(payload.skillCommand),
         promptText: payload.promptText || '',
@@ -573,11 +634,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const claimed = { ...job, stage: 'automating', claimedAt: Date.now() };
         inMemoryJob = claimed;
         await saveActiveJob(claimed);
-        sendResponse({ ok: true, job: claimed });
+        sendResponse({ ok: true, job: stripHeavyAttachmentFields(claimed) });
         return;
       }
 
-      sendResponse({ ok: true, job });
+      sendResponse({ ok: true, job: stripHeavyAttachmentFields(job) });
     })();
     return true;
   }
@@ -653,11 +714,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'ATTACH_FILE_MAIN_WORLD' || message.type === 'ATTACH_IMAGE_MAIN_WORLD') {
     (async () => {
       const tabId = sender.tab?.id;
-      const dataUrl = message.attachmentDataUrl || message.imageDataUrl;
-      const fileName = message.fileName || message.attachmentFileName || 'bai_lam_tron_bo.pdf';
+      const active = inMemoryJob;
+      // Read heavy base64 PDF directly from Service Worker RAM — zero IPC round-trip from content script!
+      const dataUrl =
+        message.attachmentDataUrl ||
+        message.imageDataUrl ||
+        (active && (!message.jobId || active.jobId === message.jobId)
+          ? active.attachmentDataUrl || active.imageDataUrl
+          : '');
+      const fileName =
+        message.fileName ||
+        message.attachmentFileName ||
+        active?.attachmentFileName ||
+        'bai_lam_tron_bo.pdf';
       const mimeType =
         message.mimeType ||
         message.attachmentMimeType ||
+        active?.attachmentMimeType ||
         (String(dataUrl || '').startsWith('data:application/pdf') ? 'application/pdf' : 'image/jpeg');
 
       if (!tabId || !dataUrl) {

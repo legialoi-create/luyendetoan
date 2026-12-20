@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "toan_gemini_skill_extension",
-  "version": "3.2.0",
-  "description": "Tự động mở phiên chat mới trên Gemini Web, đính kèm PDF trọn bộ (Đề & ĐA gốc + bài làm Toán THCS), gọi đúng 1 skill @cham-toan-thcs và trả kết quả JSON chuẩn hóa về ứng dụng web.",
+  "version": "3.6.0",
+  "description": "Tiện ích độc lập dành riêng cho ứng dụng Toán THCS: nhận PDF trọn bộ từ bộ nhớ tạm, mở Gemini Web, gọi @cham-toan-thcs và tự kéo kết quả <GRADING_JSON> về (không gọi tiện ích khác).",
   "permissions": [
     "tabs",
     "scripting",

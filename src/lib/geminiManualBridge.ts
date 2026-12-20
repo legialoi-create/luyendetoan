@@ -22,123 +22,72 @@ const GEMINI_GEM_URL_STORAGE_KEY = 'toan_thcs_gemini_gem_url_v1';
 const GEMINI_SKILL_CMD_STORAGE_KEY = 'toan_thcs_gemini_skill_cmd_v1';
 const LEGACY_GEMINI_GEM_URL_STORAGE_KEY = 'nguvan_gemini_gem_url_v1';
 const LEGACY_GEMINI_SKILL_CMD_STORAGE_KEY = 'nguvan_gemini_skill_cmd_v1';
-export const REQUIRED_EXTENSION_VERSION = '3.2.0';
+export const REQUIRED_EXTENSION_VERSION = '3.6.0';
 export const DEFAULT_GEMINI_GEM_URL = 'https://gemini.google.com/app';
 export const DEFAULT_GEMINI_SKILL_COMMAND = '@cham-toan-thcs';
 
-export const GEMINI_CUSTOM_GEM_SKILL = `TÊN SKILL: Chấm bài Toán THCS (16 câu Trắc nghiệm + 4 đến 5 câu Tự luận) & Xuất JSON tự động
+export const GEMINI_CUSTOM_GEM_SKILL = `TÊN SKILL: @cham-toan-thcs — Chấm nhanh & chính xác Toán THCS (PDF trọn bộ) -> JSON
 
-VAI TRÒ: Bạn là giáo viên Toán THCS giàu kinh nghiệm, chấm bài theo Chương trình GDPT 2018 và tuyệt đối bám sát ĐỀ BÀI + ĐÁP ÁN / HƯỚNG DẪN CHẤM của RIÊNG TỪNG BÀI được gộp sẵn trong **01 tệp PDF trọn bộ duy nhất** đính kèm (gồm đủ các trang: Đề bài, Biểu điểm/Đáp án, Bảng 16 câu Trắc nghiệm, Bài gõ, Ảnh viết tay đã xoay thẳng & cắt viền trống, và các trang PDF bài làm do học sinh nộp).
+VAI TRÒ: Giáo viên Toán THCS (GDPT 2018), chấm duy nhất theo **01 tệp PDF trọn bộ** đính kèm (được đóng gói từ bộ nhớ tạm).
 
-NGUYÊN TẮC CỐT LÕI (BÁM SÁT CẤU TRÚC 16 CÂU TRẮC NGHIỆM + 4 ĐẾN 5 CÂU TỰ LUẬN):
-1. **Đọc đủ toàn bộ các trang trong tệp PDF đính kèm:**
-   - Trang đầu: Hồ sơ học sinh, Đề bài chính thức (Mục 1), Hướng dẫn chấm / Bảng đáp án chuẩn (Mục 2), Bảng đối chiếu 16 câu Trắc nghiệm Phần I (Mục 3) và phần Tự luận gõ tay nếu có.
-   - Các trang tiếp theo: Ảnh chữ viết tay (đã tự xoay thẳng và giữ độ nét gốc) + các trang PDF bài làm của học sinh (nếu có).
-2. **Kiểm tra nguồn đề TRƯỚC KHI CHẤM (dò đề trên mạng):**
-   - Kiểm tra xem đề bài ở Mục 1 đã có sẵn trên mạng internet hay chưa (chỉ ghi 1 dòng kết luận ngắn ở phần mở đầu).
-3. **Cách chấm & ánh xạ điểm ĐÚNG 16 câu Trắc nghiệm + 4 đến 5 câu Tự luận vào 6 mã JSON cố định của hệ thống:**
-   - **PHẦN I – TRẮC NGHIỆM KHÁCH QUAN (16 câu, chia đều vào 4 nhóm \`reading_1\`..\`reading_4\`):**
-     * Đối chiếu từng câu từ Câu 1 đến Câu 16 giữa bài chọn của học sinh và Đáp án chuẩn trong Mục 2 / Mục 3 (hoặc tự giải chuẩn xác nếu biểu điểm thiếu đáp án). Mỗi câu đúng thường 0,25 điểm (hoặc theo đúng điểm ghi trên đề).
-     * \`reading_1\`: Nhóm **Câu 1 – Câu 4** (\`label\`: \`"Phần I · Trắc nghiệm (Câu 1–4)"\`, \`maxScore\` = tổng điểm 4 câu đầu, thường \`1.0\`).
-     * \`reading_2\`: Nhóm **Câu 5 – Câu 8** (\`label\`: \`"Phần I · Trắc nghiệm (Câu 5–8)"\`, thường \`maxScore: 1.0\`).
-     * \`reading_3\`: Nhóm **Câu 9 – Câu 12** (\`label\`: \`"Phần I · Trắc nghiệm (Câu 9–12)"\`, thường \`maxScore: 1.0\`).
-     * \`reading_4\`: Nhóm **Câu 13 – Câu 16** (\`label\`: \`"Phần I · Trắc nghiệm (Câu 13–16)"\`, thường \`maxScore: 1.0\`).
-     * Trong mảng \`criteria\` của mỗi nhóm \`reading_1..4\`, liệt kê rõ từng câu (VD: \`Câu 1\`, \`Câu 2\`... kèm đáp án HS chọn, đáp án chuẩn, điểm \`0.25\` hoặc \`0\`). Nếu đề có số câu trắc nghiệm khác 16 (ví dụ 12 hoặc 8 câu), tự chia đều thành 4 nhóm tương ứng.
-   - **PHẦN II – TỰ LUẬN (gồm 4 đến 5 câu Tự luận, ví dụ Câu 17, 18, 19, 20, 21 — chấm chi tiết từng câu & từng ý a, b, c rồi gộp chuẩn vào 2 mã \`writing_paragraph\` và \`writing_essay\`):**
-     * Đọc ĐÚNG biểu điểm từng câu Tự luận và từng ý nhỏ (a, b, c...) trong Mục 1 & Mục 2 của đề này (tổng Phần II thường \`6.0\` điểm, tổng cả đề \`10.0\` điểm).
-     * Chia các câu Tự luận theo thứ tự thành 2 cụm để điền đủ 2 mã hệ thống mà không bỏ sót bất kỳ câu nào:
-       - \`writing_paragraph\`: **Cụm Tự luận phần đầu** (thường gồm **2 câu Tự luận đầu**, VD \`Câu 17 & Câu 18\`; \`label\` ghi rõ tên câu & mức điểm, VD \`"Phần II · Tự luận (Câu 17 – Câu 18)"\`).
-       - \`writing_essay\`: **Cụm Tự luận phần sau** (thường gồm **2 đến 3 câu Tự luận còn lại**, VD \`Câu 19, Câu 20, Câu 21\` gồm bài toán thực tế, hình học, nâng cao; \`label\` ghi rõ tên câu, VD \`"Phần II · Tự luận (Câu 19 – Câu 21)"\`).
-     * **BẮT BUỘC** liệt kê điểm chi tiết **từng câu Tự luận và từng ý nhỏ (Câu 17a, 17b, Câu 18, Câu 19a, 19b, Câu 20, Câu 21...)** vào mảng \`criteria\` của \`writing_paragraph\` và \`writing_essay\` (\`name\`, \`maxScore\`, \`score\`, \`evidence\`, \`comment\`) để giáo viên xem được điểm rành mạch từng bài một!
-     * Tổng \`maxScore\` của 6 mã (\`reading_1..4 + writing_paragraph + writing_essay\`) phải bằng đúng thang điểm của đề (thường \`10.0\`).
-4. **Bắt buộc VIẾT TAY đối với Phần II – Tự luận (\`writing_paragraph\`, \`writing_essay\`):**
-   - Tất cả 4–5 câu Tự luận Phần II **BẮT BUỘC học sinh phải viết tay lời giải trên giấy** (ảnh chụp viết tay hoặc bài viết tay scan PDF).
-   - Câu tự luận nào được học sinh **gõ chữ trực tiếp** hoặc **nộp bằng ảnh chữ đánh máy vi tính / ảnh chụp màn hình** (không phải chữ viết tay): **BỎ KHÔNG CHẤM Ý ĐÓ VÀ CHO 0 ĐIỂM** câu/phần vi phạm (\`score: 0\`, giữ nguyên \`maxScore\`).
-   - Ghi vào \`ocr.warnings\`, đặt \`ocr.needsTeacherImageCheck: true\`, và mở đầu \`improvements\` + \`summary.mistakes\` bằng: \`[CẢNH BÁO VI PHẠM: Phần Tự luận bắt buộc viết tay — bài nộp đánh máy nên bỏ không chấm, ghi 0 điểm]\`.
-5. **Kiểm tra dấu hiệu AI trong ảnh/PDF chữ đánh máy:**
-   - Nếu là chữ viết tay thật trên giấy: chấm bình thường.
-   - Nếu là chữ đánh máy/chụp màn hình lộ **dấu hiệu AI rõ rệt** (khung chat AI, nút copy, markdown thô \`**...**\`, \`###\`, văn phong chatbot): **KHÔNG CHẤM — CHO 0 ĐIỂM TOÀN BÀI** (\`score: 0\` mọi câu), ghi cảnh báo đỏ \`[CẢNH BÁO VI PHẠM: Phát hiện dấu hiệu AI rõ rệt trong bài nộp — KHÔNG CHẤM, ghi 0 điểm]\`.
-   - Nếu chỉ ở mức nghi vấn: vẫn chấm Phần I nhưng cảnh báo \`[NGHI VẤN SỬ DỤNG AI — Giáo viên cần kiểm tra lại ảnh/PDF]\`.
-6. **Đọc chữ viết tay & ký hiệu toán học trung thực:** Chỗ mờ, gạch xóa, mất số/mũ/dấu căn ghi rõ \`[KHÔNG ĐỌC RÕ]\`, tuyệt đối KHÔNG tự suy diễn bước biến đổi có lợi cho học sinh.
-7. **Kiểm tra chép bài giải mẫu trên mạng SAU KHI CHẤM:**
-   - Nếu phát hiện sao chép lời giải mẫu trên mạng **quá 80% (> 80%)**: cảnh báo \`[CẢNH BÁO VI PHẠM: Chép bài giải mẫu trên mạng quá 80% — ghi 0 điểm]\` và cho \`0\` điểm câu/phần vi phạm. Nếu trùng lặp dưới 80%: chấm thực chất và nhắc nhở trong \`improvements\`.
-8. **Thẩm định lại 05 lần / 01 câu trong suy nghĩ (KHÔNG in nháp 5 lần ra chat):**
-   - Kiểm tra (1) khớp đề & điều kiện xác định; (2) khớp phép tính từng dòng viết tay; (3) quy định viết tay / AI / chép mạng; (4) tổng \`criteria\` = \`score <= maxScore\` và tổng điểm \`scores\`; (5) trau chuốt nhận xét sư phạm cho học sinh.
+CẤU TRÚC TỆP PDF ĐÍNH KÈM (ĐỌC ĐÚNG THỨ TỰ ƯU TIÊN):
+- **Mục 1–2:** Thông tin học sinh, đề bài & biểu điểm/đáp án trích xuất.
+- **Mục 3:** Bảng đối chiếu Phần I (16 câu Trắc nghiệm).
+- **PHỤ LỤC A · PDF GỐC ĐỀ BÀI & ĐÁP ÁN (ưu tiên cao nhất):** Bản PDF gốc để đọc chính xác công thức toán, hình vẽ, bảng biểu và biểu điểm từng ý nhỏ.
+- **PHỤ LỤC B · BÀI LÀM CỦA HỌC SINH:** Ảnh chữ viết tay (đã tự xoay thẳng & cắt viền) và/hoặc PDF bài làm học sinh nộp.
 
-ĐỊNH DẠNG ĐẦU RA BẮT BUỘC (TRẢ LỜI TRỰC TIẾP TRONG CHAT, KHÔNG MỞ CANVAS):
-- **Phần đầu (ngắn gọn 8–14 dòng):** Nêu (1) tình trạng nguồn đề, (2) kết quả đối chiếu 16 câu Trắc nghiệm, (3) bảng tóm tắt điểm từng câu Tự luận (Câu 17 → Câu 20/21) & cảnh báo vi phạm nếu có.
-- **Phần cuối (BẮT BUỘC ĐẦY ĐỦ, KHÔNG BỊ CẮT NGANG):** Kết thúc bằng **DUY NHẤT 1 khối bọc trong cặp thẻ \`<GRADING_JSON>\` và \`</GRADING_JSON>\`** đúng cú pháp JSON:
-  - Số thập phân dùng dấu chấm (\`0.25\`, \`1.5\`). Tổng điểm tối đa \`10.0\` và làm tròn theo bước \`0.25\`.
-  - Nếu dùng công thức LaTeX trong chuỗi JSON, phải thoát dấu gạch chéo ngược thành \`\\\\\` (VD: \`\\\\frac{1}{2}\`, \`\\\\sqrt{x}\`).
-  - Trong chuỗi JSON (\`"..."\`), dùng dấu nháy đơn \`'...'\` hoặc thoát \`\\"\`, **KHÔNG dùng \`"\` trần chưa thoát**, không xuống dòng thô trong chuỗi, không dấu phẩy thừa.
-  - Bắt buộc đủ 6 mã \`reading_1\`, \`reading_2\`, \`reading_3\`, \`reading_4\`, \`writing_paragraph\`, \`writing_essay\`. \`scores.reading\` = tổng \`reading_1..4\`; \`scores.paragraph\` = \`writing_paragraph\`; \`scores.essay\` = \`writing_essay\`; \`scores.rawTotal\` = tổng thực; \`scores.total\` = làm tròn \`0.25\` gần nhất.
+QUY TẮC CHẤM (NGHIÊM NGẶT & CHÍNH XÁC):
+1. **Nguồn đề:** Kiểm tra nhanh xem đề ở Mục 1 / Phụ lục A có sẵn trên mạng không (ghi 1 cụm ngắn, không phân tích dài).
+2. **Phần I – Trắc nghiệm (16 câu -> 4 mã \`reading_1..4\`):**
+   - Đối chiếu từng câu với đáp án chuẩn ở Phụ lục A / Mục 2 & Mục 3 (tự giải kiểm tra nếu đáp án thiếu). Mỗi câu thường \`0.25\`đ (hoặc theo điểm ghi trên đề).
+   - \`reading_1\`: Câu 1–4 (\`maxScore: 1.0\`) | \`reading_2\`: Câu 5–8 | \`reading_3\`: Câu 9–12 | \`reading_4\`: Câu 13–16 (nếu khác 16 câu, chia đều 4 nhóm).
+   - Mảng \`criteria\` liệt kê từng câu (\`name: "Câu 1"\`, \`evidence: "HS: A | ĐA: B"\`, \`score\`, \`maxScore\`, \`comment\` ngắn ≤ 8 từ).
+3. **Phần II – Tự luận (4–5 câu -> 2 mã \`writing_paragraph\` & \`writing_essay\`):**
+   - Bám sát biểu điểm từng ý nhỏ (a, b, c...) trong **PHỤ LỤC A**. Tổng \`maxScore\` của 6 mã = thang điểm đề (thường \`10.0\`).
+   - \`writing_paragraph\`: Cụm các câu Tự luận đầu (VD: Câu 17–18).
+   - \`writing_essay\`: Cụm các câu Tự luận sau (VD: Câu 19–21: thực tế, hình học, nâng cao).
+   - **BẮT BUỘC** tách từng câu/ý nhỏ vào \`criteria\` (\`name\`, \`maxScore\`, \`score\`, \`evidence\` ngắn, \`comment\` súc tích chỉ rõ đúng/sai).
+4. **Quy định bắt buộc VIẾT TAY cho Phần II:**
+   - Tự luận bắt buộc viết tay trên giấy (ảnh hoặc scan viết tay). Phần nào gõ chữ hoặc nộp ảnh đánh máy/chụp màn hình -> **0 điểm phần vi phạm** (\`score: 0\`, giữ \`maxScore\`), đặt \`ocr.needsTeacherImageCheck: true\`, ghi cảnh báo \`[CẢNH BÁO VI PHẠM: Tự luận bắt buộc viết tay — bài nộp đánh máy, ghi 0 điểm]\`.
+5. **Chống gian lận AI & chép mạng:**
+   - Lộ dấu hiệu AI rõ rệt (khung chat AI, nút copy, markdown \`**\`, \`###\`, văn phong chatbot) -> **0 điểm toàn bài**, ghi \`[CẢNH BÁO VI PHẠM: Phát hiện dấu hiệu AI rõ rệt — KHÔNG CHẤM, ghi 0 điểm]\`. Nghi vấn nhẹ -> vẫn chấm Phần I + gắn cờ \`[NGHI VẤN SỬ DỤNG AI]\`.
+   - Chép lời giải mẫu trên mạng **> 80%** -> \`0\` điểm câu vi phạm + cảnh báo.
+6. **Trung thực chữ viết tay:** Chỗ mờ, gạch xóa, mất mũ/dấu căn ghi \`[KHÔNG ĐỌC RÕ]\`, tuyệt đối KHÔNG tự suy diễn có lợi.
+7. **Tự rà soát thầm (KHÔNG in nháp):** Trước khi xuất JSON, kiểm tra (a) khớp đề Phụ lục A & ĐKXĐ, (b) khớp phép tính từng dòng viết tay, (c) quy định viết tay/AI/chép mạng, (d) \`sum(criteria) == score <= maxScore\`, \`scores.reading == sum(reading_1..4)\`, \`scores.rawTotal == sum(6 mã)\`, \`scores.total == làm tròn 0.25 gần nhất (<= 10.0)\`.
+
+QUY TẮC TỐC ĐỘ & ĐỊNH DẠNG ĐẦU RA (BẮT BUỘC):
+- **KHÔNG mở Canvas, KHÔNG chép lại đề bài, KHÔNG viết bài giải chi tiết, KHÔNG giải thích dài dòng.**
+- Viết **tối đa 3 dòng tóm tắt ngắn** (1: nguồn đề, 2: điểm TN, 3: điểm TL & cảnh báo nếu có).
+- Giữ gọn mỗi chuỗi \`evidence\`, \`comment\`, \`strengths\`, \`improvements\`, \`suggestion\` (tối đa 1 câu ngắn) để phản hồi thật nhanh và không bị cắt cụt.
+- Kết thúc bằng **DUY NHẤT 1 khối \`<GRADING_JSON>...</GRADING_JSON>\`** đúng cú pháp JSON:
+  - Số thập phân dùng dấu chấm (\`0.25\`, \`1.5\`). Không dấu phẩy thừa, không xuống dòng thô trong chuỗi.
+  - LaTeX trong chuỗi JSON phải thoát dấu gạch chéo (\`\\\\frac{1}{2}\`, \`\\\\sqrt{x}\`).
+  - Dùng nháy đơn \`'...'\` bên trong chuỗi JSON (không dùng \`"\` trần chưa thoát).
 
 <GRADING_JSON>
 {
-  "ocr": {
-    "status": "ok",
-    "warnings": [],
-    "needsTeacherImageCheck": false
-  },
-  "scores": {
-    "reading": 0.0,
-    "paragraph": 0.0,
-    "essay": 0.0,
-    "rawTotal": 0.0,
-    "total": 0.0
-  },
+  "ocr": { "status": "ok", "warnings": [], "needsTeacherImageCheck": false },
+  "scores": { "reading": 0.0, "paragraph": 0.0, "essay": 0.0, "rawTotal": 0.0, "total": 0.0 },
   "questions": [
     {
       "questionId": "reading_1",
       "label": "Phần I · Trắc nghiệm (Câu 1–4)",
       "maxScore": 1.0,
       "score": 0.0,
-      "criteria": [
-        { "name": "Câu 1", "maxScore": 0.25, "score": 0.0, "evidence": "HS: ... | ĐA: ...", "comment": "" }
-      ],
+      "criteria": [{ "name": "Câu 1", "maxScore": 0.25, "score": 0.0, "evidence": "HS: ... | ĐA: ...", "comment": "" }],
       "strengths": "",
       "improvements": "",
       "suggestion": ""
     },
-    {
-      "questionId": "reading_2",
-      "label": "Phần I · Trắc nghiệm (Câu 5–8)",
-      "maxScore": 1.0,
-      "score": 0.0,
-      "criteria": [],
-      "strengths": "",
-      "improvements": "",
-      "suggestion": ""
-    },
-    {
-      "questionId": "reading_3",
-      "label": "Phần I · Trắc nghiệm (Câu 9–12)",
-      "maxScore": 1.0,
-      "score": 0.0,
-      "criteria": [],
-      "strengths": "",
-      "improvements": "",
-      "suggestion": ""
-    },
-    {
-      "questionId": "reading_4",
-      "label": "Phần I · Trắc nghiệm (Câu 13–16)",
-      "maxScore": 1.0,
-      "score": 0.0,
-      "criteria": [],
-      "strengths": "",
-      "improvements": "",
-      "suggestion": ""
-    },
+    { "questionId": "reading_2", "label": "Phần I · Trắc nghiệm (Câu 5–8)", "maxScore": 1.0, "score": 0.0, "criteria": [], "strengths": "", "improvements": "", "suggestion": "" },
+    { "questionId": "reading_3", "label": "Phần I · Trắc nghiệm (Câu 9–12)", "maxScore": 1.0, "score": 0.0, "criteria": [], "strengths": "", "improvements": "", "suggestion": "" },
+    { "questionId": "reading_4", "label": "Phần I · Trắc nghiệm (Câu 13–16)", "maxScore": 1.0, "score": 0.0, "criteria": [], "strengths": "", "improvements": "", "suggestion": "" },
     {
       "questionId": "writing_paragraph",
       "label": "Phần II · Tự luận (Các câu đầu: VD Câu 17–18)",
       "maxScore": 0.0,
       "score": 0.0,
-      "criteria": [
-        { "name": "Câu 17", "maxScore": 0.0, "score": 0.0, "evidence": "", "comment": "" },
-        { "name": "Câu 18", "maxScore": 0.0, "score": 0.0, "evidence": "", "comment": "" }
-      ],
+      "criteria": [{ "name": "Câu 17", "maxScore": 0.0, "score": 0.0, "evidence": "", "comment": "" }],
       "strengths": "",
       "improvements": "",
       "suggestion": ""
@@ -148,22 +97,13 @@ NGUYÊN TẮC CỐT LÕI (BÁM SÁT CẤU TRÚC 16 CÂU TRẮC NGHIỆM + 4 Đ�
       "label": "Phần II · Tự luận (Các câu sau: VD Câu 19–21)",
       "maxScore": 0.0,
       "score": 0.0,
-      "criteria": [
-        { "name": "Câu 19", "maxScore": 0.0, "score": 0.0, "evidence": "", "comment": "" },
-        { "name": "Câu 20", "maxScore": 0.0, "score": 0.0, "evidence": "", "comment": "" },
-        { "name": "Câu 21", "maxScore": 0.0, "score": 0.0, "evidence": "", "comment": "" }
-      ],
+      "criteria": [{ "name": "Câu 19", "maxScore": 0.0, "score": 0.0, "evidence": "", "comment": "" }],
       "strengths": "",
       "improvements": "",
       "suggestion": ""
     }
   ],
-  "summary": {
-    "strengths": "",
-    "mistakes": "",
-    "studySuggestions": "",
-    "encouragement": ""
-  }
+  "summary": { "strengths": "", "mistakes": "", "studySuggestions": "", "encouragement": "" }
 }
 </GRADING_JSON>`;
 
@@ -262,7 +202,7 @@ export function probeGeminiExtensionInfo(
       if (
         d &&
         typeof d === 'object' &&
-        (d.source === 'NGU_VAN_EXT' || d.source === 'TOAN_THCS_EXT') &&
+        d.source === 'TOAN_THCS_EXT' &&
         d.type === 'EXTENSION_READY'
       ) {
         done = true;
@@ -274,7 +214,7 @@ export function probeGeminiExtensionInfo(
       }
     };
     window.addEventListener('message', onMsg);
-    window.postMessage({ source: 'NGU_VAN_APP', type: 'PING_EXTENSION' }, '*');
+    window.postMessage({ source: 'TOAN_THCS_APP', type: 'PING_EXTENSION' }, '*');
     setTimeout(() => {
       if (!done) {
         window.removeEventListener('message', onMsg);
@@ -1203,14 +1143,23 @@ async function canvasToUint8Array(
   return new Uint8Array(await blob.arrayBuffer());
 }
 
-async function uint8ArrayToBase64DataUrl(bytes: Uint8Array, mimeType: string): Promise<string> {
-  const blob = new Blob([bytes.buffer as ArrayBuffer], { type: mimeType });
+export async function blobToDataUrl(blob: Blob): Promise<string> {
   return await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result || ''));
     reader.onerror = () => reject(new Error('Không thể đọc dữ liệu PDF trọn bộ.'));
     reader.readAsDataURL(blob);
   });
+}
+
+async function uint8ArrayToBase64DataUrl(bytes: Uint8Array, mimeType: string): Promise<string> {
+  return blobToDataUrl(new Blob([bytes.buffer as ArrayBuffer], { type: mimeType }));
+}
+
+function releaseCanvas(canvas: HTMLCanvasElement | null | undefined): void {
+  if (!canvas) return;
+  canvas.width = 0;
+  canvas.height = 0;
 }
 
 /**
@@ -1309,10 +1258,11 @@ export async function buildSubmissionPdfPackage(
     dCtx.font =
       '22px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
     dCtx.fillText(subtitle, 56, 158);
-    const dBytes = await canvasToUint8Array(dCanvas, 'image/jpeg', 0.92);
+    const dBytes = await canvasToUint8Array(dCanvas, 'image/jpeg', 0.75);
     const embedded = await pdfDoc.embedJpg(dBytes);
     const pdfW = 595.28;
     const pdfH = (dCanvas.height / dCanvas.width) * pdfW;
+    releaseCanvas(dCanvas);
     const dPage = pdfDoc.addPage([pdfW, pdfH]);
     dPage.drawImage(embedded, { x: 0, y: 0, width: pdfW, height: pdfH });
   };
@@ -1537,10 +1487,12 @@ export async function buildSubmissionPdfPackage(
       }
     }
 
-    const jpgBytes = await canvasToUint8Array(finalCanvas, 'image/jpeg', 0.92);
+    const jpgBytes = await canvasToUint8Array(finalCanvas, 'image/jpeg', 0.78);
     const embedded = await pdfDoc.embedJpg(jpgBytes);
     const pdfW = 595.28; // A4 width in pt
     const pdfH = (finalCanvas.height / finalCanvas.width) * pdfW;
+    if (finalCanvas !== srcCanvas) releaseCanvas(finalCanvas);
+    releaseCanvas(srcCanvas);
     const page = pdfDoc.addPage([pdfW, pdfH]);
     page.drawImage(embedded, { x: 0, y: 0, width: pdfW, height: pdfH });
   }
@@ -1608,12 +1560,14 @@ export async function buildSubmissionPdfPackage(
         headerH / 2
       );
       sCtx.drawImage(processed.canvas, 0, headerH);
+      releaseCanvas(processed.canvas);
 
-      const jpgBytes = await canvasToUint8Array(stamped, 'image/jpeg', 0.92);
+      const jpgBytes = await canvasToUint8Array(stamped, 'image/jpeg', 0.78);
       const embedded = await pdfDoc.embedJpg(jpgBytes);
       // Scale to comfortable readable PDF page width while preserving exact image pixel density inside embedded JPEG
       const pdfW = Math.min(842, Math.max(595.28, Math.round(stamped.width * 0.5)));
       const pdfH = (stamped.height / stamped.width) * pdfW;
+      releaseCanvas(stamped);
       const page = pdfDoc.addPage([pdfW, pdfH]);
       page.drawImage(embedded, { x: 0, y: 0, width: pdfW, height: pdfH });
     } finally {
@@ -1857,66 +1811,11 @@ export interface ParsedGeminiManualGrade {
   reviewReason: string | null;
 }
 
-const AI_ALERT_PATTERN =
-  /(nghi vấn\s*(?:sử dụng|dùng)?\s*ai|dấu hiệu\s*ai|sử dụng\s*ai|dùng\s*ai|chatbot\s*ai|mô hình ngôn ngữ|phát hiện[^.\n]{0,30}\bai\b)/i;
-const VIOLATION_ALERT_PATTERN =
-  /(cảnh báo vi phạm|chép bài giải|chép văn mẫu|bắt buộc viết tay|bài nộp đánh máy|không chấm[^\n]{0,25}0 điểm|ghi 0 điểm)/i;
-
-export function isIntegrityWarningText(text: string | null | undefined): boolean {
-  const s = (text || '').trim();
-  if (!s) return false;
-  return AI_ALERT_PATTERN.test(s) || VIOLATION_ALERT_PATTERN.test(s);
-}
-
-export interface IntegrityAlertSummary {
-  hasAlert: boolean;
-  hasAiAlert: boolean;
-  isHardViolation: boolean;
-  title: string;
-  shortLabel: string;
-  reasons: string[];
-}
-
-export function extractIntegrityAlert(input: {
-  ocrWarnings?: Array<string | null | undefined> | null;
-  mistakes?: string | null;
-  questionImprovements?: Array<string | null | undefined>;
-}): IntegrityAlertSummary {
-  const candidates: string[] = [];
-  for (const w of input.ocrWarnings || []) {
-    const clean = (w || '').trim();
-    if (clean && isIntegrityWarningText(clean)) candidates.push(clean);
-  }
-  const mistakes = (input.mistakes || '').trim();
-  if (mistakes && isIntegrityWarningText(mistakes)) {
-    candidates.push(mistakes);
-  }
-  for (const imp of input.questionImprovements || []) {
-    const clean = (imp || '').trim();
-    if (clean && isIntegrityWarningText(clean)) candidates.push(clean);
-  }
-
-  const reasons = Array.from(new Set(candidates));
-  const combined = reasons.join('\n');
-  const hasAiAlert = AI_ALERT_PATTERN.test(combined);
-  const isHardViolation = VIOLATION_ALERT_PATTERN.test(combined);
-  const hasAlert = reasons.length > 0;
-
-  let title = '';
-  let shortLabel = '';
-  if (hasAiAlert && isHardViolation) {
-    title = 'CẢNH BÁO ĐỎ: PHÁT HIỆN SỬ DỤNG AI / VI PHẠM QUY ĐỊNH LÀM BÀI';
-    shortLabel = 'Cảnh báo AI / Vi phạm';
-  } else if (hasAiAlert) {
-    title = 'CẢNH BÁO: NGHI VẤN SỬ DỤNG AI TRONG BÀI LÀM';
-    shortLabel = 'Nghi vấn sử dụng AI';
-  } else if (hasAlert) {
-    title = 'CẢNH BÁO VI PHẠM QUY ĐỊNH LÀM BÀI';
-    shortLabel = 'Cảnh báo vi phạm';
-  }
-
-  return { hasAlert, hasAiAlert, isHardViolation, title, shortLabel, reasons };
-}
+export {
+  extractIntegrityAlert,
+  isIntegrityWarningText,
+  type IntegrityAlertSummary,
+} from './integrityUtils.ts';
 
 export function parseGeminiManualResultJson(rawText: string): ParsedGeminiManualGrade {
   const trimmed = rawText.trim();

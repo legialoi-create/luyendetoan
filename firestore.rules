@@ -516,6 +516,32 @@ service cloud.firestore {
     // -------------------------------------------------------------------------
     // Collection: /submissions/{submissionId}
     // -------------------------------------------------------------------------
+    function isValidAdminSubmissionUpdate(data, submissionId) {
+      return isValidId(submissionId)
+        && data.id == submissionId
+        && data.status is string && data.status in [
+          'submitted', 'pending_media_sync', 'ai_graded_pending_review', 'confirmed_published',
+          'pending_ocr', 'ocr_processing', 'reconstructing', 'grading', 'generating_feedback',
+          'awaiting_confirmation', 'needs_teacher_review', 'confirmed', 'error'
+        ]
+        && (!('officialScores' in data) || isValidScoreSummary(data.officialScores))
+        && (!('aiScores' in data) || isValidScoreSummary(data.aiScores))
+        && (!('mcqScore' in data) || isOptNumber(data.mcqScore, 0, 10))
+        && (!('aiEssayScore' in data) || isOptNumber(data.aiEssayScore, 0, 10))
+        && (!('aiTotalScore' in data) || isOptNumber(data.aiTotalScore, 0, 10))
+        && (!('finalEssayScore' in data) || isOptNumber(data.finalEssayScore, 0, 10))
+        && (!('finalTotalScore' in data) || isOptNumber(data.finalTotalScore, 0, 10))
+        && (!('confirmedBy' in data) || isOptString(data.confirmedBy, 180))
+        && (!('confirmedAt' in data) || isOptString(data.confirmedAt, 64))
+        && (!('teacherConfirmedBy' in data) || isOptString(data.teacherConfirmedBy, 180))
+        && (!('teacherConfirmedAt' in data) || isOptString(data.teacherConfirmedAt, 64))
+        && (!('adjustmentReason' in data) || isOptString(data.adjustmentReason, 1500))
+        && (!('needsTeacherReview' in data) || data.needsTeacherReview is bool)
+        && (!('aiRetryPending' in data) || data.aiRetryPending is bool)
+        && (!('nextAiRetryAt' in data) || isOptString(data.nextAiRetryAt, 64))
+        && data.updatedAt == request.time;
+    }
+
     match /submissions/{submissionId} {
       allow get: if isValidId(submissionId);
       allow list: if isAdmin();
@@ -539,12 +565,11 @@ service cloud.firestore {
           )
         );
       allow update: if isValidId(submissionId)
-        && isValidSubmission(incoming(), submissionId)
         && incoming().id == existing().id
-        && incoming().createdAt == existing().createdAt
         && (
           (
             isAdmin()
+            && isValidAdminSubmissionUpdate(incoming(), submissionId)
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'status', 'progressStep', 'progressMessage',
               'mcqAnswers', 'mcqScore', 'mcqDetail',
@@ -559,7 +584,9 @@ service cloud.firestore {
               'packagedPdfUrl', 'pendingFirestoreSync', 'updatedAt'
             ])
           ) || (
-            existing().status == 'pending_media_sync'
+            isValidSubmission(incoming(), submissionId)
+            && incoming().createdAt == existing().createdAt
+            && existing().status == 'pending_media_sync'
             && ('clientSubmissionKey' in existing())
             && existing().clientSubmissionKey is string
             && existing().clientSubmissionKey.size() >= 8
@@ -597,10 +624,10 @@ service cloud.firestore {
       allow list: if isAdmin();
       allow create: if isValidId(lookupId)
         && isValidSubmissionLookup(incoming(), lookupId)
-        && exists(/databases/$(database)/documents/submissions/$(incoming().submissionId))
-        && get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.className == incoming().className
-        && get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.studentId == incoming().studentId
-        && get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.examId == incoming().examId;
+        && existsAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId))
+        && getAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.className == incoming().className
+        && getAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.studentId == incoming().studentId
+        && getAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.examId == incoming().examId;
       allow update: if isValidId(lookupId)
         && isValidSubmissionLookup(incoming(), lookupId)
         && incoming().id == existing().id
@@ -611,10 +638,10 @@ service cloud.firestore {
           isAdmin() ||
           (
             incoming().diff(existing()).affectedKeys().hasOnly(['submissionId', 'submittedAt', 'updatedAt'])
-            && exists(/databases/$(database)/documents/submissions/$(incoming().submissionId))
-            && get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.className == incoming().className
-            && get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.studentId == incoming().studentId
-            && get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.examId == incoming().examId
+            && existsAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId))
+            && getAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.className == incoming().className
+            && getAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.studentId == incoming().studentId
+            && getAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.examId == incoming().examId
           )
         );
       allow delete: if isAdmin() && isValidId(lookupId);

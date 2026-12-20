@@ -17,7 +17,7 @@ import type { SubmissionDetail } from '../../types.ts';
 import { isSubmissionConfirmedStatus, QUESTION_DEFINITIONS } from '../../types.ts';
 import { apiJson, downloadProtectedFile } from '../../lib/api.ts';
 import { formatVnDateTime, formatVnScore, type StudentReceiptRecord } from '../../lib/draftDb.ts';
-import { extractIntegrityAlert, isIntegrityWarningText } from '../../lib/geminiManualBridge.ts';
+import { extractIntegrityAlert, isIntegrityWarningText } from '../../lib/integrityUtils.ts';
 import { ProtectedImage } from '../common/ProtectedImage.tsx';
 import { MathText } from '../common/MathText.tsx';
 import { formatReadableExamTitle } from '../../lib/examFormatter.ts';

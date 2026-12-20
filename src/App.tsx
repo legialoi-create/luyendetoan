@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import type { PublicExam, StudentRecord } from './types.ts';
 import { auth, checkIsAuthorizedTeacher, signOutTeacher } from './lib/firebase.ts';
@@ -8,11 +8,32 @@ import {
   type StudentDraft,
   type StudentReceiptRecord,
 } from './lib/draftDb.ts';
-import { ExamWorkspace } from './components/student/ExamWorkspace.tsx';
 import { StudentHome } from './components/student/StudentHome.tsx';
-import { StudentResultView } from './components/student/StudentResultView.tsx';
-import { TeacherAuthGate } from './components/teacher/TeacherAuthGate.tsx';
-import { TeacherPortal } from './components/teacher/TeacherPortal.tsx';
+
+const ExamWorkspace = lazy(() =>
+  import('./components/student/ExamWorkspace.tsx').then((m) => ({ default: m.ExamWorkspace }))
+);
+const StudentResultView = lazy(() =>
+  import('./components/student/StudentResultView.tsx').then((m) => ({
+    default: m.StudentResultView,
+  }))
+);
+const TeacherAuthGate = lazy(() =>
+  import('./components/teacher/TeacherAuthGate.tsx').then((m) => ({
+    default: m.TeacherAuthGate,
+  }))
+);
+const TeacherPortal = lazy(() =>
+  import('./components/teacher/TeacherPortal.tsx').then((m) => ({ default: m.TeacherPortal }))
+);
+
+function RouteLoadingFallback() {
+  return (
+    <div className="min-h-[40vh] flex items-center justify-center px-4 text-sm text-slate-500">
+      Đang tải giao diện...
+    </div>
+  );
+}
 
 type AppRoute = 'home' | 'exam' | 'result' | 'teacher';
 
@@ -149,86 +170,88 @@ export default function App() {
       </header>
 
       <main className="flex-1">
-        {route === 'home' && (
-          <StudentHome
-            existingDraft={existingDraft}
-            receipts={receipts}
-            onStartExam={({ className, student, exam }) => {
-              setActiveExamSession({ className, student, exam, draft: null });
-              setRoute('exam');
-            }}
-            onResumeDraft={(draft, exam) => {
-              setActiveExamSession({
-                className: draft.className,
-                student: {
-                  id: draft.studentId,
+        <Suspense fallback={<RouteLoadingFallback />}>
+          {route === 'home' && (
+            <StudentHome
+              existingDraft={existingDraft}
+              receipts={receipts}
+              onStartExam={({ className, student, exam }) => {
+                setActiveExamSession({ className, student, exam, draft: null });
+                setRoute('exam');
+              }}
+              onResumeDraft={(draft, exam) => {
+                setActiveExamSession({
                   className: draft.className,
-                  orderIndex: 0,
-                  fullName: draft.studentName,
-                },
-                exam,
-                draft,
-              });
-              setRoute('exam');
-            }}
-            onDraftCleared={() => setExistingDraft(null)}
-            onOpenReceipt={(receipt) => {
-              setActiveReceipt(receipt);
-              setRoute('result');
-            }}
-            onGoToTeacher={() => setRoute('teacher')}
-          />
-        )}
+                  student: {
+                    id: draft.studentId,
+                    className: draft.className,
+                    orderIndex: 0,
+                    fullName: draft.studentName,
+                  },
+                  exam,
+                  draft,
+                });
+                setRoute('exam');
+              }}
+              onDraftCleared={() => setExistingDraft(null)}
+              onOpenReceipt={(receipt) => {
+                setActiveReceipt(receipt);
+                setRoute('result');
+              }}
+              onGoToTeacher={() => setRoute('teacher')}
+            />
+          )}
 
-        {route === 'exam' && activeExamSession && (
-          <ExamWorkspace
-            className={activeExamSession.className}
-            student={activeExamSession.student}
-            exam={activeExamSession.exam}
-            initialDraft={activeExamSession.draft}
-            onSubmitted={(receipt) => {
-              setActiveExamSession(null);
-              setActiveReceipt(receipt);
-              void refreshLocalStudentStore();
-              setRoute('result');
-            }}
-            onExit={() => {
-              void refreshLocalStudentStore();
-              setRoute('home');
-            }}
-          />
-        )}
+          {route === 'exam' && activeExamSession && (
+            <ExamWorkspace
+              className={activeExamSession.className}
+              student={activeExamSession.student}
+              exam={activeExamSession.exam}
+              initialDraft={activeExamSession.draft}
+              onSubmitted={(receipt) => {
+                setActiveExamSession(null);
+                setActiveReceipt(receipt);
+                void refreshLocalStudentStore();
+                setRoute('result');
+              }}
+              onExit={() => {
+                void refreshLocalStudentStore();
+                setRoute('home');
+              }}
+            />
+          )}
 
-        {route === 'result' && activeReceipt && (
-          <StudentResultView
-            receipt={activeReceipt}
-            onDoAnotherExam={() => {
-              setActiveReceipt(null);
-              void refreshLocalStudentStore();
-              setRoute('home');
-            }}
-          />
-        )}
+          {route === 'result' && activeReceipt && (
+            <StudentResultView
+              receipt={activeReceipt}
+              onDoAnotherExam={() => {
+                setActiveReceipt(null);
+                void refreshLocalStudentStore();
+                setRoute('home');
+              }}
+            />
+          )}
 
-        {route === 'teacher' && (
-          <>
-            {!authReady || checkingTeacherRole || !firebaseUser || !isTeacherAuthorized ? (
-              <TeacherAuthGate
-                authReady={authReady}
-                checkingRole={checkingTeacherRole}
-                currentUser={firebaseUser}
-                isAuthorized={isTeacherAuthorized}
-                onLogout={() => void handleTeacherLogout()}
-              />
-            ) : (
-              <TeacherPortal
-                token={firebaseUser.uid}
-                username={firebaseUser.email || firebaseUser.displayName || 'Giáo viên'}
-                onLogout={() => void handleTeacherLogout()}
-              />
-            )}
-          </>
-        )}
+          {route === 'teacher' && (
+            <>
+              {!authReady || checkingTeacherRole || !firebaseUser || !isTeacherAuthorized ? (
+                <TeacherAuthGate
+                  authReady={authReady}
+                  checkingRole={checkingTeacherRole}
+                  currentUser={firebaseUser}
+                  isAuthorized={isTeacherAuthorized}
+                  onLogout={() => void handleTeacherLogout()}
+                />
+              ) : (
+                <TeacherPortal
+                  token={firebaseUser.uid}
+                  username={firebaseUser.email || firebaseUser.displayName || 'Giáo viên'}
+                  onLogout={() => void handleTeacherLogout()}
+                />
+              )}
+            </>
+          )}
+        </Suspense>
       </main>
 
       <footer className="bg-white border-t border-slate-200 px-4 sm:px-6 py-4 text-center text-xs text-slate-500">

@@ -343,7 +343,7 @@ export async function buildVisualPdfFromDocx(
     // Build output PDF from JPEG pages
     const pdfDoc = await PDFDocument.create();
     pdfDoc.setTitle(`Ban anh PDF - ${filename}`);
-    const jpgQuality = pageCanvases.length > 14 ? 0.76 : 0.85;
+    const jpgQuality = pageCanvases.length > 12 ? 0.68 : 0.75;
 
     for (let i = 0; i < pageCanvases.length; i++) {
       const src = pageCanvases[i];
@@ -432,7 +432,7 @@ export async function buildVisualPdfFromPdf(
     outPdf.setTitle(`Ban anh PDF - ${filename}`);
 
     let extractedTextLength = 0;
-    const jpgQuality = renderCount > 12 ? 0.76 : 0.85;
+    const jpgQuality = renderCount > 10 ? 0.68 : 0.75;
 
     for (let pageNum = 1; pageNum <= renderCount; pageNum++) {
       const page = await srcPdf.getPage(pageNum);

@@ -13,7 +13,6 @@ import {
   writeBatch,
   type Timestamp,
 } from 'firebase/firestore';
-import JSZip from 'jszip';
 import type {
   AiFeedbackPayload,
   AnalyticsSummary,
@@ -49,11 +48,7 @@ import {
   QUESTION_DEFINITIONS,
 } from '../types.ts';
 import { auth, db, handleFirestoreError, OperationType } from './firebase.ts';
-import { parseExamsFromDocxClient } from './docxClientParser.ts';
-import {
-  prepareExamVisualDocument,
-  type ExamDocumentVisualBuildResult,
-} from './examDocumentVisualBuilder.ts';
+import type { ExamDocumentVisualBuildResult } from './examDocumentVisualBuilder.ts';
 import {
   blobToBase64Strict,
   compressImageForBatchUpload,
@@ -65,7 +60,7 @@ import {
   saveExamVisualPdf,
   saveOutboxUpload,
 } from './draftDb.ts';
-import { extractIntegrityAlert } from './geminiManualBridge.ts';
+import { extractIntegrityAlert } from './integrityUtils.ts';
 import { inferGradeLevelFromClassName, normalizeClassCode } from './classUtils.ts';
 import { evaluateMcqSubmission, parseMcqTypedAnswers } from './mcqSubmissionParser.ts';
 import {
@@ -2737,6 +2732,7 @@ export async function importExamsDocxFirestore(formData: FormData): Promise<{
   let visualDoc: ExamDocumentVisualBuildResult | null = null;
   if (uploadedFile instanceof File && (isDocxFile || isPdfFile)) {
     try {
+      const { prepareExamVisualDocument } = await import('./examDocumentVisualBuilder.ts');
       visualDoc = await prepareExamVisualDocument(uploadedFile);
       if (visualDoc.visualPdfBlob && visualDoc.visualPdfBlob.size <= 19 * 1024 * 1024) {
         formData.append('visualPdf', visualDoc.visualPdfBlob, visualDoc.visualPdfFileName);
@@ -2765,6 +2761,7 @@ export async function importExamsDocxFirestore(formData: FormData): Promise<{
 
     if (canFallbackToBrowserDocx) {
       if (isDocxFile && uploadedFile instanceof Blob) {
+        const { parseExamsFromDocxClient } = await import('./docxClientParser.ts');
         parsed = await parseExamsFromDocxClient(uploadedFile, uploadedFilename, gradeLevel);
       } else if (isPdfFile) {
         throw new Error(
@@ -3000,6 +2997,7 @@ export async function attachExamVisualPdfFirestore(params: {
   let convertedFromWord = false;
 
   if (isDocx) {
+    const { prepareExamVisualDocument } = await import('./examDocumentVisualBuilder.ts');
     const converted = await prepareExamVisualDocument(file);
     pdfBlob = converted.attachmentPdfBlob || converted.visualPdfBlob;
     pageCount = converted.attachmentPageCount || converted.pageCount || 1;
@@ -3657,8 +3655,14 @@ export async function confirmSubmissionAdminFirestore(
         }
       : current.ocrResult;
 
-  const finalEssayScore = Math.round(((officialScores.paragraph ?? 0) + (officialScores.essay ?? 0)) * 100) / 100;
-  const finalTotalScore = officialScores.total ?? 0;
+  const clampScore010 = (v: unknown): number | null => {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.min(10, Math.max(0, Math.round(n * 100) / 100)) : null;
+  };
+  const finalEssayScore =
+    clampScore010((officialScores.paragraph ?? 0) + (officialScores.essay ?? 0)) ?? 0;
+  const finalTotalScore = clampScore010(officialScores.total) ?? 0;
 
   const driveMirrorConfirmed: Record<string, unknown> = {
     ...current,
@@ -3683,12 +3687,12 @@ export async function confirmSubmissionAdminFirestore(
 
   let firestoreConfirmed = false;
   try {
-    const batch = writeBatch(db);
     if (existsInFirestore) {
-      batch.update(subRef, {
+      await updateDoc(subRef, {
         status: 'confirmed_published',
         teacherAdjustedResult,
         ...(incomingOcrWarnings !== null ? { ocrResult: nextOcrResult } : {}),
+        aiScores: sanitizeScoreSummary(current.aiScores),
         officialScores,
         finalEssayScore,
         finalTotalScore,
@@ -3703,55 +3707,90 @@ export async function confirmSubmissionAdminFirestore(
         updatedAt: serverTimestamp(),
       });
     } else {
-      batch.set(subRef, buildFirestoreSubmissionCreatePayload(driveMirrorConfirmed, nowIso));
+      await setDoc(subRef, buildFirestoreSubmissionCreatePayload(driveMirrorConfirmed, nowIso));
     }
-
-    if (noteSnap?.exists()) {
-      batch.update(noteRef, {
-        teacherPrivateNote: privateNote,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      batch.set(noteRef, {
-        teacherPrivateNote: privateNote,
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    batch.set(doc(db, 'gradeHistory', histId), {
-      numericId: Date.now(),
-      submissionId,
-      action: prevOfficial === null ? 'confirmed' : 'adjusted',
-      aiTotal: current.aiScores?.total ?? current.aiTotalScore ?? null,
-      previousOfficialTotal: prevOfficial,
-      newOfficialTotal: officialScores.total,
-      actor,
-      reason,
-      createdAt: serverTimestamp(),
-    });
-
-    const lookupId = buildSubmissionLookupId(
-      current.className,
-      Number(current.studentId) || 1,
-      current.examId
-    );
-    batch.set(doc(db, 'submissionLookup', lookupId), {
-      id: lookupId,
-      submissionId,
-      className: normalizeClassCode(current.className),
-      studentId: Math.max(1, Math.round(Number(current.studentId) || 1)),
-      examId: current.examId,
-      submittedAt: current.submittedAt || nowIso,
-      updatedAt: serverTimestamp(),
-    });
-
-    await batch.commit();
     firestoreConfirmed = true;
   } catch (err) {
     if (!isQuotaOrNetworkFirestoreError(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `submissions/${submissionId}`);
+      handleFirestoreError(
+        err,
+        existsInFirestore ? OperationType.UPDATE : OperationType.CREATE,
+        `submissions/${submissionId}`
+      );
     }
     console.warn('Firestore quota reached while confirming grade; saving to Drive mirror:', submissionId);
+  }
+
+  if (firestoreConfirmed) {
+    try {
+      if (noteSnap?.exists()) {
+        await updateDoc(noteRef, {
+          teacherPrivateNote: privateNote,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(noteRef, {
+          teacherPrivateNote: privateNote,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch (err) {
+      if (!isQuotaOrNetworkFirestoreError(err)) {
+        handleFirestoreError(
+          err,
+          noteSnap?.exists() ? OperationType.UPDATE : OperationType.CREATE,
+          `submissions/${submissionId}/private/teacher`
+        );
+      }
+    }
+
+    try {
+      await setDoc(doc(db, 'gradeHistory', histId), {
+        numericId: Date.now(),
+        submissionId,
+        action: prevOfficial === null ? 'confirmed' : 'adjusted',
+        aiTotal: clampScore010(current.aiScores?.total ?? current.aiTotalScore ?? null),
+        previousOfficialTotal: clampScore010(prevOfficial),
+        newOfficialTotal: clampScore010(officialScores.total),
+        actor,
+        reason,
+        createdAt: serverTimestamp(),
+      });
+    } catch (err) {
+      if (!isQuotaOrNetworkFirestoreError(err)) {
+        handleFirestoreError(err, OperationType.CREATE, `gradeHistory/${histId}`);
+      }
+    }
+
+    const cleanLookupClass = normalizeClassCode(current.className) || '7A5';
+    const cleanLookupStudentId = Math.max(
+      1,
+      Math.min(999999999999, Math.round(Number(current.studentId) || 1))
+    );
+    const cleanLookupExamId =
+      String(current.examId || 'de-01')
+        .replace(/[^a-zA-Z0-9_-]/g, '')
+        .slice(0, 64) || 'de-01';
+    const lookupId = buildSubmissionLookupId(
+      cleanLookupClass,
+      cleanLookupStudentId,
+      cleanLookupExamId
+    );
+    try {
+      await setDoc(doc(db, 'submissionLookup', lookupId), {
+        id: lookupId,
+        submissionId,
+        className: cleanLookupClass,
+        studentId: cleanLookupStudentId,
+        examId: cleanLookupExamId,
+        submittedAt: clampStr(current.submittedAt || nowIso, 64),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      if (!isQuotaOrNetworkFirestoreError(err)) {
+        handleFirestoreError(err, OperationType.WRITE, `submissionLookup/${lookupId}`);
+      }
+    }
   }
 
   // Mirror confirmed grade to Google Drive + Sheet 03_SoDiem_DuPhong
@@ -3953,10 +3992,14 @@ export async function batchConfirmHighConfidenceSubmissionsFirestore(
     const batch = writeBatch(db);
     chunk.forEach((item, idx) => {
       const scores = sanitizeScoreSummary(item.teacherAdjustedResult?.scores || item.aiScores);
-      const finalEssayScore =
+      const rawEssay =
         item.aiEssayScore ??
         Math.round(((scores.paragraph ?? 0) + (scores.essay ?? 0)) * 100) / 100;
-      const finalTotalScore = scores.total ?? item.aiTotalScore ?? 0;
+      const finalEssayScore = Math.min(10, Math.max(0, Math.round((Number(rawEssay) || 0) * 100) / 100));
+      const finalTotalScore = Math.min(
+        10,
+        Math.max(0, Math.round((Number(scores.total ?? item.aiTotalScore ?? 0) || 0) * 100) / 100)
+      );
       const subRef = doc(db, 'submissions', item.id);
       const existsInFirestore = Boolean(existenceChecks[idx]);
       if (existsInFirestore) {
@@ -3995,18 +4038,27 @@ export async function batchConfirmHighConfidenceSubmissionsFirestore(
         );
       }
 
+      const cleanBatchClass = normalizeClassCode(item.className) || '7A5';
+      const cleanBatchStudentId = Math.max(
+        1,
+        Math.min(999999999999, Math.round(Number(item.studentId) || 1))
+      );
+      const cleanBatchExamId =
+        String(item.examId || 'de-01')
+          .replace(/[^a-zA-Z0-9_-]/g, '')
+          .slice(0, 64) || 'de-01';
       const lookupId = buildSubmissionLookupId(
-        item.className,
-        Number(item.studentId) || 1,
-        item.examId
+        cleanBatchClass,
+        cleanBatchStudentId,
+        cleanBatchExamId
       );
       batch.set(doc(db, 'submissionLookup', lookupId), {
         id: lookupId,
         submissionId: item.id,
-        className: normalizeClassCode(item.className),
-        studentId: Math.max(1, Math.round(Number(item.studentId) || 1)),
-        examId: item.examId,
-        submittedAt: item.submittedAt || nowIso,
+        className: cleanBatchClass,
+        studentId: cleanBatchStudentId,
+        examId: cleanBatchExamId,
+        submittedAt: clampStr(item.submittedAt || nowIso, 64),
         updatedAt: serverTimestamp(),
       });
 
@@ -5355,12 +5407,20 @@ function buildFirestoreSubmissionCreatePayload(
       }))
     : [];
 
+  const toOptScore = (v: unknown): number | null => {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.min(10, Math.max(0, Math.round(n * 100) / 100)) : null;
+  };
+  const allowedProviders = new Set(['gdrive', 'firestore', 'outbox', 'offline_zip']);
+  const rawProvider = typeof raw.storageProvider === 'string' ? raw.storageProvider : '';
+
   return {
     id: safeId,
     ...(raw.clientSubmissionKey ? { clientSubmissionKey: clampStr(raw.clientSubmissionKey, 128) } : {}),
     studentDocId: clampStr(String(raw.studentDocId || `${cleanClass}_${safeStudentId}`).replace(/[^a-zA-Z0-9_-]/g, '_'), 64),
     studentId: safeStudentId,
-    ...(raw.orderIndex !== undefined ? { orderIndex: Math.max(0, Math.min(500, Number(raw.orderIndex) || 0)) } : {}),
+    ...(raw.orderIndex !== undefined ? { orderIndex: Math.max(0, Math.min(500, Math.round(Number(raw.orderIndex) || 0))) } : {}),
     gradeLevel: safeGrade,
     className: cleanClass,
     studentName: clampStr(raw.studentName || `Học sinh ${safeStudentId}`, 170),
@@ -5373,13 +5433,13 @@ function buildFirestoreSubmissionCreatePayload(
     durationUsedSec: Math.max(0, Math.min(86400, Math.round(Number(raw.durationUsedSec) || 0))),
     typedAnswers: sanitizeTypedAnswers(raw.typedAnswers),
     ...(raw.mcqAnswers && typeof raw.mcqAnswers === 'object' ? { mcqAnswers: raw.mcqAnswers } : {}),
-    ...(raw.mcqScore !== undefined ? { mcqScore: raw.mcqScore } : {}),
+    ...(raw.mcqScore !== undefined ? { mcqScore: toOptScore(raw.mcqScore) } : {}),
     ...(raw.mcqDetail && typeof raw.mcqDetail === 'object' ? { mcqDetail: raw.mcqDetail } : {}),
-    ...(raw.aiEssayScore !== undefined ? { aiEssayScore: raw.aiEssayScore } : {}),
-    ...(raw.aiTotalScore !== undefined ? { aiTotalScore: raw.aiTotalScore } : {}),
-    ...(raw.finalEssayScore !== undefined ? { finalEssayScore: raw.finalEssayScore } : {}),
-    ...(raw.finalTotalScore !== undefined ? { finalTotalScore: raw.finalTotalScore } : {}),
-    ...(raw.storageProvider ? { storageProvider: raw.storageProvider } : {}),
+    ...(raw.aiEssayScore !== undefined ? { aiEssayScore: toOptScore(raw.aiEssayScore) } : {}),
+    ...(raw.aiTotalScore !== undefined ? { aiTotalScore: toOptScore(raw.aiTotalScore) } : {}),
+    ...(raw.finalEssayScore !== undefined ? { finalEssayScore: toOptScore(raw.finalEssayScore) } : {}),
+    ...(raw.finalTotalScore !== undefined ? { finalTotalScore: toOptScore(raw.finalTotalScore) } : {}),
+    ...(allowedProviders.has(rawProvider) ? { storageProvider: rawProvider } : {}),
     ...(raw.driveFolderId ? { driveFolderId: clampStr(raw.driveFolderId, 160) } : {}),
     ...(Array.isArray(raw.driveFiles) ? { driveFiles: raw.driveFiles.slice(0, 20) } : {}),
     images: safeImages,
@@ -5551,6 +5611,7 @@ export async function buildOfflineEmergencyZipBlob(params: {
     pageOrder: number;
   }>;
 }): Promise<{ blob: Blob; fileName: string; checksum: string }> {
+  const { default: JSZip } = await import('jszip');
   const zip = new JSZip();
   const submittedAt = new Date().toISOString();
   const cleanKeyHex = params.clientSubmissionKey.replace(/[^a-zA-Z0-9]/g, '');
@@ -5626,6 +5687,7 @@ export async function importOfflineEmergencyZipFirestore(zipFile: File): Promise
   examTitle: string;
   uploadedFilesCount: number;
 }> {
+  const { default: JSZip } = await import('jszip');
   const zip = await JSZip.loadAsync(zipFile);
   const metaEntry = zip.file('meta.json');
   if (!metaEntry) {

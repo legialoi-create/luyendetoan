@@ -34,6 +34,7 @@ import {
 } from '../../lib/draftDb.ts';
 import { attachExamVisualPdfFirestore } from '../../lib/firestoreStore.ts';
 import {
+  blobToDataUrl,
   buildSubmissionPdfPackage,
   downloadBlobFile,
   downloadChromeExtensionZip,
@@ -199,11 +200,7 @@ export function TeacherSubmissionReviewModal({
     const onExtMessage = (event: MessageEvent) => {
       if (event.source !== window) return;
       const d = event.data;
-      if (
-        !d ||
-        typeof d !== 'object' ||
-        (d.source !== 'NGU_VAN_EXT' && d.source !== 'TOAN_THCS_EXT')
-      ) {
+      if (!d || typeof d !== 'object' || d.source !== 'TOAN_THCS_EXT') {
         return;
       }
 
@@ -256,7 +253,7 @@ export function TeacherSubmissionReviewModal({
         return;
       }
 
-      if (d.type === 'GEMINI_SKILL_ERROR' || d.type === 'MATH_GRADING_ERROR') {
+      if (d.type === 'MATH_GRADING_ERROR') {
         if (d.submissionId === submissionId || (activeJobId && d.jobId === activeJobId)) {
           setSkillAutoPending(false);
           setBridgeFeedback({
@@ -267,7 +264,7 @@ export function TeacherSubmissionReviewModal({
         return;
       }
 
-      if (d.type === 'GEMINI_SKILL_RESULT' || d.type === 'MATH_GRADING_RESULT') {
+      if (d.type === 'MATH_GRADING_RESULT') {
         if (d.submissionId !== submissionId && (!activeJobId || d.jobId !== activeJobId)) {
           return;
         }
@@ -620,16 +617,7 @@ export function TeacherSubmissionReviewModal({
     }
   }
 
-  async function blobToDataUrl(blob: Blob): Promise<string> {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result || ''));
-      reader.onerror = () => reject(new Error('Không thể đọc dữ liệu PDF đã lưu.'));
-      reader.readAsDataURL(blob);
-    });
-  }
-
-  const PDF_PACKAGE_VERSION = 4;
+  const PDF_PACKAGE_VERSION = 5;
 
   async function handleAttachExamPdf(file: File) {
     if (!detail) return;
@@ -768,8 +756,8 @@ export function TeacherSubmissionReviewModal({
 
       window.postMessage(
         {
-          source: 'NGU_VAN_APP',
-          type: 'START_GEMINI_SKILL_GRADE',
+          source: 'TOAN_THCS_APP',
+          type: 'START_MATH_GRADING',
           jobId,
           submissionId,
           studentName: detail.studentName,
@@ -781,12 +769,9 @@ export function TeacherSubmissionReviewModal({
             : null,
           geminiUrl: gemUrl,
           skillCommand,
-          gradingPdfBase64: pdfPkg.dataUrl,
           attachmentDataUrl: pdfPkg.dataUrl,
           attachmentFileName: pdfPkg.fileName,
           attachmentMimeType: 'application/pdf',
-          imageDataUrl: pdfPkg.dataUrl,
-          imageFileName: pdfPkg.fileName,
         },
         '*'
       );

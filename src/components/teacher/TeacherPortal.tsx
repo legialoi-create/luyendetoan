@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BarChart3,
@@ -73,10 +73,19 @@ import {
   saveGeminiGemUrl,
   saveGeminiSkillCommand,
 } from '../../lib/geminiManualBridge.ts';
-import { TeacherDataImportTab } from './TeacherDataImportTab.tsx';
-import { TeacherGradebookTab } from './TeacherGradebookTab.tsx';
-import { TeacherSubmissionReviewModal } from './TeacherSubmissionReviewModal.tsx';
 import { normalizeClassCode } from '../../lib/classUtils.ts';
+
+const TeacherDataImportTab = lazy(() =>
+  import('./TeacherDataImportTab.tsx').then((m) => ({ default: m.TeacherDataImportTab }))
+);
+const TeacherGradebookTab = lazy(() =>
+  import('./TeacherGradebookTab.tsx').then((m) => ({ default: m.TeacherGradebookTab }))
+);
+const TeacherSubmissionReviewModal = lazy(() =>
+  import('./TeacherSubmissionReviewModal.tsx').then((m) => ({
+    default: m.TeacherSubmissionReviewModal,
+  }))
+);
 
 interface UngradedSubmissionRow {
   id: string;
@@ -1296,18 +1305,24 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
 
       {/* TAB 2: GRADEBOOKS (Sections P2-P7) */}
       {activeTab === 'gradebook' && (
-        <TeacherGradebookTab
-          token={token}
-          classes={classes}
-          exams={exams}
-          preferredClass={preferredGradebookClass}
-          onOpenSubmission={(id) => setReviewingSubmissionId(id)}
-          onAddClass={openAddClassModal}
-          onDeleteClass={(cls) => {
-            setDeleteClassErr(null);
-            setClassToDelete(cls);
-          }}
-        />
+        <Suspense
+          fallback={
+            <div className="p-8 text-center text-sm text-slate-500">Đang tải sổ điểm...</div>
+          }
+        >
+          <TeacherGradebookTab
+            token={token}
+            classes={classes}
+            exams={exams}
+            preferredClass={preferredGradebookClass}
+            onOpenSubmission={(id) => setReviewingSubmissionId(id)}
+            onAddClass={openAddClassModal}
+            onDeleteClass={(cls) => {
+              setDeleteClassErr(null);
+              setClassToDelete(cls);
+            }}
+          />
+        </Suspense>
       )}
 
       {/* TAB 3: FILTERED SUBMISSIONS LIST (Section L2) */}
@@ -1718,16 +1733,22 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
 
       {/* TAB 5: DATA IMPORT, EXAMS & DYNAMIC CLASSES */}
       {activeTab === 'data' && (
-        <TeacherDataImportTab
-          token={token}
-          report={dashboard?.integrity || null}
-          exams={exams}
-          onRefreshAll={refreshCore}
-          onRequestDeleteClass={(cls) => {
-            setDeleteClassErr(null);
-            setClassToDelete(cls);
-          }}
-        />
+        <Suspense
+          fallback={
+            <div className="p-8 text-center text-sm text-slate-500">Đang tải công cụ nhập đề...</div>
+          }
+        >
+          <TeacherDataImportTab
+            token={token}
+            report={dashboard?.integrity || null}
+            exams={exams}
+            onRefreshAll={refreshCore}
+            onRequestDeleteClass={(cls) => {
+              setDeleteClassErr(null);
+              setClassToDelete(cls);
+            }}
+          />
+        </Suspense>
       )}
 
       {/* TAB 6: ACCOUNT & FIRESTORE STORAGE */}
@@ -2750,16 +2771,24 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
 
       {/* Submission Review Modal */}
       {reviewingSubmissionId && (
-        <TeacherSubmissionReviewModal
-          submissionId={reviewingSubmissionId}
-          token={token}
-          onClose={() => setReviewingSubmissionId(null)}
-          onUpdated={() => {
-            void refreshCore();
-            void loadExamImageStats();
-            if (activeTab === 'submissions') void loadSubmissions();
-          }}
-        />
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center text-sm font-medium text-white">
+              Đang mở bài làm...
+            </div>
+          }
+        >
+          <TeacherSubmissionReviewModal
+            submissionId={reviewingSubmissionId}
+            token={token}
+            onClose={() => setReviewingSubmissionId(null)}
+            onUpdated={() => {
+              void refreshCore();
+              void loadExamImageStats();
+              if (activeTab === 'submissions') void loadSubmissions();
+            }}
+          />
+        </Suspense>
       )}
     </div>
   );

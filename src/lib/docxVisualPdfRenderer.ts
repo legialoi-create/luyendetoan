@@ -1360,7 +1360,7 @@ export async function renderDocxToStructuredPdf(
     const totalPages = pageCanvases.length;
     const pdfDoc = await PDFDocument.create();
     pdfDoc.setTitle(`De & Dap an goc - ${filename}`);
-    const jpgQuality = totalPages > 14 ? 0.78 : 0.86;
+    const jpgQuality = totalPages > 12 ? 0.70 : 0.76;
 
     for (let i = 0; i < totalPages; i++) {
       const canvas = pageCanvases[i];
@@ -1377,6 +1377,8 @@ export async function renderDocxToStructuredPdf(
       const embedded = await pdfDoc.embedJpg(jpgBytes);
       const pdfW = 595.28;
       const pdfH = (canvas.height / canvas.width) * pdfW;
+      canvas.width = 0;
+      canvas.height = 0;
       const page = pdfDoc.addPage([pdfW, pdfH]);
       page.drawImage(embedded, { x: 0, y: 0, width: pdfW, height: pdfH });
     }
