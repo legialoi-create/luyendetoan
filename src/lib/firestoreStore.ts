@@ -3907,6 +3907,7 @@ export async function confirmSubmissionAdminFirestore(
   };
 
   let firestoreConfirmed = false;
+  let createPayload: Record<string, unknown> | null = null;
   try {
     if (existsInFirestore) {
       await updateDoc(subRef, {
@@ -3928,13 +3929,39 @@ export async function confirmSubmissionAdminFirestore(
         updatedAt: serverTimestamp(),
       });
     } else {
-      await setDoc(subRef, buildFirestoreSubmissionCreatePayload(driveMirrorConfirmed, nowIso));
+      createPayload = buildFirestoreSubmissionCreatePayload(driveMirrorConfirmed, nowIso);
+      await setDoc(subRef, createPayload);
     }
     firestoreConfirmed = true;
   } catch (err) {
     if (!isQuotaOrNetworkFirestoreError(err)) {
+      let errForHandler: unknown = err;
+      if (!existsInFirestore && createPayload) {
+        const issues = diagnoseSubmissionCreatePayload(createPayload, submissionId);
+        const diag = {
+          submissionId,
+          issues,
+          keys: Object.keys(createPayload).sort(),
+          idMatches: createPayload.id === submissionId,
+          studentIdType: typeof createPayload.studentId,
+          studentIdVal: createPayload.studentId,
+          gradeLevel: createPayload.gradeLevel,
+          className: createPayload.className,
+          examId: createPayload.examId,
+          status: createPayload.status,
+          progressStep: createPayload.progressStep,
+          durationUsedSec: createPayload.durationUsedSec,
+          storageProvider: createPayload.storageProvider,
+          imagesCount: Array.isArray(createPayload.images) ? createPayload.images.length : -1,
+          driveFilesCount: Array.isArray(createPayload.driveFiles) ? createPayload.driveFiles.length : -1,
+        };
+        console.error('Submission CREATE rule audit:', JSON.stringify(diag));
+        if (issues.length > 0 && err instanceof Error) {
+          errForHandler = new Error(`${err.message} [rule-mismatch: ${issues.join(', ')}]`);
+        }
+      }
       handleFirestoreError(
-        err,
+        errForHandler,
         existsInFirestore ? OperationType.UPDATE : OperationType.CREATE,
         `submissions/${submissionId}`
       );
@@ -5719,6 +5746,94 @@ function buildFirestoreSubmissionCreatePayload(
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
+}
+
+function diagnoseSubmissionCreatePayload(
+  data: Record<string, unknown>,
+  submissionId: string
+): string[] {
+  const issues: string[] = [];
+  const required = [
+    'id', 'studentDocId', 'studentId', 'gradeLevel', 'className', 'studentName',
+    'examId', 'examTitle', 'status', 'progressStep', 'progressMessage',
+    'submittedAt', 'durationUsedSec', 'typedAnswers', 'images',
+    'aiScores', 'officialScores', 'createdAt', 'updatedAt',
+  ];
+  const allowed = new Set([
+    ...required,
+    'clientSubmissionKey', 'orderIndex', 'mcqAnswers', 'mcqScore', 'mcqDetail',
+    'aiEssayScore', 'aiTotalScore', 'finalEssayScore', 'finalTotalScore',
+    'storageProvider', 'driveFolderId', 'driveFiles',
+    'ocrResult', 'aiResult', 'aiFeedback', 'teacherAdjustedResult',
+    'confirmedBy', 'confirmedAt', 'teacherConfirmedBy', 'teacherConfirmedAt',
+    'needsTeacherReview', 'reviewReason', 'adjustmentReason', 'errorMessage',
+    'aiRetryPending', 'aiRetryCount', 'nextAiRetryAt', 'lastAiRetryAt', 'pendingImageCount',
+    'packagedPdfUrl', 'pendingFirestoreSync',
+  ]);
+  for (const k of required) if (!(k in data)) issues.push(`missing:${k}`);
+  for (const k of Object.keys(data)) if (!allowed.has(k)) issues.push(`extra:${k}`);
+  const idRe = /^[a-zA-Z0-9_-]+$/;
+  if (typeof data.id !== 'string' || data.id !== submissionId || data.id.length < 20 || data.id.length > 64 || !idRe.test(data.id)) {
+    issues.push(`id:${String(data.id)}`);
+  }
+  if (typeof data.studentDocId !== 'string' || !data.studentDocId || data.studentDocId.length > 64 || !idRe.test(data.studentDocId)) {
+    issues.push(`studentDocId:${String(data.studentDocId)}`);
+  }
+  if (!Number.isInteger(data.studentId) || (data.studentId as number) < 1 || (data.studentId as number) > 999999999999) {
+    issues.push(`studentId:${String(data.studentId)}`);
+  }
+  if (!Number.isInteger(data.gradeLevel) || ![6, 7, 8, 9].includes(data.gradeLevel as number)) {
+    issues.push(`gradeLevel:${String(data.gradeLevel)}`);
+  }
+  if (typeof data.className !== 'string' || data.className.length < 2 || data.className.length > 32 || !/^[A-Z0-9_-]+$/.test(data.className)) {
+    issues.push(`className:${String(data.className)}`);
+  }
+  if (typeof data.examId !== 'string' || !data.examId || data.examId.length > 64 || !idRe.test(data.examId)) {
+    issues.push(`examId:${String(data.examId)}`);
+  }
+  if (!Number.isInteger(data.progressStep) || (data.progressStep as number) < 0 || (data.progressStep as number) > 5) {
+    issues.push(`progressStep:${String(data.progressStep)}`);
+  }
+  if (!Number.isInteger(data.durationUsedSec) || (data.durationUsedSec as number) < 0 || (data.durationUsedSec as number) > 86400) {
+    issues.push(`durationUsedSec:${String(data.durationUsedSec)}`);
+  }
+  if (typeof data.studentName !== 'string' || data.studentName.length < 1 || data.studentName.length > 180) {
+    issues.push('studentName');
+  }
+  if (typeof data.examTitle !== 'string' || data.examTitle.length < 1 || data.examTitle.length > 400) {
+    issues.push('examTitle');
+  }
+  if (typeof data.submittedAt !== 'string' || data.submittedAt.length < 1 || data.submittedAt.length > 64) {
+    issues.push('submittedAt');
+  }
+  if (!Array.isArray(data.images) || data.images.length > 20 || (data.images.length > 0 && (typeof data.images[0] !== 'object' || data.images[0] === null))) {
+    issues.push('images');
+  }
+  const checkOptNum = (k: string) => {
+    if (k in data && data[k] !== null && (typeof data[k] !== 'number' || !Number.isFinite(data[k] as number) || (data[k] as number) < 0 || (data[k] as number) > 10)) {
+      issues.push(`${k}:${String(data[k])}`);
+    }
+  };
+  ['mcqScore', 'aiEssayScore', 'aiTotalScore', 'finalEssayScore', 'finalTotalScore'].forEach(checkOptNum);
+  const checkScoreSummary = (k: string) => {
+    const s = data[k] as Record<string, unknown> | null;
+    if (!s || typeof s !== 'object' || Array.isArray(s)) {
+      issues.push(`${k}:not_map`);
+      return;
+    }
+    const sk = Object.keys(s);
+    const need = ['reading', 'paragraph', 'essay', 'total'];
+    if (sk.length !== 4 || !need.every((n) => sk.includes(n))) issues.push(`${k}:keys`);
+    for (const n of need) {
+      const v = s[n];
+      if (v !== null && (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 10)) {
+        issues.push(`${k}.${n}:${String(v)}`);
+      }
+    }
+  };
+  checkScoreSummary('aiScores');
+  checkScoreSummary('officialScores');
+  return issues;
 }
 
 export async function flushOutboxUploadsClient(): Promise<{
