@@ -255,7 +255,7 @@ export default function App() {
       </main>
 
       <footer className="bg-white border-t border-slate-200 px-4 sm:px-6 py-4 text-center text-xs text-slate-500">
-        Trường THCS Nam Cửa Việt · Luyện thi Toán THCS – AI Chấm bài · Năm học 2026–2027
+        Trường THCS Nam Cửa Việt · Luyện thi Toán THCS – AI Chấm bài · Năm học 2026–2027 · GV: Lê Gia Lợi
       </footer>
     </div>
   );

@@ -105,6 +105,11 @@ export function StudentHome({
     officialTotal?: number | null;
   } | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [notSubmittedNotice, setNotSubmittedNotice] = useState<{
+    studentName: string;
+    className: string;
+    examLabel: string;
+  } | null>(null);
   const [bannerFailed, setBannerFailed] = useState(false);
   const [outboxPendingCount, setOutboxPendingCount] = useState(0);
   const [outboxSyncing, setOutboxSyncing] = useState(false);
@@ -348,8 +353,12 @@ export function StudentHome({
                 officialTotal: subRes.submission.officialScores?.total ?? null,
               });
             })
-            .catch(() => {
-              // Keep local match info
+            .catch((err: unknown) => {
+              if (!active) return;
+              const msg = err instanceof Error ? err.message.toLowerCase() : '';
+              if (msg.includes('404') || msg.includes('không tìm thấy')) {
+                setMatchedSubmission(null);
+              }
             });
         }
       })
@@ -433,6 +442,7 @@ export function StudentHome({
       return;
     }
 
+    setNotSubmittedNotice(null);
     setOpeningSubmission(true);
     try {
       let targetSubmissionId = matchedSubmission?.submissionId || '';
@@ -462,12 +472,32 @@ export function StudentHome({
             normalizeVietnamese(r.studentName) === normStudent
         );
         if (localMatch) {
-          onOpenReceipt(localMatch);
-          return;
+          try {
+            await apiJson<{ submission: { id: string } }>(
+              `/api/public/submissions/${encodeURIComponent(localMatch.submissionId)}`
+            );
+            onOpenReceipt(localMatch);
+            return;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message.toLowerCase() : '';
+            if (!msg.includes('404') && !msg.includes('không tìm thấy')) {
+              onOpenReceipt(localMatch);
+              return;
+            }
+          }
         }
+        const examLabel = selectedExamMeta
+          ? `Đề ${String(selectedExamMeta.examNumber).padStart(2, '0')} – ${selectedExamMeta.title}`
+          : 'đề này';
+        setMatchedSubmission(null);
         setFormError(
-          `Chưa tìm thấy bài đã nộp của ${selectedStudent.fullName} cho đề này. Nếu em đã nộp từ trước và giáo viên vừa chấm xong, hãy kiểm tra lại đúng họ tên/đề hoặc nhờ giáo viên mở lại cổng quản trị một lần để đồng bộ.`
+          `Bạn chưa làm bài này (${selectedStudent.fullName} · ${examLabel}). Hãy bấm "Vào làm bài" để bắt đầu nhé.`
         );
+        setNotSubmittedNotice({
+          studentName: selectedStudent.fullName,
+          className: selectedClass,
+          examLabel,
+        });
         return;
       }
 
@@ -815,7 +845,11 @@ export function StudentHome({
                         id="compact-exam-select"
                         disabled={examsInGrade.length === 0}
                         value={selectedExamId}
-                        onChange={(e) => setSelectedExamId(e.target.value)}
+                        onChange={(e) => {
+                          setSelectedExamId(e.target.value);
+                          setFormError(null);
+                          setNotSubmittedNotice(null);
+                        }}
                         className="w-full min-h-[46px] appearance-none pl-3.5 pr-9 py-2 rounded-xl bg-slate-50 border border-slate-300 text-base font-bold text-slate-900 focus:outline-none focus:bg-white focus:ring-2 focus:ring-blue-700 focus:border-blue-700 disabled:opacity-60 cursor-pointer truncate"
                       >
                         {examsInGrade.length === 0 ? (
@@ -1162,6 +1196,53 @@ export function StudentHome({
                   );
                 })
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* In-app Notice Modal: Student has not done the selected exam yet */}
+      {notSubmittedNotice && (
+        <div
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="not-submitted-title"
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setNotSubmittedNotice(null)}
+        >
+          <div
+            className="bg-white w-full max-w-sm rounded-2xl border border-slate-200 shadow-2xl p-6 space-y-4 text-center"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="space-y-2">
+              <h3 id="not-submitted-title" className="text-lg font-bold text-slate-900">
+                Bạn chưa làm bài này
+              </h3>
+              <p className="text-sm text-slate-600 leading-relaxed">
+                {notSubmittedNotice.studentName} · Lớp {notSubmittedNotice.className} chưa có bài nộp cho{' '}
+                <span className="font-semibold text-slate-800">{notSubmittedNotice.examLabel}</span>.
+                Hãy bấm &ldquo;Vào làm bài&rdquo; để bắt đầu làm đề này nhé.
+              </p>
+            </div>
+            <div className="flex items-center justify-center gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setNotSubmittedNotice(null)}
+                className="flex-1 min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-sm font-semibold text-slate-700 cursor-pointer"
+              >
+                Đóng
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setNotSubmittedNotice(null);
+                  void triggerStartExam();
+                }}
+                className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-blue-800 hover:bg-blue-900 text-sm font-bold text-white cursor-pointer"
+              >
+                <span>Vào làm bài</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
             </div>
           </div>
         </div>
