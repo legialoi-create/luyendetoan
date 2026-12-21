@@ -538,7 +538,12 @@ export function TeacherSubmissionReviewModal({
     setError(null);
     setSaveMessage(null);
     try {
-      await apiJson(
+      const saveRes = await apiJson<{
+        ok?: boolean;
+        firestoreSaved?: boolean;
+        driveBackupSaved?: boolean;
+        pendingFirestoreSync?: boolean;
+      }>(
         `/api/teacher/submissions/${encodeURIComponent(submissionId)}/ai-grade`,
         {
           method: 'POST',
@@ -558,7 +563,11 @@ export function TeacherSubmissionReviewModal({
         token
       );
       setSaveMessage(
-        'Đã lưu điểm AI ở trạng thái "Chờ GV xác nhận" (học sinh chưa thấy điểm cho tới khi cô/thầy bấm Xác nhận & Công bố).'
+        saveRes.pendingFirestoreSync
+          ? 'Đã lưu tạm điểm AI lên Google Drive (đang chờ đồng bộ Firestore).'
+          : saveRes.driveBackupSaved
+            ? 'Đã lưu điểm AI (Chờ xác nhận) vào Firestore và 1 bản dự phòng trên Google Drive.'
+            : 'Đã lưu điểm AI (Chờ xác nhận) vào Firestore (bản dự phòng Google Drive tạm chưa kết nối được).'
       );
       await loadDetail();
       onUpdated();
@@ -574,7 +583,12 @@ export function TeacherSubmissionReviewModal({
     setError(null);
     setSaveMessage(null);
     try {
-      await apiJson(
+      const confirmRes = await apiJson<{
+        ok?: boolean;
+        firestoreSaved?: boolean;
+        driveBackupSaved?: boolean;
+        pendingFirestoreSync?: boolean;
+      }>(
         `/api/teacher/submissions/${encodeURIComponent(submissionId)}/confirm`,
         {
           method: 'PUT',
@@ -596,7 +610,13 @@ export function TeacherSubmissionReviewModal({
       // Immediately free the temporary grading PDF from IndexedDB once confirmed
       await deleteTempGradingPdf(submissionId).catch(() => undefined);
       setPackagedPdf(null);
-      setSaveMessage('Đã lưu, xóa PDF tạm và xác nhận công bố điểm chính thức vào sổ điểm lớp.');
+      setSaveMessage(
+        confirmRes.pendingFirestoreSync
+          ? 'Đã xác nhận và lưu tạm trên Google Drive (đang chờ đồng bộ Firestore).'
+          : confirmRes.driveBackupSaved
+            ? 'Đã lưu điểm chính thức vào Firestore và 1 bản dự phòng trên Google Drive.'
+            : 'Đã lưu điểm chính thức vào Firestore (bản dự phòng Google Drive tạm chưa kết nối được).'
+      );
       await loadDetail();
       onUpdated();
     } catch (err) {

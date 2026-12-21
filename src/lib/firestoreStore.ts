@@ -3749,7 +3749,12 @@ export async function confirmSubmissionAdminFirestore(
     adjustmentReason?: string | null;
     ocrWarnings?: string[];
   }
-): Promise<{ ok: boolean; pendingFirestoreSync?: boolean }> {
+): Promise<{
+  ok: boolean;
+  pendingFirestoreSync?: boolean;
+  firestoreSaved?: boolean;
+  driveBackupSaved?: boolean;
+}> {
   const subRef = doc(db, 'submissions', submissionId);
   let current: FirestoreSubmissionDoc | null = null;
   let existsInFirestore = false;
@@ -3926,15 +3931,30 @@ export async function confirmSubmissionAdminFirestore(
         adjustmentReason: reason,
         aiRetryPending: false,
         nextAiRetryAt: null,
+        pendingFirestoreSync: false,
         updatedAt: serverTimestamp(),
       });
     } else {
-      createPayload = buildFirestoreSubmissionCreatePayload(driveMirrorConfirmed, nowIso);
+      createPayload = buildFirestoreSubmissionCreatePayload(
+        { ...driveMirrorConfirmed, pendingFirestoreSync: false },
+        nowIso
+      );
       await setDoc(subRef, createPayload);
     }
     firestoreConfirmed = true;
   } catch (err) {
     if (!isQuotaOrNetworkFirestoreError(err)) {
+      // Save a backup copy on Google Drive first so teacher's confirmed grades are never lost
+      const fallbackDrivePayload = {
+        ...driveMirrorConfirmed,
+        firestoreFailed: true,
+        pendingFirestoreSync: true,
+      };
+      await Promise.all([
+        saveSubmissionMetaDirect(fallbackDrivePayload).catch(() => ({ ok: false })),
+        mirrorSubmissionToDriveServer(fallbackDrivePayload).catch(() => ({ ok: false })),
+      ]);
+      invalidateAdminSubmissionsCache();
       let errForHandler: unknown = err;
       if (!existsInFirestore && createPayload) {
         const issues = diagnoseSubmissionCreatePayload(createPayload, submissionId);
@@ -4041,26 +4061,33 @@ export async function confirmSubmissionAdminFirestore(
     }
   }
 
-  // Mirror confirmed grade to Google Drive + Sheet 03_SoDiem_DuPhong
+  // Mirror confirmed grade backup copy to Google Drive + Sheet 03_SoDiem_DuPhong
   const confirmedDrivePayload = {
     ...driveMirrorConfirmed,
     firestoreFailed: !firestoreConfirmed,
     pendingFirestoreSync: !firestoreConfirmed,
   };
-  await Promise.all([
+  const [driveMetaRes, driveServerRes] = await Promise.all([
     saveSubmissionMetaDirect(confirmedDrivePayload),
     mirrorSubmissionToDriveServer(confirmedDrivePayload).catch(() => ({ ok: false })),
   ]);
+  const driveBackupSaved = Boolean(driveMetaRes?.ok || driveServerRes?.ok);
 
   invalidateAdminSubmissionsCache();
   if (firestoreConfirmed) {
     await writeAuditLog('teacher', actor, 'submission_confirmed', 'submission', submissionId, {
       officialTotal: officialScores.total,
       keptPendingImages: Number(current.pendingImageCount) || 0,
+      driveBackupSaved,
     });
   }
 
-  return { ok: true, pendingFirestoreSync: !firestoreConfirmed };
+  return {
+    ok: true,
+    pendingFirestoreSync: !firestoreConfirmed,
+    firestoreSaved: firestoreConfirmed,
+    driveBackupSaved,
+  };
 }
 
 export async function saveAiGradingPendingReviewFirestore(
@@ -4073,7 +4100,13 @@ export async function saveAiGradingPendingReviewFirestore(
     reviewReason?: string | null;
     confidence?: 'high' | 'medium' | 'low';
   }
-): Promise<{ ok: boolean; aiTotalScore: number }> {
+): Promise<{
+  ok: boolean;
+  aiTotalScore: number;
+  firestoreSaved?: boolean;
+  driveBackupSaved?: boolean;
+  pendingFirestoreSync?: boolean;
+}> {
   const subRef = doc(db, 'submissions', submissionId);
   let current: FirestoreSubmissionDoc | null = null;
   let existsInFirestore = false;
@@ -4154,8 +4187,8 @@ export async function saveAiGradingPendingReviewFirestore(
 
   const nowIso = new Date().toISOString();
 
-  // Save AI-graded pending-review payload to Google Drive first (keep Firestore untouched for Drive-only submissions)
-  const drivePayload: Record<string, unknown> = {
+  // Primary save to Firestore (create document if it only lived on Drive) + 1 backup copy on Google Drive
+  const basePendingPayload: Record<string, unknown> = {
     ...current,
     id: submissionId,
     submissionId,
@@ -4174,13 +4207,10 @@ export async function saveAiGradingPendingReviewFirestore(
     pendingFirestoreSync: false,
   };
 
-  await Promise.all([
-    saveSubmissionMetaDirect(drivePayload),
-    mirrorSubmissionToDriveServer(drivePayload).catch(() => ({ ok: false })),
-  ]);
-
-  if (existsInFirestore) {
-    try {
+  let firestoreSaved = false;
+  let createPayload: Record<string, unknown> | null = null;
+  try {
+    if (existsInFirestore) {
       await updateDoc(subRef, {
         status: 'ai_graded_pending_review',
         progressStep: 5,
@@ -4193,17 +4223,99 @@ export async function saveAiGradingPendingReviewFirestore(
         mcqScore: current.mcqScore ?? reading,
         needsTeacherReview: Boolean(aiFeedback.needsTeacherReview),
         reviewReason: clampOptStr(aiFeedback.reviewReason, 1500),
+        pendingFirestoreSync: false,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      createPayload = buildFirestoreSubmissionCreatePayload(basePendingPayload, nowIso);
+      await setDoc(subRef, createPayload);
+    }
+    firestoreSaved = true;
+  } catch (err) {
+    if (!isQuotaOrNetworkFirestoreError(err)) {
+      // Save backup copy on Google Drive first so AI grading work is never lost
+      const fallbackDrivePayload = {
+        ...basePendingPayload,
+        firestoreFailed: true,
+        pendingFirestoreSync: true,
+      };
+      await Promise.all([
+        saveSubmissionMetaDirect(fallbackDrivePayload).catch(() => ({ ok: false })),
+        mirrorSubmissionToDriveServer(fallbackDrivePayload).catch(() => ({ ok: false })),
+      ]);
+      invalidateAdminSubmissionsCache();
+      let errForHandler: unknown = err;
+      if (!existsInFirestore && createPayload) {
+        const issues = diagnoseSubmissionCreatePayload(createPayload, submissionId);
+        console.error(
+          'Submission CREATE (AI pending) rule audit:',
+          JSON.stringify({ submissionId, issues, keys: Object.keys(createPayload).sort() })
+        );
+        if (issues.length > 0 && err instanceof Error) {
+          errForHandler = new Error(`${err.message} [rule-mismatch: ${issues.join(', ')}]`);
+        }
+      }
+      handleFirestoreError(
+        errForHandler,
+        existsInFirestore ? OperationType.UPDATE : OperationType.CREATE,
+        `submissions/${submissionId}`
+      );
+    }
+    console.warn('Firestore quota reached while saving AI pending grade; saving backup to Google Drive:', submissionId);
+  }
+
+  if (firestoreSaved) {
+    const cleanLookupClass = normalizeClassCode(current.className) || '7A5';
+    const cleanLookupStudentId = Math.max(
+      1,
+      Math.min(999999999999, Math.round(Number(current.studentId) || 1))
+    );
+    const cleanLookupExamId =
+      String(current.examId || 'de-01')
+        .replace(/[^a-zA-Z0-9_-]/g, '')
+        .slice(0, 64) || 'de-01';
+    const lookupId = buildSubmissionLookupId(
+      cleanLookupClass,
+      cleanLookupStudentId,
+      cleanLookupExamId
+    );
+    try {
+      await setDoc(doc(db, 'submissionLookup', lookupId), {
+        id: lookupId,
+        submissionId,
+        className: cleanLookupClass,
+        studentId: cleanLookupStudentId,
+        examId: cleanLookupExamId,
+        submittedAt: clampStr(current.submittedAt || nowIso, 64),
         updatedAt: serverTimestamp(),
       });
     } catch (err) {
       if (!isQuotaOrNetworkFirestoreError(err)) {
-        console.warn('Non-fatal Firestore update warning during AI pending review save:', err);
+        handleFirestoreError(err, OperationType.WRITE, `submissionLookup/${lookupId}`);
       }
     }
   }
 
+  // Always save 1 backup copy on Google Drive
+  const drivePayload: Record<string, unknown> = {
+    ...basePendingPayload,
+    firestoreFailed: !firestoreSaved,
+    pendingFirestoreSync: !firestoreSaved,
+  };
+  const [driveMetaRes, driveServerRes] = await Promise.all([
+    saveSubmissionMetaDirect(drivePayload),
+    mirrorSubmissionToDriveServer(drivePayload).catch(() => ({ ok: false })),
+  ]);
+  const driveBackupSaved = Boolean(driveMetaRes?.ok || driveServerRes?.ok);
+
   invalidateAdminSubmissionsCache();
-  return { ok: true, aiTotalScore };
+  return {
+    ok: true,
+    aiTotalScore,
+    firestoreSaved,
+    driveBackupSaved,
+    pendingFirestoreSync: !firestoreSaved,
+  };
 }
 
 export async function batchConfirmHighConfidenceSubmissionsFirestore(
