@@ -922,21 +922,6 @@ export function TeacherSubmissionReviewModal({
                     ? formatVnScore(detail.officialScores.total)
                     : 'Chưa xác nhận'}
                 </strong>
-                {detail.status === 'ai_graded_pending_review' && (
-                  <span className="text-amber-700 font-semibold"> · Chờ giáo viên xác nhận</span>
-                )}
-                {packagedPdf && (
-                  <span className="text-emerald-700 font-semibold"> · Đã lưu PDF tạm (IndexedDB)</span>
-                )}
-                {needsTeacherReview && (
-                  <span className="text-amber-700 font-semibold">
-                    {' '}
-                    · Cần GV kiểm tra{reviewReason ? `: ${reviewReason}` : ''}
-                  </span>
-                )}
-                {detail.pendingFirestoreSync && (
-                  <span className="text-amber-700 font-semibold"> · Đang lưu tạm trên Drive (chờ đồng bộ Firestore)</span>
-                )}
               </p>
             )}
           </div>

@@ -542,15 +542,60 @@ service cloud.firestore {
         && data.updatedAt == request.time;
     }
 
+    function isValidAdminSubmissionCreate(data, submissionId) {
+      return isValidId(submissionId)
+        && data.keys().hasAll([
+          'id', 'studentDocId', 'studentId', 'gradeLevel', 'className', 'studentName',
+          'examId', 'examTitle', 'status', 'progressStep', 'progressMessage',
+          'submittedAt', 'durationUsedSec', 'typedAnswers', 'images',
+          'aiScores', 'officialScores', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'clientSubmissionKey', 'studentDocId', 'studentId', 'orderIndex',
+          'gradeLevel', 'className', 'studentName',
+          'examId', 'examTitle', 'status', 'progressStep', 'progressMessage',
+          'submittedAt', 'durationUsedSec', 'typedAnswers',
+          'mcqAnswers', 'mcqScore', 'mcqDetail',
+          'aiEssayScore', 'aiTotalScore', 'finalEssayScore', 'finalTotalScore',
+          'storageProvider', 'driveFolderId', 'driveFiles',
+          'images', 'ocrResult', 'aiResult', 'aiFeedback', 'teacherAdjustedResult',
+          'aiScores', 'officialScores', 'confirmedBy', 'confirmedAt',
+          'teacherConfirmedBy', 'teacherConfirmedAt',
+          'needsTeacherReview', 'reviewReason',
+          'adjustmentReason', 'errorMessage',
+          'aiRetryPending', 'aiRetryCount', 'nextAiRetryAt', 'lastAiRetryAt', 'pendingImageCount',
+          'packagedPdfUrl', 'pendingFirestoreSync',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id) && data.id == submissionId && data.id.size() >= 20 && data.id.size() <= 64
+        && isValidId(data.studentDocId) && data.studentDocId.size() <= 64
+        && data.studentId is int && data.studentId >= 1 && data.studentId <= 999999999999
+        && isValidGradeLevel(data.gradeLevel)
+        && isValidClassCode(data.className)
+        && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 180
+        && isValidId(data.examId) && data.examId.size() <= 64
+        && data.examTitle is string && data.examTitle.size() >= 1 && data.examTitle.size() <= 400
+        && data.status is string && data.status in [
+          'submitted', 'pending_media_sync', 'ai_graded_pending_review', 'confirmed_published',
+          'pending_ocr', 'ocr_processing', 'reconstructing', 'grading', 'generating_feedback',
+          'awaiting_confirmation', 'needs_teacher_review', 'confirmed', 'error'
+        ]
+        && isValidScoreSummary(data.aiScores)
+        && isValidScoreSummary(data.officialScores)
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
     match /submissions/{submissionId} {
       allow get: if isValidId(submissionId);
       allow list: if isAdmin();
       allow create: if isValidId(submissionId)
-        && isValidSubmission(incoming(), submissionId)
         && incoming().createdAt == request.time
         && (
-          isAdmin() || (
-            incoming().status in ['submitted', 'pending_media_sync', 'awaiting_confirmation', 'needs_teacher_review']
+          (isAdmin() && isValidAdminSubmissionCreate(incoming(), submissionId))
+          || (
+            isValidSubmission(incoming(), submissionId)
+            && incoming().status in ['submitted', 'pending_media_sync', 'awaiting_confirmation', 'needs_teacher_review']
             && isNullScoreSummary(incoming().officialScores)
             && incoming().confirmedBy == null
             && incoming().confirmedAt == null

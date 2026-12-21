@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   limit,
   query,
@@ -3759,13 +3760,22 @@ export async function confirmSubmissionAdminFirestore(
   let current: FirestoreSubmissionDoc | null = null;
   let existsInFirestore = false;
 
+  let existsCheckInfo = 'server:unknown';
   try {
-    const subSnap = await getDoc(subRef);
+    let subSnap;
+    try {
+      subSnap = await getDocFromServer(subRef);
+      existsCheckInfo = `server:${subSnap.exists()}`;
+    } catch {
+      subSnap = await getDoc(subRef);
+      existsCheckInfo = `cache_or_default:${subSnap.exists()}`;
+    }
     if (subSnap.exists()) {
       current = subSnap.data() as FirestoreSubmissionDoc;
       existsInFirestore = true;
     }
   } catch (err) {
+    existsCheckInfo = `err:${err instanceof Error ? err.message : String(err)}`;
     if (!isQuotaOrNetworkFirestoreError(err)) {
       handleFirestoreError(err, OperationType.GET, `submissions/${submissionId}`);
     }
@@ -3944,49 +3954,103 @@ export async function confirmSubmissionAdminFirestore(
     firestoreConfirmed = true;
   } catch (err) {
     if (!isQuotaOrNetworkFirestoreError(err)) {
-      // Save a backup copy on Google Drive first so teacher's confirmed grades are never lost
-      const fallbackDrivePayload = {
-        ...driveMirrorConfirmed,
-        firestoreFailed: true,
-        pendingFirestoreSync: true,
-      };
-      await Promise.all([
-        saveSubmissionMetaDirect(fallbackDrivePayload).catch(() => ({ ok: false })),
-        mirrorSubmissionToDriveServer(fallbackDrivePayload).catch(() => ({ ok: false })),
-      ]);
-      invalidateAdminSubmissionsCache();
-      let errForHandler: unknown = err;
-      if (!existsInFirestore && createPayload) {
-        const issues = diagnoseSubmissionCreatePayload(createPayload, submissionId);
-        const diag = {
-          submissionId,
-          issues,
-          keys: Object.keys(createPayload).sort(),
-          idMatches: createPayload.id === submissionId,
-          studentIdType: typeof createPayload.studentId,
-          studentIdVal: createPayload.studentId,
-          gradeLevel: createPayload.gradeLevel,
-          className: createPayload.className,
-          examId: createPayload.examId,
-          status: createPayload.status,
-          progressStep: createPayload.progressStep,
-          durationUsedSec: createPayload.durationUsedSec,
-          storageProvider: createPayload.storageProvider,
-          imagesCount: Array.isArray(createPayload.images) ? createPayload.images.length : -1,
-          driveFilesCount: Array.isArray(createPayload.driveFiles) ? createPayload.driveFiles.length : -1,
-        };
-        console.error('Submission CREATE rule audit:', JSON.stringify(diag));
-        if (issues.length > 0 && err instanceof Error) {
-          errForHandler = new Error(`${err.message} [rule-mismatch: ${issues.join(', ')}]`);
+      // If setDoc failed with permission-denied, the document might already exist on server (allow update rejects createdAt)
+      let updateFallbackErr: string | null = null;
+      if (!existsInFirestore) {
+        try {
+          await updateDoc(subRef, {
+            status: 'confirmed_published',
+            teacherAdjustedResult,
+            ...(incomingOcrWarnings !== null ? { ocrResult: nextOcrResult } : {}),
+            aiScores: sanitizeScoreSummary(current.aiScores),
+            officialScores,
+            finalEssayScore,
+            finalTotalScore,
+            confirmedBy: actor,
+            confirmedAt: nowIso,
+            teacherConfirmedBy: actor,
+            teacherConfirmedAt: nowIso,
+            needsTeacherReview: false,
+            adjustmentReason: reason,
+            aiRetryPending: false,
+            nextAiRetryAt: null,
+            pendingFirestoreSync: false,
+            updatedAt: serverTimestamp(),
+          });
+          firestoreConfirmed = true;
+          existsInFirestore = true;
+        } catch (updErr) {
+          updateFallbackErr = updErr instanceof Error ? updErr.message : String(updErr);
         }
       }
-      handleFirestoreError(
-        errForHandler,
-        existsInFirestore ? OperationType.UPDATE : OperationType.CREATE,
-        `submissions/${submissionId}`
-      );
+      if (!firestoreConfirmed) {
+        // Save a backup copy on Google Drive first so teacher's confirmed grades are never lost
+        const fallbackDrivePayload = {
+          ...driveMirrorConfirmed,
+          firestoreFailed: true,
+          pendingFirestoreSync: true,
+        };
+        await Promise.all([
+          saveSubmissionMetaDirect(fallbackDrivePayload).catch(() => ({ ok: false })),
+          mirrorSubmissionToDriveServer(fallbackDrivePayload).catch(() => ({ ok: false })),
+        ]);
+        invalidateAdminSubmissionsCache();
+        let errForHandler: unknown = err;
+        if (!existsInFirestore && createPayload) {
+          let admProbe = 'unknown';
+          let tokInfo = 'none';
+          try {
+            const tok = await auth.currentUser?.getIdTokenResult(false);
+            tokInfo = `${tok?.claims?.email ?? 'missing'}|v=${String(tok?.claims?.email_verified)}`;
+          } catch (tErr) {
+            tokInfo = `err:${tErr instanceof Error ? tErr.message : String(tErr)}`;
+          }
+          try {
+            await getDocs(query(collection(db, 'submissions'), limit(1)));
+            admProbe = 'list_ok';
+          } catch (aErr) {
+            admProbe = `list_err:${aErr instanceof Error ? aErr.message : String(aErr)}`;
+          }
+          const issues = diagnoseSubmissionCreatePayload(createPayload, submissionId);
+          const diag = {
+            submissionId,
+            existsCheckInfo,
+            admProbe,
+            tokInfo,
+            updateFallbackErr,
+            issues,
+            idMatches: createPayload.id === submissionId,
+            studentDocId: createPayload.studentDocId,
+            studentId: createPayload.studentId,
+            orderIndex: createPayload.orderIndex,
+            gradeLevel: createPayload.gradeLevel,
+            className: createPayload.className,
+            examId: createPayload.examId,
+            status: createPayload.status,
+            progressStep: createPayload.progressStep,
+            durationUsedSec: createPayload.durationUsedSec,
+            storageProvider: createPayload.storageProvider,
+            aiRetryCount: createPayload.aiRetryCount,
+            pendingImageCount: createPayload.pendingImageCount,
+            imagesCount: Array.isArray(createPayload.images) ? createPayload.images.length : -1,
+            driveFilesCount: Array.isArray(createPayload.driveFiles) ? createPayload.driveFiles.length : -1,
+          };
+          console.error('Submission CREATE rule audit:', JSON.stringify(diag));
+          if (err instanceof Error) {
+            errForHandler = new Error(
+              `${err.message} [exists=${existsCheckInfo}; adm=${admProbe}; tok=${tokInfo}; upd=${updateFallbackErr ?? 'skip'}; issues=${issues.join(',') || 'none'}]`
+            );
+          }
+        }
+        handleFirestoreError(
+          errForHandler,
+          existsInFirestore ? OperationType.UPDATE : OperationType.CREATE,
+          `submissions/${submissionId}`
+        );
+      }
+    } else {
+      console.warn('Firestore quota reached while confirming grade; saving to Drive mirror:', submissionId);
     }
-    console.warn('Firestore quota reached while confirming grade; saving to Drive mirror:', submissionId);
   }
 
   if (firestoreConfirmed) {
@@ -4111,13 +4175,22 @@ export async function saveAiGradingPendingReviewFirestore(
   let current: FirestoreSubmissionDoc | null = null;
   let existsInFirestore = false;
 
+  let existsCheckInfo = 'server:unknown';
   try {
-    const subSnap = await getDoc(subRef);
+    let subSnap;
+    try {
+      subSnap = await getDocFromServer(subRef);
+      existsCheckInfo = `server:${subSnap.exists()}`;
+    } catch {
+      subSnap = await getDoc(subRef);
+      existsCheckInfo = `cache_or_default:${subSnap.exists()}`;
+    }
     if (subSnap.exists()) {
       current = subSnap.data() as FirestoreSubmissionDoc;
       existsInFirestore = true;
     }
   } catch (err) {
+    existsCheckInfo = `err:${err instanceof Error ? err.message : String(err)}`;
     if (!isQuotaOrNetworkFirestoreError(err)) {
       handleFirestoreError(err, OperationType.GET, `submissions/${submissionId}`);
     }
@@ -4233,35 +4306,87 @@ export async function saveAiGradingPendingReviewFirestore(
     firestoreSaved = true;
   } catch (err) {
     if (!isQuotaOrNetworkFirestoreError(err)) {
-      // Save backup copy on Google Drive first so AI grading work is never lost
-      const fallbackDrivePayload = {
-        ...basePendingPayload,
-        firestoreFailed: true,
-        pendingFirestoreSync: true,
-      };
-      await Promise.all([
-        saveSubmissionMetaDirect(fallbackDrivePayload).catch(() => ({ ok: false })),
-        mirrorSubmissionToDriveServer(fallbackDrivePayload).catch(() => ({ ok: false })),
-      ]);
-      invalidateAdminSubmissionsCache();
-      let errForHandler: unknown = err;
-      if (!existsInFirestore && createPayload) {
-        const issues = diagnoseSubmissionCreatePayload(createPayload, submissionId);
-        console.error(
-          'Submission CREATE (AI pending) rule audit:',
-          JSON.stringify({ submissionId, issues, keys: Object.keys(createPayload).sort() })
-        );
-        if (issues.length > 0 && err instanceof Error) {
-          errForHandler = new Error(`${err.message} [rule-mismatch: ${issues.join(', ')}]`);
+      // If setDoc failed with permission-denied, the document might already exist on server (allow update rejects createdAt)
+      let updateFallbackErr: string | null = null;
+      if (!existsInFirestore) {
+        try {
+          await updateDoc(subRef, {
+            status: 'ai_graded_pending_review',
+            progressStep: 5,
+            progressMessage: 'AI đã chấm xong — Chờ giáo viên kiểm tra và xác nhận công bố.',
+            aiResult,
+            aiFeedback,
+            aiScores,
+            aiEssayScore,
+            aiTotalScore,
+            mcqScore: current.mcqScore ?? reading,
+            needsTeacherReview: Boolean(aiFeedback.needsTeacherReview),
+            reviewReason: clampOptStr(aiFeedback.reviewReason, 1500),
+            pendingFirestoreSync: false,
+            updatedAt: serverTimestamp(),
+          });
+          firestoreSaved = true;
+          existsInFirestore = true;
+        } catch (updErr) {
+          updateFallbackErr = updErr instanceof Error ? updErr.message : String(updErr);
         }
       }
-      handleFirestoreError(
-        errForHandler,
-        existsInFirestore ? OperationType.UPDATE : OperationType.CREATE,
-        `submissions/${submissionId}`
-      );
+      if (!firestoreSaved) {
+        // Save backup copy on Google Drive first so AI grading work is never lost
+        const fallbackDrivePayload = {
+          ...basePendingPayload,
+          firestoreFailed: true,
+          pendingFirestoreSync: true,
+        };
+        await Promise.all([
+          saveSubmissionMetaDirect(fallbackDrivePayload).catch(() => ({ ok: false })),
+          mirrorSubmissionToDriveServer(fallbackDrivePayload).catch(() => ({ ok: false })),
+        ]);
+        invalidateAdminSubmissionsCache();
+        let errForHandler: unknown = err;
+        if (!existsInFirestore && createPayload) {
+          let admProbe = 'unknown';
+          let tokInfo = 'none';
+          try {
+            const tok = await auth.currentUser?.getIdTokenResult(false);
+            tokInfo = `${tok?.claims?.email ?? 'missing'}|v=${String(tok?.claims?.email_verified)}`;
+          } catch (tErr) {
+            tokInfo = `err:${tErr instanceof Error ? tErr.message : String(tErr)}`;
+          }
+          try {
+            await getDocs(query(collection(db, 'submissions'), limit(1)));
+            admProbe = 'list_ok';
+          } catch (aErr) {
+            admProbe = `list_err:${aErr instanceof Error ? aErr.message : String(aErr)}`;
+          }
+          const issues = diagnoseSubmissionCreatePayload(createPayload, submissionId);
+          console.error(
+            'Submission CREATE (AI pending) rule audit:',
+            JSON.stringify({
+              submissionId,
+              existsCheckInfo,
+              admProbe,
+              tokInfo,
+              updateFallbackErr,
+              issues,
+              keys: Object.keys(createPayload).sort(),
+            })
+          );
+          if (err instanceof Error) {
+            errForHandler = new Error(
+              `${err.message} [exists=${existsCheckInfo}; adm=${admProbe}; tok=${tokInfo}; upd=${updateFallbackErr ?? 'skip'}; issues=${issues.join(',') || 'none'}]`
+            );
+          }
+        }
+        handleFirestoreError(
+          errForHandler,
+          existsInFirestore ? OperationType.UPDATE : OperationType.CREATE,
+          `submissions/${submissionId}`
+        );
+      }
+    } else {
+      console.warn('Firestore quota reached while saving AI pending grade; saving backup to Google Drive:', submissionId);
     }
-    console.warn('Firestore quota reached while saving AI pending grade; saving backup to Google Drive:', submissionId);
   }
 
   if (firestoreSaved) {
@@ -5943,6 +6068,71 @@ function diagnoseSubmissionCreatePayload(
       }
     }
   };
+  const checkOptStr = (k: string, maxLen: number) => {
+    if (k in data && data[k] !== null && (typeof data[k] !== 'string' || (data[k] as string).length > maxLen)) {
+      issues.push(`${k}:len=${typeof data[k] === 'string' ? (data[k] as string).length : typeof data[k]}`);
+    }
+  };
+  checkOptStr('clientSubmissionKey', 128);
+  checkOptStr('driveFolderId', 160);
+  checkOptStr('confirmedBy', 180);
+  checkOptStr('confirmedAt', 64);
+  checkOptStr('teacherConfirmedBy', 180);
+  checkOptStr('teacherConfirmedAt', 64);
+  checkOptStr('reviewReason', 1500);
+  checkOptStr('adjustmentReason', 1500);
+  checkOptStr('errorMessage', 1500);
+  checkOptStr('nextAiRetryAt', 64);
+  checkOptStr('lastAiRetryAt', 64);
+  checkOptStr('packagedPdfUrl', 500);
+  if ('orderIndex' in data && (!Number.isInteger(data.orderIndex) || (data.orderIndex as number) < 0 || (data.orderIndex as number) > 500)) {
+    issues.push(`orderIndex:${String(data.orderIndex)}`);
+  }
+  const okStatuses = new Set([
+    'submitted', 'pending_media_sync', 'ai_graded_pending_review', 'confirmed_published',
+    'pending_ocr', 'ocr_processing', 'reconstructing', 'grading', 'generating_feedback',
+    'awaiting_confirmation', 'needs_teacher_review', 'confirmed', 'error',
+  ]);
+  if (typeof data.status !== 'string' || !okStatuses.has(data.status)) {
+    issues.push(`status:${String(data.status)}`);
+  }
+  if (typeof data.progressMessage !== 'string' || data.progressMessage.length > 500) {
+    issues.push('progressMessage');
+  }
+  const okTypedKeys = new Set(['reading_1', 'reading_2', 'reading_3', 'reading_4', 'writing_paragraph', 'writing_essay']);
+  if (!data.typedAnswers || typeof data.typedAnswers !== 'object' || Array.isArray(data.typedAnswers)) {
+    issues.push('typedAnswers:not_map');
+  } else {
+    const extraTyped = Object.keys(data.typedAnswers as Record<string, unknown>).filter((k) => !okTypedKeys.has(k));
+    if (extraTyped.length > 0) issues.push(`typedAnswers:extra:${extraTyped.join('/')}`);
+  }
+  for (const mk of ['mcqAnswers', 'mcqDetail', 'ocrResult', 'aiResult', 'aiFeedback', 'teacherAdjustedResult']) {
+    if (mk in data && data[mk] !== null && (typeof data[mk] !== 'object' || Array.isArray(data[mk]))) {
+      issues.push(`${mk}:not_map`);
+    }
+  }
+  const okProviders = new Set(['gdrive', 'firestore', 'outbox', 'offline_zip']);
+  if ('storageProvider' in data && (typeof data.storageProvider !== 'string' || !okProviders.has(data.storageProvider))) {
+    issues.push(`storageProvider:${String(data.storageProvider)}`);
+  }
+  if ('driveFiles' in data && (!Array.isArray(data.driveFiles) || data.driveFiles.length > 20)) {
+    issues.push('driveFiles');
+  }
+  if ('needsTeacherReview' in data && typeof data.needsTeacherReview !== 'boolean') {
+    issues.push('needsTeacherReview');
+  }
+  if ('aiRetryPending' in data && typeof data.aiRetryPending !== 'boolean') {
+    issues.push('aiRetryPending');
+  }
+  if ('aiRetryCount' in data && (!Number.isInteger(data.aiRetryCount) || (data.aiRetryCount as number) < 0 || (data.aiRetryCount as number) > 5)) {
+    issues.push(`aiRetryCount:${String(data.aiRetryCount)}`);
+  }
+  if ('pendingImageCount' in data && (!Number.isInteger(data.pendingImageCount) || (data.pendingImageCount as number) < 0 || (data.pendingImageCount as number) > 20)) {
+    issues.push(`pendingImageCount:${String(data.pendingImageCount)}`);
+  }
+  if ('pendingFirestoreSync' in data && typeof data.pendingFirestoreSync !== 'boolean') {
+    issues.push('pendingFirestoreSync');
+  }
   checkScoreSummary('aiScores');
   checkScoreSummary('officialScores');
   return issues;
