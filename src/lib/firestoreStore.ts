@@ -3886,6 +3886,7 @@ export async function confirmSubmissionAdminFirestore(
 
   const driveMirrorConfirmed: Record<string, unknown> = {
     ...current,
+    id: submissionId,
     submissionId,
     status: 'confirmed_published',
     teacherAdjustedResult,
@@ -4242,6 +4243,7 @@ export async function batchConfirmHighConfidenceSubmissionsFirestore(
           buildFirestoreSubmissionCreatePayload(
             {
               ...(item as unknown as Record<string, unknown>),
+              id: item.id,
               status: 'confirmed_published',
               teacherAdjustedResult: item.teacherAdjustedResult ?? item.aiResult ?? null,
               officialScores: { ...scores, total: finalTotalScore },
@@ -5594,12 +5596,33 @@ function buildFirestoreSubmissionCreatePayload(
   raw: Record<string, unknown>,
   fallbackIso = new Date().toISOString()
 ): Record<string, unknown> {
-  const id = String(raw.id || `sub_${generateRandomHex(12)}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
-  const safeId = id.length >= 20 ? id : `${id}_${generateRandomHex(10)}`.slice(0, 48);
-  const cleanClass = normalizeClassCode(String(raw.className || '7A5')) || '7A5';
+  const toSafeInt = (v: unknown, minVal: number, maxVal: number, fallback: number): number => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.max(minVal, Math.min(maxVal, Math.round(n))) : fallback;
+  };
+  const rawIdCandidate = String(raw.id || raw.submissionId || '').trim();
+  const id = (rawIdCandidate || `sub_${generateRandomHex(12)}`)
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 64);
+  const safeId = id.length >= 20 ? id : `${id || 'sub'}_${generateRandomHex(10)}`.slice(0, 48);
+  const normalizedClass = normalizeClassCode(String(raw.className || '7A5'));
+  const cleanClass =
+    normalizedClass.length >= 2 && /^[A-Z0-9_-]+$/.test(normalizedClass) ? normalizedClass : '7A5';
   const safeGrade = normalizeGradeLevel(raw.gradeLevel, inferGradeLevelFromClassName(cleanClass));
-  const safeStudentId = Math.max(1, Math.min(999999999999, Math.round(Number(raw.studentId) || 1)));
-  const cleanExamId = String(raw.examId || 'de-01').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || 'de-01';
+  const safeStudentId = toSafeInt(raw.studentId, 1, 999999999999, 1);
+  const rawStudentDocId = String(raw.studentDocId || '')
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 64);
+  const safeStudentDocId = rawStudentDocId || `${cleanClass}_${safeStudentId}`.slice(0, 64);
+  const cleanExamId =
+    String(raw.examId || 'de-01').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || 'de-01';
+  const safeStudentName =
+    clampStr(String(raw.studentName ?? '').trim() || `Học sinh ${safeStudentId}`, 170) ||
+    `Học sinh ${safeStudentId}`;
+  const safeExamTitle =
+    clampStr(String(raw.examTitle ?? '').trim() || cleanExamId, 380) || cleanExamId;
+  const safeSubmittedAt =
+    clampStr(String(raw.submittedAt ?? '').trim() || fallbackIso, 64) || fallbackIso;
   const rawStatus = String(raw.status || 'submitted');
   const allowedStatuses = new Set<string>([
     'submitted',
@@ -5616,15 +5639,20 @@ function buildFirestoreSubmissionCreatePayload(
     : 'submitted';
 
   const safeImages = Array.isArray(raw.images)
-    ? (raw.images as SubmissionImageMeta[]).slice(0, 20).map((img, i) => ({
-        id: String(img?.id || `img_${i + 1}`).slice(0, 64),
-        questionId: VALID_ATTACHMENT_SCOPES.has(img?.questionId) ? img.questionId : 'full_submission',
-        pageOrder: Math.max(1, Math.min(30, Math.round(Number(img?.pageOrder) || i + 1))),
-        mimeType: String(img?.mimeType || 'image/jpeg').slice(0, 80),
-        sizeBytes: Math.max(0, Math.round(Number(img?.sizeBytes) || 0)),
-        originalName: clampStr(img?.originalName || `bai_lam_${i + 1}`, 255),
-        url: clampStr(img?.url || '', 1200),
-      }))
+    ? (raw.images as SubmissionImageMeta[])
+        .slice(0, 20)
+        .filter((img) => img && typeof img === 'object')
+        .map((img, i) => ({
+          id: String(img?.id || `img_${i + 1}`).slice(0, 64),
+          questionId: VALID_ATTACHMENT_SCOPES.has(img?.questionId)
+            ? img.questionId
+            : 'full_submission',
+          pageOrder: toSafeInt(img?.pageOrder, 1, 30, i + 1),
+          mimeType: String(img?.mimeType || 'image/jpeg').slice(0, 80),
+          sizeBytes: toSafeInt(img?.sizeBytes, 0, 50_000_000, 0),
+          originalName: clampStr(img?.originalName || `bai_lam_${i + 1}`, 255),
+          url: clampStr(img?.url || '', 1200),
+        }))
     : [];
 
   const toOptScore = (v: unknown): number | null => {
@@ -5632,29 +5660,33 @@ function buildFirestoreSubmissionCreatePayload(
     const n = Number(v);
     return Number.isFinite(n) ? Math.min(10, Math.max(0, Math.round(n * 100) / 100)) : null;
   };
+  const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+    Boolean(v) && typeof v === 'object' && !Array.isArray(v);
   const allowedProviders = new Set(['gdrive', 'firestore', 'outbox', 'offline_zip']);
   const rawProvider = typeof raw.storageProvider === 'string' ? raw.storageProvider : '';
 
   return {
     id: safeId,
     ...(raw.clientSubmissionKey ? { clientSubmissionKey: clampStr(raw.clientSubmissionKey, 128) } : {}),
-    studentDocId: clampStr(String(raw.studentDocId || `${cleanClass}_${safeStudentId}`).replace(/[^a-zA-Z0-9_-]/g, '_'), 64),
+    studentDocId: safeStudentDocId,
     studentId: safeStudentId,
-    ...(raw.orderIndex !== undefined ? { orderIndex: Math.max(0, Math.min(500, Math.round(Number(raw.orderIndex) || 0))) } : {}),
+    ...(raw.orderIndex !== undefined && raw.orderIndex !== null
+      ? { orderIndex: toSafeInt(raw.orderIndex, 0, 500, 0) }
+      : {}),
     gradeLevel: safeGrade,
     className: cleanClass,
-    studentName: clampStr(raw.studentName || `Học sinh ${safeStudentId}`, 170),
+    studentName: safeStudentName,
     examId: cleanExamId,
-    examTitle: clampStr(raw.examTitle || cleanExamId, 380),
+    examTitle: safeExamTitle,
     status: safeStatus,
-    progressStep: Math.max(0, Math.min(5, Math.round(Number(raw.progressStep) ?? 5))),
+    progressStep: toSafeInt(raw.progressStep, 0, 5, 5),
     progressMessage: clampStr(raw.progressMessage || 'Đã lưu bài làm.', 450),
-    submittedAt: clampStr(raw.submittedAt || fallbackIso, 64),
-    durationUsedSec: Math.max(0, Math.min(86400, Math.round(Number(raw.durationUsedSec) || 0))),
+    submittedAt: safeSubmittedAt,
+    durationUsedSec: toSafeInt(raw.durationUsedSec, 0, 86400, 0),
     typedAnswers: sanitizeTypedAnswers(raw.typedAnswers),
-    ...(raw.mcqAnswers && typeof raw.mcqAnswers === 'object' ? { mcqAnswers: raw.mcqAnswers } : {}),
+    ...(isPlainObject(raw.mcqAnswers) ? { mcqAnswers: raw.mcqAnswers } : {}),
     ...(raw.mcqScore !== undefined ? { mcqScore: toOptScore(raw.mcqScore) } : {}),
-    ...(raw.mcqDetail && typeof raw.mcqDetail === 'object' ? { mcqDetail: raw.mcqDetail } : {}),
+    ...(isPlainObject(raw.mcqDetail) ? { mcqDetail: raw.mcqDetail } : {}),
     ...(raw.aiEssayScore !== undefined ? { aiEssayScore: toOptScore(raw.aiEssayScore) } : {}),
     ...(raw.aiTotalScore !== undefined ? { aiTotalScore: toOptScore(raw.aiTotalScore) } : {}),
     ...(raw.finalEssayScore !== undefined ? { finalEssayScore: toOptScore(raw.finalEssayScore) } : {}),
@@ -5663,13 +5695,12 @@ function buildFirestoreSubmissionCreatePayload(
     ...(raw.driveFolderId ? { driveFolderId: clampStr(raw.driveFolderId, 160) } : {}),
     ...(Array.isArray(raw.driveFiles) ? { driveFiles: raw.driveFiles.slice(0, 20) } : {}),
     images: safeImages,
-    ocrResult: raw.ocrResult && typeof raw.ocrResult === 'object' ? raw.ocrResult : null,
-    aiResult: raw.aiResult && typeof raw.aiResult === 'object' ? raw.aiResult : null,
-    ...(raw.aiFeedback && typeof raw.aiFeedback === 'object' ? { aiFeedback: raw.aiFeedback } : {}),
-    teacherAdjustedResult:
-      raw.teacherAdjustedResult && typeof raw.teacherAdjustedResult === 'object'
-        ? raw.teacherAdjustedResult
-        : null,
+    ocrResult: isPlainObject(raw.ocrResult) ? raw.ocrResult : null,
+    aiResult: isPlainObject(raw.aiResult) ? raw.aiResult : null,
+    ...(isPlainObject(raw.aiFeedback) ? { aiFeedback: raw.aiFeedback } : {}),
+    teacherAdjustedResult: isPlainObject(raw.teacherAdjustedResult)
+      ? raw.teacherAdjustedResult
+      : null,
     aiScores: sanitizeScoreSummary(raw.aiScores),
     officialScores: sanitizeScoreSummary(raw.officialScores),
     confirmedBy: clampOptStr(raw.confirmedBy ?? null, 180),
@@ -5681,10 +5712,10 @@ function buildFirestoreSubmissionCreatePayload(
     adjustmentReason: clampOptStr(raw.adjustmentReason ?? null, 1500),
     errorMessage: clampOptStr(raw.errorMessage ?? null, 1500),
     aiRetryPending: Boolean(raw.aiRetryPending),
-    aiRetryCount: Math.max(0, Math.min(5, Math.round(Number(raw.aiRetryCount) || 0))),
+    aiRetryCount: toSafeInt(raw.aiRetryCount, 0, 5, 0),
     nextAiRetryAt: clampOptStr(raw.nextAiRetryAt ?? null, 64),
     lastAiRetryAt: clampOptStr(raw.lastAiRetryAt ?? null, 64),
-    pendingImageCount: Math.max(0, Math.min(20, Math.round(Number(raw.pendingImageCount) || 0))),
+    pendingImageCount: toSafeInt(raw.pendingImageCount, 0, 20, 0),
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
@@ -6135,12 +6166,12 @@ export async function syncDualStorageNowFirestore(): Promise<{
         const nowIso = new Date().toISOString();
         const batch = writeBatch(db);
         if (existingSnap.exists()) {
-          const clean = buildFirestoreSubmissionCreatePayload(item, nowIso);
+          const clean = buildFirestoreSubmissionCreatePayload({ ...item, id: subId }, nowIso);
           delete clean.id;
           delete clean.createdAt;
           batch.update(subRef, clean);
         } else {
-          batch.set(subRef, buildFirestoreSubmissionCreatePayload(item, nowIso));
+          batch.set(subRef, buildFirestoreSubmissionCreatePayload({ ...item, id: subId }, nowIso));
         }
         const lookupId = buildSubmissionLookupId(
           String(item.className || ''),
@@ -6180,12 +6211,12 @@ export async function syncDualStorageNowFirestore(): Promise<{
         const nowIso = new Date().toISOString();
         const batch = writeBatch(db);
         if (existingSnap.exists()) {
-          const clean = buildFirestoreSubmissionCreatePayload(item, nowIso);
+          const clean = buildFirestoreSubmissionCreatePayload({ ...item, id: subId }, nowIso);
           delete clean.id;
           delete clean.createdAt;
           batch.update(subRef, clean);
         } else {
-          batch.set(subRef, buildFirestoreSubmissionCreatePayload(item, nowIso));
+          batch.set(subRef, buildFirestoreSubmissionCreatePayload({ ...item, id: subId }, nowIso));
         }
         const lookupId = buildSubmissionLookupId(
           String(item.className || ''),
