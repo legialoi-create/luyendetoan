@@ -597,16 +597,32 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       const currentActive = await getActiveJob();
       if (currentActive && currentActive.stage !== 'completed') {
-        pendingJobQueue.push(job);
-        await sendToSourceTab(job, {
-          type: 'DELIVER_GEMINI_PROGRESS',
-          jobId: job.jobId,
-          submissionId: job.submissionId,
-          stage: 'queued',
-          message: `Đang xếp hàng đợi ở vị trí #${pendingJobQueue.length}...`,
-        });
-        sendResponse({ ok: true, queued: true, queuePosition: pendingJobQueue.length });
-        return;
+        let activeTabStillOpen = false;
+        if (currentActive.geminiTabId) {
+          try {
+            await chrome.tabs.get(currentActive.geminiTabId);
+            activeTabStillOpen = true;
+          } catch {
+            activeTabStillOpen = false;
+          }
+        }
+        const jobAgeMs = Date.now() - (currentActive.createdAt || 0);
+        if (!activeTabStillOpen && jobAgeMs > 8000) {
+          await clearActiveJob();
+        } else if (jobAgeMs > 5 * 60 * 1000) {
+          await clearActiveJob();
+        } else {
+          pendingJobQueue.push(job);
+          await sendToSourceTab(job, {
+            type: 'DELIVER_GEMINI_PROGRESS',
+            jobId: job.jobId,
+            submissionId: job.submissionId,
+            stage: 'queued',
+            message: `Đang xếp hàng đợi ở vị trí #${pendingJobQueue.length}...`,
+          });
+          sendResponse({ ok: true, queued: true, queuePosition: pendingJobQueue.length });
+          return;
+        }
       }
 
       const tabId = await launchJob(job);

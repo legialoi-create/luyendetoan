@@ -3652,7 +3652,29 @@ export async function getSubmissionDetailAdminFirestore(
   let rubricText = '';
   let examFullText = '';
   let history: GradeHistoryEntry[] = [];
-  let hydratedImages: SubmissionImageMeta[] = Array.isArray(subDoc.images) ? [...subDoc.images] : [];
+  const rawSubImages = Array.isArray(subDoc.images) ? subDoc.images : [];
+  const rawMirrorImages = Array.isArray(driveMirror?.images) ? driveMirror.images : [];
+  const rawDriveFiles =
+    Array.isArray(subDoc.driveFiles) && subDoc.driveFiles.length > 0
+      ? subDoc.driveFiles
+      : Array.isArray(driveMirror?.driveFiles)
+        ? driveMirror.driveFiles
+        : [];
+  const chosenImages =
+    rawSubImages.some((im) => im && im.url)
+      ? rawSubImages
+      : rawMirrorImages.some((im) => im && im.url)
+        ? rawMirrorImages
+        : rawDriveFiles.map((df, i) => ({
+            id: `df_${i + 1}`,
+            questionId: (df.questionId || 'full_submission') as SubmissionAttachmentScope,
+            pageOrder: Number(df.pageOrder) || i + 1,
+            mimeType: df.mimeType || 'image/jpeg',
+            sizeBytes: 0,
+            originalName: df.name,
+            url: df.url || (df.fileId ? `https://lh3.googleusercontent.com/d/${df.fileId}` : ''),
+          }));
+  let hydratedImages: SubmissionImageMeta[] = [...chosenImages];
 
   try {
     const [noteSnap, rubricSnap, examSnap, pendingImgSnap, histSnap] = await Promise.all([

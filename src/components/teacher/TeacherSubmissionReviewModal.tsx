@@ -743,7 +743,7 @@ export function TeacherSubmissionReviewModal({
       let isExtReady = extensionReady;
       let extVer = extensionVersion;
       if (!isExtReady || !extVer) {
-        const info = await probeGeminiExtensionInfo(500);
+        const info = await probeGeminiExtensionInfo(1500);
         isExtReady = info.ready;
         extVer = info.version;
         setExtensionReady(info.ready);
@@ -778,7 +778,7 @@ export function TeacherSubmissionReviewModal({
           needsExtensionHelp: true,
           text: 'Tiện ích chưa phản hồi để mở tab Gemini (thường do vừa cập nhật/tải lại tiện ích). Cô/thầy bấm F5 tải lại trang web này rồi bấm lại "Chấm bằng AI" nhé!',
         });
-      }, 5000);
+      }, 20000);
 
       window.postMessage(
         {

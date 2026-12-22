@@ -13,6 +13,7 @@ import { computeContentCropBounds, detectSidewaysRotationAngle } from './imageCr
 import { evaluateMcqSubmission, type McqSubmissionSummary } from './mcqSubmissionParser.ts';
 import { getExamVisualPdf } from './draftDb.ts';
 import {
+  extractGoogleDriveFileId,
   loadLocalDriveConfig,
   toProxiedDriveFileUrl,
   toProxiedDriveImageUrl,
@@ -215,7 +216,13 @@ export function probeGeminiExtensionInfo(
     };
     window.addEventListener('message', onMsg);
     window.postMessage({ source: 'TOAN_THCS_APP', type: 'PING_EXTENSION' }, '*');
+    const retryTimer = setTimeout(() => {
+      if (!done) {
+        window.postMessage({ source: 'TOAN_THCS_APP', type: 'PING_EXTENSION' }, '*');
+      }
+    }, Math.max(200, Math.round(timeoutMs / 2)));
     setTimeout(() => {
+      clearTimeout(retryTimer);
       if (!done) {
         window.removeEventListener('message', onMsg);
         resolve({ ready: false, version: null });
@@ -439,14 +446,39 @@ async function loadImageElement(src: string, token: string): Promise<{
   if (!src.startsWith('data:') && !src.startsWith('blob:')) {
     const resolvedSrc = toProxiedDriveImageUrl(src, loadLocalDriveConfig().webhookUrl);
     const isDriveProxy = resolvedSrc.startsWith('/api/storage/gdrive-image');
-    const res = await fetch(
+    const fileId = extractGoogleDriveFileId(src);
+    const candidateUrls = [
       resolvedSrc,
-      token && !isDriveProxy ? { headers: { Authorization: `Bearer ${token}` } } : undefined
-    );
-    if (!res.ok) {
+      ...(fileId
+        ? [
+            `https://lh3.googleusercontent.com/d/${fileId}=w2400`,
+            `https://drive.google.com/uc?export=download&id=${fileId}`,
+          ]
+        : []),
+    ];
+    let blob: Blob | null = null;
+    for (let i = 0; i < candidateUrls.length; i++) {
+      const candidate = candidateUrls[i];
+      const useAuth = i === 0 && token && !isDriveProxy;
+      try {
+        const res = await fetch(
+          candidate,
+          useAuth ? { headers: { Authorization: `Bearer ${token}` } } : undefined
+        );
+        if (res.ok) {
+          const b = await res.blob();
+          if (b.size > 0) {
+            blob = b;
+            break;
+          }
+        }
+      } catch {
+        // Try next candidate URL
+      }
+    }
+    if (!blob) {
       throw new Error('Không thể tải ảnh gốc để ghép.');
     }
-    const blob = await res.blob();
     objectUrl = URL.createObjectURL(blob);
     finalSrc = objectUrl;
   }
@@ -1579,11 +1611,11 @@ export async function buildSubmissionPdfPackage(
   let mergedPdfCount = 0;
   for (const pdfMeta of orderedPdfs) {
     try {
-      const resolvedPdfUrl = toProxiedDriveImageUrl(
+      const resolvedPdfUrl = toProxiedDriveFileUrl(
         pdfMeta.url,
         loadLocalDriveConfig().webhookUrl
       );
-      const isDriveProxy = resolvedPdfUrl.startsWith('/api/storage/gdrive-image');
+      const isDriveProxy = resolvedPdfUrl.startsWith('/api/storage/');
       const res = await fetch(
         resolvedPdfUrl,
         token && !isDriveProxy ? { headers: { Authorization: `Bearer ${token}` } } : undefined
