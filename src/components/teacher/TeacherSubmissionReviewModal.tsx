@@ -244,6 +244,17 @@ export function TeacherSubmissionReviewModal({
         return;
       }
 
+      if (
+        (d.type === 'MATH_GRADING_PROGRESS' ||
+          d.type === 'MATH_GRADING_ERROR' ||
+          d.type === 'MATH_GRADING_RESULT') &&
+        typeof d.jobId === 'string' &&
+        d.jobId.startsWith('batch_') &&
+        d.jobId !== activeJobId
+      ) {
+        return;
+      }
+
       if (d.type === 'MATH_GRADING_PROGRESS') {
         if (d.submissionId === submissionId || (activeJobId && d.jobId === activeJobId)) {
           if (typeof d.message === 'string' && d.message.trim()) {

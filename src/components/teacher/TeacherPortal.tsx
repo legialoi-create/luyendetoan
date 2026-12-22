@@ -75,6 +75,8 @@ import {
 } from '../../lib/geminiManualBridge.ts';
 import { normalizeClassCode } from '../../lib/classUtils.ts';
 
+import { BatchAiGradingPanel, type BatchAiCandidate } from './BatchAiGradingPanel.tsx';
+
 const TeacherDataImportTab = lazy(() =>
   import('./TeacherDataImportTab.tsx').then((m) => ({ default: m.TeacherDataImportTab }))
 );
@@ -271,6 +273,9 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
   const [syncingDualStorage, setSyncingDualStorage] = useState(false);
   const [publishingCatalog, setPublishingCatalog] = useState(false);
   const [batchConfirming, setBatchConfirming] = useState(false);
+  const [batchAiCandidates, setBatchAiCandidates] = useState<BatchAiCandidate[] | null>(null);
+  const [batchAiRunKey, setBatchAiRunKey] = useState(0);
+  const [batchAiRunning, setBatchAiRunning] = useState(false);
   const [dualSyncFeedback, setDualSyncFeedback] = useState<{ ok: boolean; message: string } | null>(
     null
   );
@@ -407,6 +412,23 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
   const awaitingConfirmationCount =
     dashboard?.kpis.awaitingConfirmationCount ??
     ungradedSubmissions.filter((s) => isSubmissionPendingReviewStatus(s.status)).length;
+  const ungradedForAi = useMemo<BatchAiCandidate[]>(
+    () =>
+      submissions
+        .filter(
+          (s) =>
+            !isSubmissionConfirmedStatus(s.status) &&
+            !isSubmissionPendingReviewStatus(s.status)
+        )
+        .map((s) => ({
+          id: s.id,
+          student_name: s.student_name,
+          class_name: s.class_name,
+          exam_id: s.exam_id,
+          exam_title: s.exam_title,
+        })),
+    [submissions]
+  );
 
   async function handleSyncLocalSeedToFirestore() {
     setSyncErr(null);
@@ -573,6 +595,18 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
     } finally {
       setBatchConfirming(false);
     }
+  }
+
+  function handleStartBatchAiGrading() {
+    if (batchAiRunning) return;
+    if (ungradedForAi.length === 0) {
+      setPortalNotice(
+        'Không có bài nào ở trạng thái "Chưa chấm" khớp bộ lọc hiện tại để đưa vào hàng đợi AI.'
+      );
+      return;
+    }
+    setBatchAiCandidates([...ungradedForAi]);
+    setBatchAiRunKey((prev) => prev + 1);
   }
 
   async function handleImportOfflineZipFile(file: File | null) {
@@ -1325,6 +1359,32 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
         </Suspense>
       )}
 
+      {/* Persistent Batch AI Grading Queue Panel (top of Submissions tab, stays mounted across tabs) */}
+      {batchAiCandidates && (
+        <div className={activeTab === 'submissions' ? 'mb-4' : 'hidden'}>
+          <BatchAiGradingPanel
+            token={token}
+            candidates={batchAiCandidates}
+            runKey={batchAiRunKey}
+            isReviewModalOpen={Boolean(reviewingSubmissionId)}
+            onSubmissionGraded={() => {
+              void refreshCore();
+              void loadSubmissions();
+            }}
+            onOpenSubmission={(id) => setReviewingSubmissionId(id)}
+            onViewPendingReview={() => {
+              setActiveTab('submissions');
+              setSubStatusFilter('ai_graded_pending_review');
+            }}
+            onRunningChange={setBatchAiRunning}
+            onClose={() => {
+              setBatchAiCandidates(null);
+              setBatchAiRunning(false);
+            }}
+          />
+        </div>
+      )}
+
       {/* TAB 3: FILTERED SUBMISSIONS LIST (Section L2) */}
       {activeTab === 'submissions' && (
         <div className="space-y-4">
@@ -1337,11 +1397,30 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                     Thông báo: Hiện có {ungradedCount} bài nộp chưa chấm điểm
                   </p>
                   <p className="text-xs text-red-900 mt-0.5">
-                    Hệ thống đã tắt tự động chấm. Bấm &ldquo;Chấm bài&rdquo; ở từng dòng để chấm bằng Skill Gemini hoặc nhập điểm trực tiếp.
+                    Bấm &ldquo;AI chấm tất cả&rdquo; để chạy hàng đợi tự động qua Gemini rồi vào xác nhận sau, hoặc bấm &ldquo;Chấm bài&rdquo; ở từng dòng.
                   </p>
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {(ungradedForAi.length > 0 || batchAiRunning) && (
+                  <button
+                    type="button"
+                    disabled={batchAiRunning}
+                    onClick={handleStartBatchAiGrading}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold whitespace-nowrap disabled:opacity-60 cursor-pointer"
+                  >
+                    {batchAiRunning ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {batchAiRunning
+                        ? 'Đang chạy hàng đợi AI...'
+                        : `AI chấm tất cả (${ungradedForAi.length})`}
+                    </span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() =>

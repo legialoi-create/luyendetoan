@@ -42,6 +42,21 @@ window.addEventListener('message', (event) => {
     return;
   }
 
+  if (data.type === 'CANCEL_MATH_GRADING') {
+    if (isRuntimeAvailable()) {
+      try {
+        chrome.runtime.sendMessage({
+          type: 'CANCEL_GEMINI_JOB',
+          jobId: data.jobId || undefined,
+          error: data.error || 'Đã hủy tác vụ chấm trên Gemini.',
+        });
+      } catch {
+        // Bỏ qua nếu runtime cũ đã bị vô hiệu
+      }
+    }
+    return;
+  }
+
   if (data.type === 'START_MATH_GRADING') {
     if (!isRuntimeAvailable()) {
       const errMsg =
