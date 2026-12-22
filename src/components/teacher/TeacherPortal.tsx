@@ -1013,10 +1013,8 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
           )}
 
           {/* KPI Grid (Section L1) */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
+          <div className="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             {[
-              ['Học sinh 7A5', dashboard.kpis.students7A5, false],
-              ['Học sinh 7A6', dashboard.kpis.students7A6, false],
               ['Tổng học sinh', dashboard.kpis.totalStudents, false],
               ['Tổng bài đã nộp', dashboard.kpis.totalSubmissions, false],
               ['Bài chưa chấm', ungradedCount, ungradedCount > 0],
