@@ -429,6 +429,23 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
         })),
     [submissions]
   );
+  const dashboardUngradedForAi = useMemo<BatchAiCandidate[]>(
+    () =>
+      ungradedSubmissions
+        .filter(
+          (s) =>
+            !isSubmissionConfirmedStatus(s.status) &&
+            !isSubmissionPendingReviewStatus(s.status)
+        )
+        .map((s) => ({
+          id: s.id,
+          student_name: s.student_name,
+          class_name: s.class_name,
+          exam_id: s.exam_id,
+          exam_title: s.exam_title,
+        })),
+    [ungradedSubmissions]
+  );
 
   async function handleSyncLocalSeedToFirestore() {
     setSyncErr(null);
@@ -597,15 +614,17 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
     }
   }
 
-  function handleStartBatchAiGrading() {
+  function handleStartBatchAiGrading(overrideList?: BatchAiCandidate[]) {
     if (batchAiRunning) return;
-    if (ungradedForAi.length === 0) {
+    const list = overrideList ?? ungradedForAi;
+    if (list.length === 0) {
       setPortalNotice(
         'Không có bài nào ở trạng thái "Chưa chấm" khớp bộ lọc hiện tại để đưa vào hàng đợi AI.'
       );
       return;
     }
-    setBatchAiCandidates([...ungradedForAi]);
+    setActiveTab('submissions');
+    setBatchAiCandidates([...list]);
     setBatchAiRunKey((prev) => prev + 1);
   }
 
@@ -1044,6 +1063,46 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <button
                     type="button"
+                    disabled={batchAiRunning || dashboardUngradedForAi.length === 0}
+                    onClick={() => handleStartBatchAiGrading(dashboardUngradedForAi)}
+                    title={
+                      dashboardUngradedForAi.length === 0
+                        ? 'Hiện không có bài mới chưa chấm AI'
+                        : 'Tự động chấm lần lượt tất cả bài chưa chấm qua Gemini'
+                    }
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    {batchAiRunning ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-4 h-4" />
+                    )}
+                    <span>
+                      {batchAiRunning
+                        ? 'Đang chạy hàng đợi AI...'
+                        : `AI chấm tất cả (${dashboardUngradedForAi.length})`}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={batchConfirming || awaitingConfirmationCount === 0}
+                    onClick={() => void handleBatchConfirmHighConfidence()}
+                    title={
+                      awaitingConfirmationCount === 0
+                        ? 'Chưa có bài AI chấm chờ giáo viên xác nhận'
+                        : 'Xác nhận & công bố hàng loạt bài AI đã chấm độ tin cậy cao'
+                    }
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs sm:text-sm font-bold whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    {batchConfirming ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="w-4 h-4" />
+                    )}
+                    <span>Xác nhận hàng loạt ({awaitingConfirmationCount})</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => {
                       setSubStatusFilter('ungraded');
                       setActiveTab('submissions');
@@ -1388,69 +1447,95 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
       {/* TAB 3: FILTERED SUBMISSIONS LIST (Section L2) */}
       {activeTab === 'submissions' && (
         <div className="space-y-4">
-          {ungradedCount > 0 && (
-            <div className="p-4 rounded-2xl bg-red-50 border-2 border-red-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex items-start gap-2.5 text-sm text-red-950">
+          <div
+            className={`p-4 rounded-2xl border-2 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+              ungradedCount > 0
+                ? 'bg-red-50 border-red-300'
+                : 'bg-slate-50 border-slate-200'
+            }`}
+          >
+            <div
+              className={`flex items-start gap-2.5 text-sm ${
+                ungradedCount > 0 ? 'text-red-950' : 'text-slate-800'
+              }`}
+            >
+              {ungradedCount > 0 ? (
                 <AlertTriangle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
-                <div>
-                  <p className="font-bold">
-                    Thông báo: Hiện có {ungradedCount} bài nộp chưa chấm điểm
-                  </p>
-                  <p className="text-xs text-red-900 mt-0.5">
-                    Bấm &ldquo;AI chấm tất cả&rdquo; để chạy hàng đợi tự động qua Gemini rồi vào xác nhận sau, hoặc bấm &ldquo;Chấm bài&rdquo; ở từng dòng.
-                  </p>
-                </div>
-              </div>
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                {(ungradedForAi.length > 0 || batchAiRunning) && (
-                  <button
-                    type="button"
-                    disabled={batchAiRunning}
-                    onClick={handleStartBatchAiGrading}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold whitespace-nowrap disabled:opacity-60 cursor-pointer"
-                  >
-                    {batchAiRunning ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Sparkles className="w-3.5 h-3.5" />
-                    )}
-                    <span>
-                      {batchAiRunning
-                        ? 'Đang chạy hàng đợi AI...'
-                        : `AI chấm tất cả (${ungradedForAi.length})`}
-                    </span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() =>
-                    setSubStatusFilter((prev) =>
-                      prev === 'ai_graded_pending_review' ? '' : 'ai_graded_pending_review'
-                    )
-                  }
-                  className={`px-3.5 py-2 rounded-xl border text-xs font-bold whitespace-nowrap cursor-pointer ${
-                    subStatusFilter === 'ai_graded_pending_review'
-                      ? 'bg-amber-700 border-amber-800 text-white'
-                      : 'bg-white border-amber-300 text-amber-900 hover:bg-amber-100'
+              ) : (
+                <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
+              )}
+              <div>
+                <p className="font-bold">
+                  {ungradedCount > 0
+                    ? `Thông báo: Hiện có ${ungradedCount} bài nộp chưa chấm/công bố`
+                    : 'Tất cả bài nộp đã được chấm & công bố'}
+                </p>
+                <p
+                  className={`text-xs mt-0.5 ${
+                    ungradedCount > 0 ? 'text-red-900' : 'text-slate-600'
                   }`}
                 >
-                  Chờ xác nhận ({awaitingConfirmationCount})
-                </button>
-                {awaitingConfirmationCount > 0 && (
-                  <button
-                    type="button"
-                    disabled={batchConfirming}
-                    onClick={() => void handleBatchConfirmHighConfidence()}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold whitespace-nowrap disabled:opacity-60 cursor-pointer"
-                  >
-                    {batchConfirming ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                    )}
-                    <span>Xác nhận hàng loạt</span>
-                  </button>
+                  Bấm &ldquo;AI chấm tất cả&rdquo; để chạy hàng đợi tự động qua Gemini theo bộ lọc bên dưới rồi bấm &ldquo;Xác nhận hàng loạt&rdquo; hoặc duyệt từng bài.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={batchAiRunning || ungradedForAi.length === 0}
+                onClick={() => handleStartBatchAiGrading()}
+                title={
+                  ungradedForAi.length === 0
+                    ? 'Không có bài chưa chấm khớp bộ lọc hiện tại'
+                    : 'Tự động chấm lần lượt các bài chưa chấm qua Gemini'
+                }
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+              >
+                {batchAiRunning ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
                 )}
+                <span>
+                  {batchAiRunning
+                    ? 'Đang chạy hàng đợi AI...'
+                    : `AI chấm tất cả (${ungradedForAi.length})`}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setSubStatusFilter((prev) =>
+                    prev === 'ai_graded_pending_review' ? '' : 'ai_graded_pending_review'
+                  )
+                }
+                className={`px-3.5 py-2 rounded-xl border text-xs font-bold whitespace-nowrap cursor-pointer ${
+                  subStatusFilter === 'ai_graded_pending_review'
+                    ? 'bg-amber-700 border-amber-800 text-white'
+                    : 'bg-white border-amber-300 text-amber-900 hover:bg-amber-100'
+                }`}
+              >
+                Chờ xác nhận ({awaitingConfirmationCount})
+              </button>
+              <button
+                type="button"
+                disabled={batchConfirming || awaitingConfirmationCount === 0}
+                onClick={() => void handleBatchConfirmHighConfidence()}
+                title={
+                  awaitingConfirmationCount === 0
+                    ? 'Chưa có bài AI chấm chờ giáo viên xác nhận'
+                    : 'Xác nhận & công bố hàng loạt bài AI đã chấm độ tin cậy cao'
+                }
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+              >
+                {batchConfirming ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                )}
+                <span>Xác nhận hàng loạt ({awaitingConfirmationCount})</span>
+              </button>
+              {(ungradedCount > 0 || subStatusFilter === 'ungraded') && (
                 <button
                   type="button"
                   onClick={() =>
@@ -1462,11 +1547,13 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                       : 'bg-white border-red-300 text-red-800 hover:bg-red-100'
                   }`}
                 >
-                  {subStatusFilter === 'ungraded' ? 'Hiện tất cả bài nộp' : `Chỉ xem bài chưa công bố (${ungradedCount})`}
+                  {subStatusFilter === 'ungraded'
+                    ? 'Hiện tất cả bài nộp'
+                    : `Chỉ xem bài chưa công bố (${ungradedCount})`}
                 </button>
-              </div>
+              )}
             </div>
-          )}
+          </div>
 
           <div className="bg-white border border-slate-200 rounded-2xl p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
             <select
