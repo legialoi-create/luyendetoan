@@ -106,8 +106,9 @@ export function TeacherDataImportTab({
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // Grade level selection for Word upload & exam table filter
+  // Grade level selection & append/overwrite mode for Word/PDF upload
   const [uploadGradeLevel, setUploadGradeLevel] = useState<number>(7);
+  const [uploadImportMode, setUploadImportMode] = useState<'append' | 'overwrite'>('append');
   const [examGradeFilter, setExamGradeFilter] = useState<'all' | number>('all');
 
   // Add new class
@@ -306,6 +307,7 @@ export function TeacherDataImportTab({
       const formData = new FormData();
       formData.append('file', file);
       formData.append('gradeLevel', String(uploadGradeLevel));
+      formData.append('importMode', uploadImportMode);
       const res = await apiJson<{
         gradeLevel: number;
         extractedCount: number;
@@ -314,6 +316,8 @@ export function TeacherDataImportTab({
         extractionMode?: 'xml' | 'xml_plus_visual_pdf' | 'visual_pdf';
         visualPdfPageCount?: number;
         visualPdfSaved?: boolean;
+        importMode?: 'append' | 'overwrite';
+        remappedCount?: number;
         aiSummary: string;
         warnings: string[];
       }>(
@@ -334,7 +338,13 @@ export function TeacherDataImportTab({
       const dualNote = res.visualPdfPageCount
         ? ` Đã lưu song song 1 bản LaTeX + 1 bản ảnh PDF đề & đáp án (${res.visualPdfPageCount} trang) để đưa vào chấm AI.`
         : '';
-      const summaryMsg = `[Khối ${res.gradeLevel ?? uploadGradeLevel}] ${modeLabel} được ${res.extractedCount} đề thi và ${res.rubricsCount} đáp án / hướng dẫn chấm từ tệp "${file.name}".${dualNote} ${res.aiSummary || ''}`.trim();
+      const appendNote =
+        (res.importMode ?? uploadImportMode) === 'append'
+          ? res.remappedCount && res.remappedCount > 0
+            ? ` (Chèn thêm, giữ nguyên đề cũ — đã tự đánh số nối tiếp ${res.remappedCount} đề mới.)`
+            : ' (Chèn thêm, giữ nguyên toàn bộ đề cũ.)'
+          : ' (Chế độ ghi đè nếu trùng số đề.)';
+      const summaryMsg = `[Khối ${res.gradeLevel ?? uploadGradeLevel}] ${modeLabel} được ${res.extractedCount} đề thi và ${res.rubricsCount} đáp án / hướng dẫn chấm từ tệp "${file.name}".${appendNote}${dualNote} ${res.aiSummary || ''}`.trim();
       setNotice(summaryMsg);
       setDocxFeedback({ type: 'success', text: summaryMsg });
       setExamGradeFilter(uploadGradeLevel);
@@ -761,6 +771,18 @@ export function TeacherDataImportTab({
                     Khối {g}
                   </option>
                 ))}
+              </select>
+              <select
+                aria-label="Chế độ lưu khi tải đề mới"
+                value={uploadImportMode}
+                disabled={uploadingDocx}
+                onChange={(e) =>
+                  setUploadImportMode(e.target.value === 'overwrite' ? 'overwrite' : 'append')
+                }
+                className="px-2 py-1 rounded-lg bg-white border border-slate-300 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600 cursor-pointer"
+              >
+                <option value="append">Chèn thêm (không đè đề cũ)</option>
+                <option value="overwrite">Ghi đè nếu trùng số đề</option>
               </select>
             </div>
 

@@ -2769,10 +2769,14 @@ export async function importExamsDocxFirestore(formData: FormData): Promise<{
   extractionMode?: 'xml' | 'xml_plus_visual_pdf' | 'visual_pdf';
   visualPdfPageCount?: number;
   visualPdfSaved?: boolean;
+  importMode?: 'append' | 'overwrite';
+  remappedCount?: number;
   aiSummary: string;
   warnings: string[];
 }> {
   const gradeLevel = normalizeGradeLevel(formData.get('gradeLevel'), 7);
+  const rawImportMode = String(formData.get('importMode') || 'append').trim().toLowerCase();
+  const importMode: 'append' | 'overwrite' = rawImportMode === 'overwrite' ? 'overwrite' : 'append';
   const uploadedFile = formData.get('file');
   const uploadedFilename =
     uploadedFile && typeof uploadedFile === 'object' && 'name' in uploadedFile
@@ -3050,6 +3054,83 @@ export async function importExamsDocxFirestore(formData: FormData): Promise<{
     }
   }
 
+  // In default 'append' mode, never overwrite existing exams in this grade level:
+  // remap any colliding examNumber/id to the next unused exam number & fresh id.
+  let remappedCount = 0;
+  if (importMode === 'append') {
+    const existingSnap = await getDocs(
+      query(collection(db, 'exams'), where('gradeLevel', '==', gradeLevel))
+    );
+    const usedIds = new Set<string>();
+    const usedNumbers = new Set<number>();
+    let maxNum = 0;
+    existingSnap.forEach((docSnap) => {
+      usedIds.add(docSnap.id);
+      const data = docSnap.data();
+      const num = Number(data?.examNumber);
+      if (Number.isFinite(num) && num >= 1) {
+        usedNumbers.add(Math.floor(num));
+        if (num > maxNum) maxNum = Math.floor(num);
+      }
+    });
+
+    const allocateNextExamSlot = (): { examNumber: number; id: string } => {
+      let candidateNum = Math.max(1, maxNum + 1);
+      while (usedNumbers.has(candidateNum) && candidateNum < 50) {
+        candidateNum += 1;
+      }
+      if (usedNumbers.has(candidateNum)) {
+        for (let n = 1; n <= 50; n += 1) {
+          if (!usedNumbers.has(n)) {
+            candidateNum = n;
+            break;
+          }
+        }
+      }
+      const numStr = String(Math.min(50, candidateNum)).padStart(2, '0');
+      let candidateId = gradeLevel === 7 ? `de-${numStr}` : `k${gradeLevel}-de-${numStr}`;
+      if (usedIds.has(candidateId)) {
+        const suffix = Math.random().toString(36).slice(2, 6);
+        candidateId = `${candidateId}-${Date.now().toString(36)}-${suffix}`;
+      }
+      usedNumbers.add(candidateNum);
+      usedIds.add(candidateId);
+      if (candidateNum > maxNum) maxNum = candidateNum;
+      return { examNumber: Math.min(50, candidateNum), id: candidateId };
+    };
+
+    for (const exam of parsed.exams) {
+      const requestedNum = Math.max(1, Math.min(50, Number(exam.examNumber) || 1));
+      const requestedId = String(exam.id || '').trim();
+      const collides = !requestedId || usedIds.has(requestedId) || usedNumbers.has(requestedNum);
+      if (collides) {
+        const slot = allocateNextExamSlot();
+        const prevTitle = String(exam.title || '').trim();
+        const isGenericTitle =
+          !prevTitle ||
+          /^Đề\s+(?:ôn\s+luyện|ôn\s+tập|luyện\s+thi|kiểm\s+tra|số)?\s*(?:số\s*)?0?\d+(?:\s*[-–—]\s*Toán\s*[6-9])?$/i.test(
+            prevTitle
+          );
+        exam.id = slot.id;
+        exam.examNumber = slot.examNumber;
+        if (isGenericTitle) {
+          exam.title = `Đề ôn luyện số ${String(slot.examNumber).padStart(2, '0')} – Toán ${gradeLevel}`;
+        }
+        remappedCount += 1;
+      } else {
+        usedIds.add(requestedId);
+        usedNumbers.add(requestedNum);
+        if (requestedNum > maxNum) maxNum = requestedNum;
+      }
+    }
+
+    if (remappedCount > 0) {
+      warningsExtra.push(
+        `Đã tự động chèn nối tiếp ${remappedCount} đề mới với số đề tiếp theo để KHÔNG ghi đè lên các đề cũ của Khối ${gradeLevel}.`
+      );
+    }
+  }
+
   // Save each exam + its isolated teacher-only rubric atomically in Firestore (chunked <= 200 exams per batch)
   let rubricsCount = 0;
   try {
@@ -3210,6 +3291,8 @@ export async function importExamsDocxFirestore(formData: FormData): Promise<{
   await writeAuditLog('teacher', getCurrentTeacherLabel(), 'exams_imported_docx', 'grade', String(gradeLevel), {
     extractedCount: parsed.exams.length,
     rubricsCount,
+    importMode,
+    remappedCount,
     wordFilename: parsed.wordFilename || uploadedFilename,
     extractionMode: effectiveExtractionMode,
     visualPdfPageCount: visualPdfPageCount ?? 0,
@@ -3223,9 +3306,11 @@ export async function importExamsDocxFirestore(formData: FormData): Promise<{
     extractionMode: effectiveExtractionMode,
     visualPdfPageCount,
     visualPdfSaved,
+    importMode,
+    remappedCount,
     aiSummary:
       parsed.aiSummary ||
-      `Đã lưu ${parsed.exams.length} đề và ${rubricsCount} hướng dẫn chấm của Khối ${gradeLevel} lên Firebase Firestore${visualPdfPageCount ? ` kèm bản PDF đề & ĐA (${visualPdfPageCount} trang)` : ''}.`,
+      `Đã lưu ${parsed.exams.length} đề (${importMode === 'append' ? 'chèn thêm, giữ nguyên đề cũ' : 'cho phép ghi đè trùng số'}) và ${rubricsCount} hướng dẫn chấm của Khối ${gradeLevel} lên Firebase Firestore${visualPdfPageCount ? ` kèm bản PDF đề & ĐA (${visualPdfPageCount} trang)` : ''}.`,
     warnings: [...(parsed.warnings || []), ...warningsExtra],
   };
 }
