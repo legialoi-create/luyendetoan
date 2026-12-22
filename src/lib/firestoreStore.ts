@@ -1842,8 +1842,8 @@ export async function submitStudentExamFirestore(
     updatedAt: nowIso,
   };
 
-  // 4. Save student submission ONLY to Google Drive + Google Sheet 03_SoDiem_DuPhong
-  // (ZERO Firestore writes on student submit to prevent hitting Firestore daily quota caps!)
+  // 4. Save student submission metadata to Google Drive FIRST, then mirror to server memory
+  // sequentially with skipDrivePut to avoid creating duplicate ${subId}.json files in Drive.
   onProgress?.({ step: 4, label: 'Đang lưu bài làm và ảnh sang Google Drive...' });
   const metaForDrive: Record<string, unknown> = {
     ...docPayload,
@@ -1853,16 +1853,17 @@ export async function submitStudentExamFirestore(
     pendingFirestoreSync: false,
   };
 
-  const [directMetaRes, serverMirrorRes] = await Promise.all([
-    driveEnabled
-      ? saveSubmissionMetaDirect(
-          metaForDrive,
-          effectiveDriveWebhook,
-          localDriveCfg.backupWebhookUrl
-        )
-      : Promise.resolve({ ok: false }),
-    mirrorSubmissionToDriveServer(metaForDrive).catch(() => ({ ok: false })),
-  ]);
+  const directMetaRes = driveEnabled
+    ? await saveSubmissionMetaDirect(
+        metaForDrive,
+        effectiveDriveWebhook,
+        localDriveCfg.backupWebhookUrl
+      )
+    : { ok: false };
+
+  const serverMirrorRes = await mirrorSubmissionToDriveServer(metaForDrive, {
+    skipDrivePut: Boolean(directMetaRes.ok),
+  }).catch(() => ({ ok: false }));
 
   const driveMetaSaved = Boolean(directMetaRes.ok || serverMirrorRes.ok);
 
@@ -1872,6 +1873,42 @@ export async function submitStudentExamFirestore(
         ? 'Không thể kết nối Google Drive lúc nộp bài. Ảnh đã lưu an toàn vào hàng đợi trình duyệt — em hãy tải ngay Gói nộp bài khẩn cấp (.zip) để gửi cô/thầy phòng hờ!'
         : 'Không thể kết nối Google Drive để lưu bài nộp. Em hãy tải Gói nộp bài khẩn cấp (.zip) để nộp trực tiếp cho giáo viên.'
     );
+  }
+
+  // 5. Best-effort compact metadata record in Firestore (NO base64 blobs — ~2-3 KB) so the
+  // teacher list and student lookup stay instant even when Google Drive is slow or cold.
+  try {
+    const cleanFsPayload = buildFirestoreSubmissionCreatePayload(
+      {
+        ...docPayload,
+        status: status === 'pending_media_sync' ? 'pending_media_sync' : 'submitted',
+        aiEssayScore: null,
+        aiTotalScore: null,
+        finalEssayScore: null,
+        finalTotalScore: null,
+        confirmedBy: null,
+        confirmedAt: null,
+        teacherConfirmedBy: null,
+        teacherConfirmedAt: null,
+      },
+      nowIso
+    );
+    const lookupId = buildSubmissionLookupId(className, safeStudentNumericId, examId);
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'submissions', submissionId), cleanFsPayload);
+    batch.set(doc(db, 'submissionLookup', lookupId), {
+      id: lookupId,
+      submissionId,
+      className: normalizeClassCode(className),
+      studentId: safeStudentNumericId,
+      examId,
+      submittedAt: nowIso,
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (fsErr) {
+    // Non-fatal: submission is already safely saved on Google Drive.
+    console.warn('Best-effort Firestore submission index skipped:', fsErr);
   }
 
   invalidateAdminSubmissionsCache();
@@ -2189,30 +2226,41 @@ async function fetchAllAdminSubmissions(): Promise<FirestoreSubmissionDoc[]> {
 
   let firestoreList: FirestoreSubmissionDoc[] = [];
   let firestoreFailed = false;
-  try {
-    const snap = await getDocs(query(collection(db, 'submissions'), limit(500)));
-    firestoreList = snap.docs.map((s) => s.data() as FirestoreSubmissionDoc);
-  } catch (err) {
-    if (!isQuotaOrNetworkFirestoreError(err)) {
-      handleFirestoreError(err, OperationType.LIST, 'submissions');
+  let driveList: Array<Record<string, unknown>> = [];
+  let driveOk = false;
+
+  const [fsOutcome, driveOutcome] = await Promise.all([
+    getDocs(query(collection(db, 'submissions'), limit(500)))
+      .then((snap) => ({ ok: true as const, docs: snap.docs.map((s) => s.data() as FirestoreSubmissionDoc) }))
+      .catch((err: unknown) => ({ ok: false as const, err })),
+    listDriveSubmissionsFromServer().catch(() => ({
+      ok: false,
+      submissions: [] as Array<Record<string, unknown>>,
+      driveCount: 0,
+      timedOutOrFailed: true,
+    })),
+  ]);
+
+  if (fsOutcome.ok) {
+    firestoreList = fsOutcome.docs;
+  } else {
+    if (!isQuotaOrNetworkFirestoreError(fsOutcome.err)) {
+      handleFirestoreError(fsOutcome.err, OperationType.LIST, 'submissions');
     }
     firestoreFailed = true;
   }
 
-  let driveList: Array<Record<string, unknown>> = [];
-  try {
-    const res = await listDriveSubmissionsFromServer();
-    driveList = res.submissions || [];
-  } catch {
-    driveList = [];
-  }
+  driveList = driveOutcome.submissions || [];
+  driveOk = Boolean(driveOutcome.ok && !driveOutcome.timedOutOrFailed);
 
   if (firestoreFailed && driveList.length === 0) {
     throw new Error('Không thể tải danh sách bài nộp từ Firestore hoặc Google Drive.');
   }
 
   const merged = mergeSubmissionListsPreferBetter(firestoreList, driveList);
-  adminSubmissionsMemCache = { ts: now, data: merged };
+  if (driveOk) {
+    adminSubmissionsMemCache = { ts: now, data: merged };
+  }
   return merged;
 }
 
@@ -6615,25 +6663,32 @@ export async function syncDualStorageNowFirestore(): Promise<{
     errors.push(`Đọc hàng đợi Drive v3: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  // 2b. Push legacy Drive submissions with pendingFirestoreSync=true -> Firestore
+  // 2b. Push Drive submissions with pendingFirestoreSync=true OR missing from Firestore -> Firestore
   try {
-    const { submissions: driveSubs } = await listDriveSubmissionsFromServer();
+    const [driveRes, fsSnap] = await Promise.all([
+      listDriveSubmissionsFromServer({ force: true }),
+      getDocs(query(collection(db, 'submissions'), limit(500))),
+    ]);
+    const driveSubs = driveRes.submissions || [];
+    const existingFsIds = new Set(fsSnap.docs.map((d) => d.id));
     for (const raw of driveSubs) {
       const item = raw as Record<string, unknown> & { pendingFirestoreSync?: boolean };
-      if (!item.pendingFirestoreSync || !item.id) continue;
-      const subId = String(item.id);
+      const subId = String(item.id || '').trim();
+      if (!subId) continue;
+      const shouldPush = Boolean(item.pendingFirestoreSync) || !existingFsIds.has(subId);
+      if (!shouldPush) continue;
       try {
         const subRef = doc(db, 'submissions', subId);
-        const existingSnap = await getDoc(subRef);
         const nowIso = new Date().toISOString();
         const batch = writeBatch(db);
-        if (existingSnap.exists()) {
+        if (existingFsIds.has(subId)) {
           const clean = buildFirestoreSubmissionCreatePayload({ ...item, id: subId }, nowIso);
           delete clean.id;
           delete clean.createdAt;
           batch.update(subRef, clean);
         } else {
           batch.set(subRef, buildFirestoreSubmissionCreatePayload({ ...item, id: subId }, nowIso));
+          existingFsIds.add(subId);
         }
         const lookupId = buildSubmissionLookupId(
           String(item.className || ''),
@@ -6650,24 +6705,18 @@ export async function syncDualStorageNowFirestore(): Promise<{
           updatedAt: serverTimestamp(),
         });
         await batch.commit();
-        await mirrorSubmissionToDriveServer({ ...item, pendingFirestoreSync: false });
+        if (item.pendingFirestoreSync) {
+          await mirrorSubmissionToDriveServer({ ...item, pendingFirestoreSync: false });
+        }
         pushedDriveToFirestore++;
       } catch (subErr) {
         errors.push(`Bài ${subId}: ${subErr instanceof Error ? subErr.message : String(subErr)}`);
       }
     }
-  } catch (err) {
-    errors.push(`Đọc hàng đợi Drive: ${err instanceof Error ? err.message : String(err)}`);
-  }
 
-  // 3. Mirror recent Firestore submissions -> Drive Sheets & JSON backup if not yet mirrored
-  try {
-    const [fsSnap, driveRes] = await Promise.all([
-      getDocs(query(collection(db, 'submissions'), limit(120))),
-      listDriveSubmissionsFromServer().catch(() => ({ ok: false, submissions: [] })),
-    ]);
+    // 3. Mirror recent Firestore submissions -> Drive Sheets & JSON backup if not yet mirrored
     const existingDriveIds = new Set(
-      (driveRes.submissions || []).map((s) => String((s as { id?: string }).id || ''))
+      driveSubs.map((s) => String((s as { id?: string }).id || ''))
     );
     for (const fsDoc of fsSnap.docs) {
       const data = fsDoc.data() as FirestoreSubmissionDoc;
@@ -6681,7 +6730,7 @@ export async function syncDualStorageNowFirestore(): Promise<{
       if (mirrorRes.ok) mirroredFirestoreToDrive++;
     }
   } catch (err) {
-    errors.push(`Sao lưu Firestore -> Drive: ${err instanceof Error ? err.message : String(err)}`);
+    errors.push(`Đồng bộ Drive ↔ Firestore: ${err instanceof Error ? err.message : String(err)}`);
   }
 
   invalidateAdminSubmissionsCache();

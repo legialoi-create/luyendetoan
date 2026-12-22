@@ -2803,6 +2803,38 @@ const PUBLIC_CATALOG_TTL_MS = 60_000;
 let memPublicCatalog: CachedPublicCatalogEntry | null = null;
 let memTeacherMirror: { updatedMs: number; mirror: Record<string, unknown> } | null = null;
 const memDriveSubmissions = new Map<string, { updatedMs: number; data: Record<string, unknown> }>();
+const DRIVE_LIST_CACHE_TTL_MS = 35_000;
+let lastDriveListFetchMs = 0;
+let lastDriveListCount = 0;
+let driveListInFlight: Promise<{
+  ok: boolean;
+  driveCount: number;
+  timedOutOrFailed: boolean;
+}> | null = null;
+
+function getServerSubmissionRank(status: unknown): number {
+  const s = String(status || '');
+  if (s === 'confirmed_published' || s === 'confirmed') return 3;
+  if (s === 'ai_graded_pending_review' || s === 'awaiting_confirmation' || s === 'needs_teacher_review') return 2;
+  return 1;
+}
+
+function pickBetterSubmissionRecord(
+  existing: Record<string, unknown> | undefined,
+  candidate: Record<string, unknown>
+): Record<string, unknown> {
+  if (!existing) return candidate;
+  const existingRank = getServerSubmissionRank(existing.status);
+  const candRank = getServerSubmissionRank(candidate.status);
+  if (candRank > existingRank) return candidate;
+  if (candRank < existingRank) return existing;
+  const existingTs = String(existing.updatedAt || existing.confirmedAt || existing.submittedAt || '');
+  const candTs = String(candidate.updatedAt || candidate.confirmedAt || candidate.submittedAt || '');
+  if (Boolean(candidate.pendingFirestoreSync) && !Boolean(existing.pendingFirestoreSync)) {
+    return candidate;
+  }
+  return candTs >= existingTs ? candidate : existing;
+}
 
 const BOOTSTRAPPED_ADMIN_EMAILS = new Set(['legialoi@gmail.com', 'thuyloi1979@gmail.com']);
 const verifiedFirebaseTokenCache = new Map<string, { expMs: number; email: string; uid: string }>();
@@ -2997,8 +3029,8 @@ async function driveGetJsonSafe(
 async function driveListJsonSafe(
   webhookUrl: string,
   folder: string,
-  maxItems = 100
-): Promise<Array<Record<string, unknown>>> {
+  maxItems = 500
+): Promise<{ ok: boolean; items: Array<Record<string, unknown>> }> {
   try {
     const qs = new URLSearchParams({
       action: 'listJson',
@@ -3007,20 +3039,22 @@ async function driveListJsonSafe(
     });
     const resp = await fetch(`${webhookUrl}?${qs.toString()}`, {
       redirect: 'follow',
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(55000),
     });
+    if (!resp.ok) return { ok: false, items: [] };
     const data = (await resp.json().catch(() => null)) as {
       ok?: boolean;
       items?: Array<{ data?: Record<string, unknown> }>;
     } | null;
     if (data?.ok && Array.isArray(data.items)) {
-      return data.items
+      const items = data.items
         .map((it) => it.data)
         .filter((d): d is Record<string, unknown> => Boolean(d && typeof d === 'object'));
+      return { ok: true, items };
     }
-    return [];
+    return { ok: false, items: [] };
   } catch {
-    return [];
+    return { ok: false, items: [] };
   }
 }
 
@@ -3095,6 +3129,7 @@ app.post('/api/storage/public-catalog', async (req, res) => {
 
 app.post('/api/storage/drive-submission', async (req, res) => {
   const webhookUrl = parseValidDriveWebhook(req.body?.webhookUrl);
+  const skipDrivePut = Boolean(req.body?.skipDrivePut);
   const sub = req.body?.submission;
   if (!sub || typeof sub !== 'object' || typeof (sub as { id?: unknown }).id !== 'string') {
     res.status(400).json({ ok: false, error: 'Thiếu dữ liệu bài nộp hợp lệ.' });
@@ -3111,8 +3146,8 @@ app.post('/api/storage/drive-submission', async (req, res) => {
   const merged = { ...prev, ...subObj, id: subId };
   memDriveSubmissions.set(subId, { updatedMs: Date.now(), data: merged });
 
-  let syncedToDrive = false;
-  if (webhookUrl) {
+  let syncedToDrive = skipDrivePut;
+  if (webhookUrl && !skipDrivePut) {
     const syncRes = await drivePutJsonSafe(webhookUrl, '_submissions', `${subId}.json`, merged);
     syncedToDrive = syncRes.syncedToDrive;
   }
@@ -3148,28 +3183,53 @@ app.get('/api/storage/drive-submission', async (req, res) => {
 
 app.get('/api/storage/drive-submissions', async (req, res) => {
   const webhookUrl = parseValidDriveWebhook(req.query.webhook);
-  const byId = new Map<string, Record<string, unknown>>();
-  for (const [id, entry] of memDriveSubmissions.entries()) {
-    byId.set(id, entry.data);
+  const force = req.query.force === '1' || req.query.force === 'true';
+  const now = Date.now();
+
+  let driveCount = lastDriveListCount;
+  let driveOk = true;
+  let timedOutOrFailed = false;
+
+  if (webhookUrl && (force || !lastDriveListFetchMs || now - lastDriveListFetchMs > DRIVE_LIST_CACHE_TTL_MS)) {
+    if (!driveListInFlight) {
+      driveListInFlight = (async () => {
+        const result = await driveListJsonSafe(webhookUrl, '_submissions', 500);
+        if (result.ok) {
+          const ts = Date.now();
+          for (const item of result.items) {
+            const id = typeof item.id === 'string'
+              ? item.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)
+              : '';
+            if (!id) continue;
+            const prev = memDriveSubmissions.get(id)?.data;
+            const best = pickBetterSubmissionRecord(prev, { ...item, id });
+            memDriveSubmissions.set(id, { updatedMs: ts, data: best });
+          }
+          lastDriveListFetchMs = ts;
+          lastDriveListCount = result.items.length;
+          return { ok: true, driveCount: result.items.length, timedOutOrFailed: false };
+        }
+        return { ok: false, driveCount: lastDriveListCount, timedOutOrFailed: true };
+      })().finally(() => {
+        driveListInFlight = null;
+      });
+    }
+    const syncRes = await driveListInFlight;
+    driveCount = syncRes.driveCount;
+    driveOk = syncRes.ok;
+    timedOutOrFailed = syncRes.timedOutOrFailed;
   }
 
-  let driveCount = 0;
-  if (webhookUrl) {
-    const driveItems = await driveListJsonSafe(webhookUrl, '_submissions', 500);
-    driveCount = driveItems.length;
-    for (const item of driveItems) {
-      const id = typeof item.id === 'string' ? item.id : '';
-      if (id && !byId.has(id)) {
-        byId.set(id, item);
-        memDriveSubmissions.set(id, { updatedMs: Date.now(), data: item });
-      }
-    }
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const [id, entry] of memDriveSubmissions.entries()) {
+    const prev = byId.get(id);
+    byId.set(id, pickBetterSubmissionRecord(prev, entry.data));
   }
 
   const list = Array.from(byId.values()).sort((a, b) =>
     String(b.submittedAt || '').localeCompare(String(a.submittedAt || ''))
   );
-  res.json({ submissions: list, driveCount });
+  res.json({ ok: driveOk, submissions: list, driveCount, timedOutOrFailed });
 });
 
 app.delete('/api/storage/drive-submission/:id', async (req, res) => {
@@ -3257,7 +3317,7 @@ app.get('/api/storage/exam-visual', async (req, res) => {
       byId.set(id, entry.data);
     }
     if (webhookUrl) {
-      const items = await driveListJsonSafe(webhookUrl, EXAM_VISUAL_DRIVE_FOLDER, 200);
+      const { items } = await driveListJsonSafe(webhookUrl, EXAM_VISUAL_DRIVE_FOLDER, 200);
       for (const item of items) {
         const id = sanitizeExamVisualId(item.examId);
         if (id && !byId.has(id)) {

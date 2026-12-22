@@ -150,13 +150,27 @@ function upsertBackupSheetRow_(root, meta, folderUrl) {
 function saveOrUpdateJsonFile_(folder, fileName, jsonObj) {
   var safeJsonName = String(fileName || 'data.json').replace(/[\\\\/:*?"<>|]/g, '_').slice(0, 120);
   var jsonStr = typeof jsonObj === 'string' ? jsonObj : JSON.stringify(jsonObj || {});
-  var existing = findFileInFolder_(folder, safeJsonName);
-  if (existing) {
-    existing.setContent(jsonStr);
-    return existing;
+  var lock = LockService.getScriptLock();
+  var locked = false;
+  try {
+    locked = lock.tryLock(8000);
+    var it = folder.getFilesByName(safeJsonName);
+    var first = null;
+    while (it.hasNext()) {
+      var f = it.next();
+      if (!first) {
+        first = f;
+        first.setContent(jsonStr);
+      } else {
+        try { f.setTrashed(true); } catch (ignore) {}
+      }
+    }
+    if (first) return first;
+    var jsonBlob = Utilities.newBlob(jsonStr, 'application/json; charset=utf-8', safeJsonName);
+    return folder.createFile(jsonBlob);
+  } finally {
+    if (locked) lock.releaseLock();
   }
-  var jsonBlob = Utilities.newBlob(jsonStr, 'application/json; charset=utf-8', safeJsonName);
-  return folder.createFile(jsonBlob);
 }
 
 function jsonOut_(obj) {
@@ -1192,7 +1206,8 @@ export async function pushPublicCatalogSnapshotToServer(
 }
 
 export async function mirrorSubmissionToDriveServer(
-  submission: Record<string, unknown>
+  submission: Record<string, unknown>,
+  options?: { skipDrivePut?: boolean }
 ): Promise<{ ok: boolean; syncedToDrive?: boolean }> {
   try {
     const cfg = loadLocalDriveConfig();
@@ -1202,6 +1217,7 @@ export async function mirrorSubmissionToDriveServer(
       body: JSON.stringify({
         webhookUrl: cfg.webhookUrl,
         submission,
+        ...(options?.skipDrivePut ? { skipDrivePut: true } : {}),
       }),
     });
     if (!res.ok) return { ok: false };
@@ -1229,27 +1245,45 @@ export async function fetchDriveSubmissionById(
   }
 }
 
-export async function listDriveSubmissionsFromServer(): Promise<{
+export async function listDriveSubmissionsFromServer(
+  options?: { force?: boolean }
+): Promise<{
+  ok: boolean;
   submissions: Array<Record<string, unknown>>;
   driveCount: number;
+  timedOutOrFailed?: boolean;
 }> {
   try {
     const cfg = loadLocalDriveConfig();
-    const qs = isValidGoogleDriveWebhookUrl(cfg.webhookUrl)
-      ? `?webhook=${encodeURIComponent(cfg.webhookUrl)}`
-      : '';
-    const res = await fetch(`/api/storage/drive-submissions${qs}`);
-    if (!res.ok) return { submissions: [], driveCount: 0 };
+    const params = new URLSearchParams();
+    if (isValidGoogleDriveWebhookUrl(cfg.webhookUrl)) {
+      params.set('webhook', cfg.webhookUrl);
+    }
+    if (options?.force) {
+      params.set('force', '1');
+    }
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    const res = await fetch(`/api/storage/drive-submissions${qs}`, {
+      signal: AbortSignal.timeout(58000),
+    });
+    if (!res.ok) {
+      return { ok: false, submissions: [], driveCount: 0, timedOutOrFailed: true };
+    }
     const data = (await res.json()) as {
+      ok?: boolean;
       submissions?: Array<Record<string, unknown>>;
       driveCount?: number;
+      timedOutOrFailed?: boolean;
     };
+    const isOk = data.ok !== false && !data.timedOutOrFailed;
     return {
+      ok: isOk,
       submissions: Array.isArray(data.submissions) ? data.submissions : [],
       driveCount: Number(data.driveCount) || 0,
+      timedOutOrFailed: Boolean(data.timedOutOrFailed),
     };
   } catch {
-    return { submissions: [], driveCount: 0 };
+    return { ok: false, submissions: [], driveCount: 0, timedOutOrFailed: true };
   }
 }
 
