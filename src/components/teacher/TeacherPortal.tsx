@@ -1415,6 +1415,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
             classes={classes}
             exams={exams}
             preferredClass={preferredGradebookClass}
+            onPreferredClassConsumed={() => setPreferredGradebookClass(null)}
             onOpenSubmission={(id) => setReviewingSubmissionId(id)}
             onAddClass={openAddClassModal}
             onDeleteClass={(cls) => {

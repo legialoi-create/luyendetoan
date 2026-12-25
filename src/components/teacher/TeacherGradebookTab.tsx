@@ -16,6 +16,7 @@ interface TeacherGradebookTabProps {
   classes: ClassInfo[];
   exams: TeacherExam[];
   preferredClass?: string | null;
+  onPreferredClassConsumed?: () => void;
   onOpenSubmission: (submissionId: string) => void;
   onAddClass?: () => void;
   onDeleteClass?: (cls: ClassInfo) => void;
@@ -34,6 +35,7 @@ export function TeacherGradebookTab({
   classes,
   exams,
   preferredClass,
+  onPreferredClassConsumed,
   onOpenSubmission,
   onAddClass,
   onDeleteClass,
@@ -67,7 +69,15 @@ export function TeacherGradebookTab({
   );
 
   useEffect(() => {
-    const next = getNextSelectedClassAfterChange(classes, selectedClass, preferredClass);
+    if (preferredClass && classes.some((c) => c.name === preferredClass)) {
+      setSelectedClass(preferredClass);
+      onPreferredClassConsumed?.();
+    }
+  }, [preferredClass, classes, onPreferredClassConsumed]);
+
+  useEffect(() => {
+    if (preferredClass && classes.some((c) => c.name === preferredClass)) return;
+    const next = getNextSelectedClassAfterChange(classes, selectedClass, null);
     if (next !== selectedClass) {
       setSelectedClass(next);
     }
@@ -201,7 +211,10 @@ export function TeacherGradebookTab({
                   <button
                     key={cls.name}
                     type="button"
-                    onClick={() => setSelectedClass(cls.name)}
+                    onClick={() => {
+                      setSelectedClass(cls.name);
+                      onPreferredClassConsumed?.();
+                    }}
                     className={`px-4 py-2 rounded-lg text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       selectedClass === cls.name
                         ? 'bg-white text-blue-800 shadow-sm'
