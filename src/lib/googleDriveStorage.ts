@@ -1316,7 +1316,7 @@ async function fetchDriveSubmissionsDirectBrowser(webhookUrl: string): Promise<{
     });
     const resp = await fetch(`${webhookUrl}?${qs.toString()}`, {
       redirect: 'follow',
-      signal: AbortSignal.timeout(110_000),
+      signal: AbortSignal.timeout(120_000),
     });
     if (!resp.ok) {
       return { ok: false, submissions: [], driveCount: 0, timedOutOrFailed: true };
@@ -1341,7 +1341,7 @@ async function fetchDriveSubmissionsDirectBrowser(webhookUrl: string): Promise<{
 }
 
 export async function listDriveSubmissionsFromServer(
-  options?: { force?: boolean }
+  options?: { force?: boolean; cacheOnly?: boolean }
 ): Promise<{
   ok: boolean;
   submissions: Array<Record<string, unknown>>;
@@ -1349,14 +1349,48 @@ export async function listDriveSubmissionsFromServer(
   timedOutOrFailed?: boolean;
 }> {
   const force = Boolean(options?.force);
+  const cacheOnly = Boolean(options?.cacheOnly);
   const now = Date.now();
-  if (!force && clientDriveListCache && now - clientDriveListCache.ts < CLIENT_DRIVE_LIST_CACHE_TTL_MS) {
+  if (
+    !force &&
+    clientDriveListCache &&
+    (cacheOnly || now - clientDriveListCache.ts < CLIENT_DRIVE_LIST_CACHE_TTL_MS)
+  ) {
     return {
       ok: true,
       submissions: clientDriveListCache.submissions,
       driveCount: clientDriveListCache.driveCount,
       timedOutOrFailed: false,
     };
+  }
+
+  // Fast <50ms probe of server RAM cache before deciding whether to scan Drive
+  const probeServerCache = async () => {
+    try {
+      const res = await fetch('/api/storage/drive-submissions?cacheOnly=1', {
+        signal: AbortSignal.timeout(4_000),
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as {
+        ok?: boolean;
+        submissions?: Array<Record<string, unknown>>;
+        driveCount?: number;
+      };
+      const subs = Array.isArray(data.submissions) ? data.submissions : [];
+      const cnt = Number(data.driveCount) || subs.length;
+      if (subs.length > 0) {
+        clientDriveListCache = { ts: Date.now(), submissions: subs, driveCount: cnt };
+        return { ok: true, submissions: subs, driveCount: cnt, timedOutOrFailed: false };
+      }
+    } catch {
+      // Cache-only probe must never block UI
+    }
+    return null;
+  };
+
+  if (cacheOnly) {
+    const cached = await probeServerCache();
+    return cached || { ok: true, submissions: [], driveCount: 0, timedOutOrFailed: false };
   }
 
   if (clientDriveListInFlight) {
@@ -1366,17 +1400,32 @@ export async function listDriveSubmissionsFromServer(
   clientDriveListInFlight = (async () => {
     const cfg = loadLocalDriveConfig();
     const webhookUrl = isValidGoogleDriveWebhookUrl(cfg.webhookUrl) ? cfg.webhookUrl : '';
-    let serverSubmissions: Array<Record<string, unknown>> = [];
-    let serverDriveCount = 0;
 
+    if (!force) {
+      const warmServer = await probeServerCache();
+      if (warmServer && warmServer.submissions.length > 0) {
+        return warmServer;
+      }
+    }
+
+    // Go directly from browser to Google Apps Script (CORS *, avoids 55s server / 60s Vercel timeout double-wait)
+    if (webhookUrl) {
+      const direct = await fetchDriveSubmissionsDirectBrowser(webhookUrl);
+      if (direct.ok) {
+        clientDriveListCache = {
+          ts: Date.now(),
+          submissions: direct.submissions,
+          driveCount: direct.driveCount,
+        };
+        return direct;
+      }
+    }
+
+    // Fallback to server proxy only if direct browser call failed
     try {
       const params = new URLSearchParams();
-      if (webhookUrl) {
-        params.set('webhook', webhookUrl);
-      }
-      if (force) {
-        params.set('force', '1');
-      }
+      if (webhookUrl) params.set('webhook', webhookUrl);
+      if (force) params.set('force', '1');
       const qs = params.toString() ? `?${params.toString()}` : '';
       const res = await fetch(`/api/storage/drive-submissions${qs}`, {
         signal: AbortSignal.timeout(58_000),
@@ -1388,38 +1437,24 @@ export async function listDriveSubmissionsFromServer(
           driveCount?: number;
           timedOutOrFailed?: boolean;
         };
-        serverSubmissions = Array.isArray(data.submissions) ? data.submissions : [];
-        serverDriveCount = Number(data.driveCount) || serverSubmissions.length;
-        const isOk = data.ok !== false && !data.timedOutOrFailed;
-        if (isOk) {
+        const serverSubmissions = Array.isArray(data.submissions) ? data.submissions : [];
+        const serverDriveCount = Number(data.driveCount) || serverSubmissions.length;
+        if (serverSubmissions.length > 0) {
           clientDriveListCache = {
             ts: Date.now(),
             submissions: serverSubmissions,
             driveCount: serverDriveCount,
           };
           return {
-            ok: true,
+            ok: data.ok !== false && !data.timedOutOrFailed,
             submissions: serverSubmissions,
             driveCount: serverDriveCount,
-            timedOutOrFailed: false,
+            timedOutOrFailed: Boolean(data.timedOutOrFailed),
           };
         }
       }
     } catch {
-      // Server proxy timed out or hit Vercel 60s limit — fall back to direct browser call below
-    }
-
-    // Fallback: call Google Apps Script directly from browser (CORS *, no 60s Vercel limit)
-    if (webhookUrl) {
-      const direct = await fetchDriveSubmissionsDirectBrowser(webhookUrl);
-      if (direct.ok) {
-        clientDriveListCache = {
-          ts: Date.now(),
-          submissions: direct.submissions,
-          driveCount: direct.driveCount,
-        };
-        return direct;
-      }
+      // ignore
     }
 
     if (clientDriveListCache) {
@@ -1433,8 +1468,8 @@ export async function listDriveSubmissionsFromServer(
 
     return {
       ok: false,
-      submissions: serverSubmissions,
-      driveCount: serverDriveCount,
+      submissions: [],
+      driveCount: 0,
       timedOutOrFailed: true,
     };
   })().finally(() => {
@@ -1585,6 +1620,10 @@ export async function uploadExamVisualPdfDirect(
   }
 }
 
+const EXAM_VISUAL_CLIENT_CACHE_TTL_MS = 300_000;
+let examVisualListClientCache: { ts: number; items: ExamVisualMeta[] } | null = null;
+const examVisualByIdClientCache = new Map<string, { ts: number; meta: ExamVisualMeta | null }>();
+
 export async function saveExamVisualMetaOnServer(
   idToken: string | null,
   meta: ExamVisualMeta
@@ -1604,6 +1643,8 @@ export async function saveExamVisualMetaOnServer(
       }),
     });
     if (!res.ok) return { ok: false };
+    examVisualByIdClientCache.set(meta.examId, { ts: Date.now(), meta });
+    examVisualListClientCache = null;
     return (await res.json()) as { ok: boolean; syncedToDrive?: boolean };
   } catch {
     return { ok: false };
@@ -1615,6 +1656,10 @@ export async function fetchExamVisualMetaFromServer(
   examId: string
 ): Promise<ExamVisualMeta | null> {
   if (!idToken || !examId) return null;
+  const cached = examVisualByIdClientCache.get(examId);
+  if (cached && Date.now() - cached.ts < EXAM_VISUAL_CLIENT_CACHE_TTL_MS) {
+    return cached.meta;
+  }
   try {
     const cfg = loadLocalDriveConfig();
     const qs = new URLSearchParams({ examId });
@@ -1624,10 +1669,13 @@ export async function fetchExamVisualMetaFromServer(
     const res = await fetch(`/api/storage/exam-visual?${qs.toString()}`, {
       method: 'GET',
       headers: { Authorization: `Bearer ${idToken}` },
+      signal: AbortSignal.timeout(8_000),
     });
     if (!res.ok) return null;
     const data = (await res.json()) as { available?: boolean; meta?: ExamVisualMeta };
-    return data.available && data.meta ? data.meta : null;
+    const meta = data.available && data.meta ? data.meta : null;
+    examVisualByIdClientCache.set(examId, { ts: Date.now(), meta });
+    return meta;
   } catch {
     return null;
   }
@@ -1637,6 +1685,12 @@ export async function listExamVisualMetasFromServer(
   idToken: string | null
 ): Promise<ExamVisualMeta[]> {
   if (!idToken) return [];
+  if (
+    examVisualListClientCache &&
+    Date.now() - examVisualListClientCache.ts < EXAM_VISUAL_CLIENT_CACHE_TTL_MS
+  ) {
+    return examVisualListClientCache.items;
+  }
   try {
     const cfg = loadLocalDriveConfig();
     const qs = new URLSearchParams({ list: '1' });
@@ -1646,16 +1700,28 @@ export async function listExamVisualMetasFromServer(
     const res = await fetch(`/api/storage/exam-visual?${qs.toString()}`, {
       method: 'GET',
       headers: { Authorization: `Bearer ${idToken}` },
+      signal: AbortSignal.timeout(12_000),
     });
-    if (!res.ok) return [];
+    if (!res.ok) return examVisualListClientCache?.items || [];
     const data = (await res.json()) as {
       items?: ExamVisualMeta[];
       metas?: ExamVisualMeta[];
     };
-    if (Array.isArray(data.items)) return data.items;
-    return Array.isArray(data.metas) ? data.metas : [];
+    const items = Array.isArray(data.items)
+      ? data.items
+      : Array.isArray(data.metas)
+        ? data.metas
+        : [];
+    const ts = Date.now();
+    examVisualListClientCache = { ts, items };
+    for (const item of items) {
+      if (item?.examId) {
+        examVisualByIdClientCache.set(item.examId, { ts, meta: item });
+      }
+    }
+    return items;
   } catch {
-    return [];
+    return examVisualListClientCache?.items || [];
   }
 }
 
@@ -1673,6 +1739,10 @@ export async function deleteExamVisualMetaOnServer(
       method: 'DELETE',
       headers: { Authorization: `Bearer ${idToken}` },
     });
+    if (res.ok) {
+      examVisualByIdClientCache.delete(examId);
+      examVisualListClientCache = null;
+    }
     return res.ok;
   } catch {
     return false;

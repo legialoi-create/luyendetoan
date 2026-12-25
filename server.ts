@@ -3184,6 +3184,7 @@ app.get('/api/storage/drive-submission', async (req, res) => {
 app.get('/api/storage/drive-submissions', async (req, res) => {
   const webhookUrl = parseValidDriveWebhook(req.query.webhook);
   const force = req.query.force === '1' || req.query.force === 'true';
+  const cacheOnly = req.query.cacheOnly === '1' || req.query.cacheOnly === 'true';
   const now = Date.now();
 
   let driveCount = lastDriveListCount;
@@ -3193,7 +3194,7 @@ app.get('/api/storage/drive-submissions', async (req, res) => {
   const isCacheExpired = !lastDriveListFetchMs || now - lastDriveListFetchMs > DRIVE_LIST_CACHE_TTL_MS;
   const hasWarmCache = memDriveSubmissions.size > 0 && lastDriveListFetchMs > 0;
 
-  if (webhookUrl && (force || isCacheExpired)) {
+  if (!cacheOnly && webhookUrl && (force || isCacheExpired)) {
     if (!driveListInFlight) {
       driveListInFlight = (async () => {
         const result = await driveListJsonSafe(webhookUrl, '_submissions', 500);
@@ -3305,7 +3306,10 @@ app.post('/api/storage/teacher-mirror', async (req, res) => {
 });
 
 const EXAM_VISUAL_DRIVE_FOLDER = '04_DeThi_AnhPDF';
+const EXAM_VISUAL_LIST_CACHE_TTL_MS = 300_000;
 const memExamVisuals = new Map<string, { updatedMs: number; data: Record<string, unknown> }>();
+let lastExamVisualListFetchMs = 0;
+let examVisualListInFlight: Promise<void> | null = null;
 
 function sanitizeExamVisualId(raw: unknown): string {
   return String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
@@ -3320,21 +3324,35 @@ app.get('/api/storage/exam-visual', async (req, res) => {
   const webhookUrl = parseValidDriveWebhook(req.query.webhook);
 
   if (String(req.query.list || '') === '1') {
-    const byId = new Map<string, Record<string, unknown>>();
-    for (const [id, entry] of memExamVisuals.entries()) {
-      byId.set(id, entry.data);
-    }
-    if (webhookUrl) {
-      const { items } = await driveListJsonSafe(webhookUrl, EXAM_VISUAL_DRIVE_FOLDER, 200);
-      for (const item of items) {
-        const id = sanitizeExamVisualId(item.examId);
-        if (id && !byId.has(id)) {
-          byId.set(id, item);
-          memExamVisuals.set(id, { updatedMs: Date.now(), data: item });
-        }
+    const force = req.query.force === '1' || req.query.force === 'true';
+    const isExpired = !lastExamVisualListFetchMs || Date.now() - lastExamVisualListFetchMs > EXAM_VISUAL_LIST_CACHE_TTL_MS;
+    const hasWarm = lastExamVisualListFetchMs > 0;
+    if (webhookUrl && (force || isExpired)) {
+      if (!examVisualListInFlight) {
+        examVisualListInFlight = (async () => {
+          const { ok, items } = await driveListJsonSafe(webhookUrl, EXAM_VISUAL_DRIVE_FOLDER, 200);
+          if (ok) {
+            const ts = Date.now();
+            for (const item of items) {
+              const id = sanitizeExamVisualId(item.examId);
+              if (id) {
+                memExamVisuals.set(id, { updatedMs: ts, data: item });
+              }
+            }
+            lastExamVisualListFetchMs = ts;
+          }
+        })().finally(() => {
+          examVisualListInFlight = null;
+        });
+      }
+      if (force || !hasWarm) {
+        await examVisualListInFlight;
+      } else {
+        void examVisualListInFlight;
       }
     }
-    res.json({ items: Array.from(byId.values()) });
+    const items = Array.from(memExamVisuals.values()).map((entry) => entry.data);
+    res.json({ items });
     return;
   }
 

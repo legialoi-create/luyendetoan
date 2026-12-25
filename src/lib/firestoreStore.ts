@@ -1894,18 +1894,20 @@ export async function submitStudentExamFirestore(
       nowIso
     );
     const lookupId = buildSubmissionLookupId(className, safeStudentNumericId, examId);
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'submissions', submissionId), cleanFsPayload);
-    batch.set(doc(db, 'submissionLookup', lookupId), {
-      id: lookupId,
-      submissionId,
-      className: normalizeClassCode(className),
-      studentId: safeStudentNumericId,
-      examId,
-      submittedAt: nowIso,
-      updatedAt: serverTimestamp(),
-    });
-    await batch.commit();
+    await setDoc(doc(db, 'submissions', submissionId), cleanFsPayload);
+    try {
+      await setDoc(doc(db, 'submissionLookup', lookupId), {
+        id: lookupId,
+        submissionId,
+        className: normalizeClassCode(className),
+        studentId: safeStudentNumericId,
+        examId,
+        submittedAt: nowIso,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (lookupErr) {
+      console.warn('Best-effort Firestore submissionLookup skipped:', lookupErr);
+    }
   } catch (fsErr) {
     // Non-fatal: submission is already safely saved on Google Drive.
     console.warn('Best-effort Firestore submission index skipped:', fsErr);
@@ -1987,9 +1989,9 @@ export async function getPublicSubmissionLookupFirestore(
     // Fallback to Drive submissions mirror below
   }
 
-  // Fallback: check Google Drive / server memory mirror
+  // Fallback: check fast server/client cache mirror only (never block student lookup for 52s)
   try {
-    const { submissions } = await listDriveSubmissionsFromServer();
+    const { submissions } = await listDriveSubmissionsFromServer({ cacheOnly: true });
     const matched = submissions
       .map((s) => s as unknown as FirestoreSubmissionDoc)
       .filter(
@@ -2171,8 +2173,69 @@ async function fetchAllAdminExams(): Promise<TeacherExam[]> {
     });
 }
 
+export interface BackgroundDriveSyncState {
+  running: boolean;
+  recoveredCount: number;
+  driveOnlyCount: number;
+  lastError: string | null;
+  lastCompletedAt: number | null;
+}
+
 const ADMIN_SUBMISSIONS_CACHE_TTL_MS = 60_000;
+const BG_DRIVE_SYNC_INTERVAL_MS = 180_000;
 let adminSubmissionsMemCache: { ts: number; data: FirestoreSubmissionDoc[] } | null = null;
+const memRecoveredDriveSubs = new Map<string, FirestoreSubmissionDoc>();
+let bgDriveSyncLastRunMs = 0;
+let bgDriveSyncInFlight: Promise<void> | null = null;
+let bgDriveSyncState: BackgroundDriveSyncState = {
+  running: false,
+  recoveredCount: 0,
+  driveOnlyCount: 0,
+  lastError: null,
+  lastCompletedAt: null,
+};
+const bgDriveSyncListeners = new Set<(recoveredCount: number) => void>();
+const bgDriveSyncStateListeners = new Set<(state: BackgroundDriveSyncState) => void>();
+
+function emitBgDriveSyncState(partial: Partial<BackgroundDriveSyncState>): void {
+  bgDriveSyncState = { ...bgDriveSyncState, ...partial };
+  for (const listener of bgDriveSyncStateListeners) {
+    try {
+      listener(bgDriveSyncState);
+    } catch {
+      // ignore UI listener errors
+    }
+  }
+}
+
+export function subscribeBackgroundDriveSync(
+  listener: (recoveredCount: number) => void
+): () => void {
+  bgDriveSyncListeners.add(listener);
+  return () => {
+    bgDriveSyncListeners.delete(listener);
+  };
+}
+
+export function subscribeBackgroundDriveSyncState(
+  listener: (state: BackgroundDriveSyncState) => void
+): () => void {
+  bgDriveSyncStateListeners.add(listener);
+  try {
+    listener(bgDriveSyncState);
+  } catch {
+    // ignore
+  }
+  return () => {
+    bgDriveSyncStateListeners.delete(listener);
+  };
+}
+
+export function triggerBackgroundDriveCatchupNowFirestore(): void {
+  bgDriveSyncLastRunMs = 0;
+  const base = adminSubmissionsMemCache?.data || [];
+  scheduleBackgroundDriveToFirestoreSync(base, { force: true });
+}
 
 export function invalidateAdminSubmissionsCache(): void {
   adminSubmissionsMemCache = null;
@@ -2183,6 +2246,40 @@ function getSubmissionLifecycleRank(status: unknown): number {
   if (isSubmissionConfirmedStatus(s as SubmissionStatus)) return 3;
   if (isSubmissionPendingReviewStatus(s as SubmissionStatus) || s === 'needs_teacher_review') return 2;
   return 1;
+}
+
+function backupSubmissionToDriveOnce(
+  payload: Record<string, unknown>,
+  options: { awaitDrive: boolean }
+): Promise<boolean> {
+  // Always keep server memory cache immediately up to date without writing a duplicate JSON file
+  const cacheUpdate = mirrorSubmissionToDriveServer(payload, { skipDrivePut: true }).catch(() => ({
+    ok: false,
+  }));
+
+  const runDriveBackup = async (): Promise<boolean> => {
+    try {
+      const directRes = await saveSubmissionMetaDirect(payload);
+      if (directRes?.ok) {
+        return true;
+      }
+    } catch {
+      // Fallback to server proxy below
+    }
+    try {
+      const proxyRes = await mirrorSubmissionToDriveServer(payload, { skipDrivePut: false });
+      return Boolean(proxyRes?.ok);
+    } catch {
+      return false;
+    }
+  };
+
+  if (options.awaitDrive) {
+    return Promise.all([cacheUpdate, runDriveBackup()]).then(([, ok]) => ok);
+  }
+  void cacheUpdate;
+  void runDriveBackup();
+  return Promise.resolve(true);
 }
 
 function mergeSubmissionListsPreferBetter(
@@ -2218,48 +2315,239 @@ function mergeSubmissionListsPreferBetter(
   );
 }
 
+function applyRecoveredOverlay(baseList: FirestoreSubmissionDoc[]): FirestoreSubmissionDoc[] {
+  if (memRecoveredDriveSubs.size === 0) return baseList;
+  return mergeSubmissionListsPreferBetter(
+    baseList,
+    Array.from(memRecoveredDriveSubs.values()) as unknown as Array<Record<string, unknown>>
+  );
+}
+
+function scheduleBackgroundDriveToFirestoreSync(
+  currentFirestoreList: FirestoreSubmissionDoc[],
+  options?: { force?: boolean }
+): void {
+  const now = Date.now();
+  const force = Boolean(options?.force);
+  if (bgDriveSyncInFlight || (!force && now - bgDriveSyncLastRunMs < BG_DRIVE_SYNC_INTERVAL_MS)) {
+    return;
+  }
+  bgDriveSyncLastRunMs = now;
+  emitBgDriveSyncState({ running: true, lastError: null });
+  bgDriveSyncInFlight = (async () => {
+    try {
+      const cfg = loadLocalDriveConfig();
+      const [driveOutcome, v3Pending] = await Promise.all([
+        listDriveSubmissionsFromServer({ force }).catch(() => ({
+          ok: false,
+          submissions: [] as Array<Record<string, unknown>>,
+          driveCount: 0,
+          timedOutOrFailed: true,
+        })),
+        listPendingFirestoreSyncDirect(cfg.webhookUrl, cfg.backupWebhookUrl).catch(() => []),
+      ]);
+
+      const driveSubs = driveOutcome.submissions || [];
+      if (driveSubs.length === 0 && v3Pending.length === 0) {
+        emitBgDriveSyncState({
+          running: false,
+          lastError: driveOutcome.timedOutOrFailed
+            ? 'Không thể rà soát Google Drive lúc này (mạng chậm hoặc quá giờ).'
+            : null,
+          lastCompletedAt: Date.now(),
+        });
+        return;
+      }
+
+      const latestBase = adminSubmissionsMemCache?.data || currentFirestoreList;
+      const byId = new Map<string, FirestoreSubmissionDoc>();
+      for (const s of latestBase) {
+        if (s?.id) byId.set(s.id, s);
+      }
+
+      const candidates = new Map<string, Record<string, unknown>>();
+      for (const entry of v3Pending) {
+        const item = entry.data;
+        const subId = String(item?.submissionId || item?.id || '').trim();
+        if (subId) candidates.set(subId, { ...item, id: subId, _v3Queue: true });
+      }
+      for (const raw of driveSubs) {
+        const subId = String((raw as { id?: unknown }).id || '').trim();
+        if (subId && !candidates.has(subId)) {
+          candidates.set(subId, raw);
+        }
+      }
+
+      let recoveredCount = 0;
+      let driveOnlyCount = 0;
+      let firstPushError: string | null = null;
+      const mergedUpdated: FirestoreSubmissionDoc[] = [];
+
+      for (const [subId, rawItem] of candidates.entries()) {
+        const item = rawItem as Record<string, unknown> & {
+          pendingFirestoreSync?: boolean;
+          _v3Queue?: boolean;
+        };
+        const existing = byId.get(subId);
+        const existingRank = existing ? getSubmissionLifecycleRank(existing.status) : 0;
+        const driveRank = getSubmissionLifecycleRank(item.status);
+        const isV3 = Boolean(item._v3Queue);
+        const needsPush =
+          !existing ||
+          driveRank > existingRank ||
+          (Boolean(item.pendingFirestoreSync) && driveRank >= existingRank) ||
+          isV3;
+        if (!needsPush) continue;
+
+        const cleanCopy: Record<string, unknown> = { ...item, id: subId };
+        delete cleanCopy._v3Queue;
+        const docForOverlay = cleanCopy as unknown as FirestoreSubmissionDoc;
+
+        // Always keep visible in memory overlay so student submissions NEVER disappear
+        memRecoveredDriveSubs.set(subId, docForOverlay);
+        mergedUpdated.push(docForOverlay);
+        if (!existing) driveOnlyCount++;
+
+        try {
+          const nowIso = new Date().toISOString();
+          const payload = buildFirestoreSubmissionCreatePayload(
+            { ...cleanCopy, pendingFirestoreSync: false },
+            nowIso
+          );
+          const subRef = doc(db, 'submissions', subId);
+          if (existing) {
+            delete payload.id;
+            delete payload.createdAt;
+            await updateDoc(subRef, payload);
+          } else {
+            await setDoc(subRef, payload);
+          }
+          // Write submissionLookup separately so lookup issues never block saving the submission
+          const lookupId = buildSubmissionLookupId(
+            String(cleanCopy.className || ''),
+            Number(cleanCopy.studentId) || 1,
+            String(cleanCopy.examId || '')
+          );
+          try {
+            await setDoc(doc(db, 'submissionLookup', lookupId), {
+              id: lookupId,
+              submissionId: subId,
+              className: normalizeClassCode(String(cleanCopy.className || '')),
+              studentId: Math.max(1, Math.round(Number(cleanCopy.studentId) || 1)),
+              examId: String(cleanCopy.examId || ''),
+              submittedAt: String(cleanCopy.submittedAt || nowIso),
+              updatedAt: serverTimestamp(),
+            });
+          } catch (lookupErr) {
+            console.warn('Background submissionLookup update skipped:', subId, lookupErr);
+          }
+          if (isV3) {
+            await markSyncedFirestoreDirect(subId, cfg.webhookUrl, cfg.backupWebhookUrl).catch(
+              () => {}
+            );
+          }
+          recoveredCount++;
+        } catch (pushErr) {
+          const msg = pushErr instanceof Error ? pushErr.message : String(pushErr);
+          console.warn('Background Drive->Firestore sync warning for', subId, msg);
+          if (!firstPushError) firstPushError = msg;
+        }
+      }
+
+      if (recoveredCount > 0 || mergedUpdated.length > 0) {
+        const nextList = mergeSubmissionListsPreferBetter(
+          adminSubmissionsMemCache?.data || currentFirestoreList,
+          mergedUpdated as unknown as Array<Record<string, unknown>>
+        );
+        adminSubmissionsMemCache = { ts: Date.now(), data: nextList };
+        for (const listener of bgDriveSyncListeners) {
+          try {
+            listener(Math.max(recoveredCount, driveOnlyCount));
+          } catch {
+            // ignore UI listener errors
+          }
+        }
+      }
+
+      emitBgDriveSyncState({
+        running: false,
+        recoveredCount,
+        driveOnlyCount,
+        lastError:
+          firstPushError && recoveredCount < mergedUpdated.length
+            ? `Đã hiển thị tạm ${mergedUpdated.length} bài từ Google Drive (${recoveredCount} bài đã lưu sang Firestore).`
+            : null,
+        lastCompletedAt: Date.now(),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn('Background Drive sync failed:', msg);
+      emitBgDriveSyncState({
+        running: false,
+        lastError: 'Không thể rà soát ngầm Google Drive lúc này.',
+        lastCompletedAt: Date.now(),
+      });
+    } finally {
+      bgDriveSyncInFlight = null;
+    }
+  })();
+}
+
 async function fetchAllAdminSubmissions(): Promise<FirestoreSubmissionDoc[]> {
   const now = Date.now();
   if (adminSubmissionsMemCache && now - adminSubmissionsMemCache.ts < ADMIN_SUBMISSIONS_CACHE_TTL_MS) {
-    return adminSubmissionsMemCache.data;
+    return applyRecoveredOverlay(adminSubmissionsMemCache.data);
   }
 
+  // Fast primary read: lightweight text/metadata stored in Firestore (~0.2-0.5s)
   let firestoreList: FirestoreSubmissionDoc[] = [];
   let firestoreFailed = false;
-  let driveList: Array<Record<string, unknown>> = [];
-  let driveOk = false;
-
-  const [fsOutcome, driveOutcome] = await Promise.all([
-    getDocs(query(collection(db, 'submissions'), limit(500)))
-      .then((snap) => ({ ok: true as const, docs: snap.docs.map((s) => s.data() as FirestoreSubmissionDoc) }))
-      .catch((err: unknown) => ({ ok: false as const, err })),
-    listDriveSubmissionsFromServer().catch(() => ({
-      ok: false,
-      submissions: [] as Array<Record<string, unknown>>,
-      driveCount: 0,
-      timedOutOrFailed: true,
-    })),
-  ]);
-
-  if (fsOutcome.ok) {
-    firestoreList = fsOutcome.docs;
-  } else {
-    if (!isQuotaOrNetworkFirestoreError(fsOutcome.err)) {
-      handleFirestoreError(fsOutcome.err, OperationType.LIST, 'submissions');
+  try {
+    const snap = await getDocs(query(collection(db, 'submissions'), limit(500)));
+    firestoreList = snap.docs.map((s) => s.data() as FirestoreSubmissionDoc);
+  } catch (err) {
+    if (!isQuotaOrNetworkFirestoreError(err)) {
+      handleFirestoreError(err, OperationType.LIST, 'submissions');
     }
     firestoreFailed = true;
   }
 
-  driveList = driveOutcome.submissions || [];
-  driveOk = Boolean(driveOutcome.ok && !driveOutcome.timedOutOrFailed);
+  if (!firestoreFailed && firestoreList.length > 0) {
+    // Clean up overlay entries that are now confirmed present in Firestore with equal/better rank
+    for (const fsDoc of firestoreList) {
+      const overlay = memRecoveredDriveSubs.get(fsDoc.id);
+      if (overlay && getSubmissionLifecycleRank(fsDoc.status) >= getSubmissionLifecycleRank(overlay.status)) {
+        memRecoveredDriveSubs.delete(fsDoc.id);
+      }
+    }
+    const merged = applyRecoveredOverlay(firestoreList).sort((a, b) =>
+      (b.submittedAt || '').localeCompare(a.submittedAt || '')
+    );
+    adminSubmissionsMemCache = { ts: now, data: merged };
+    // Non-blocking background safety net: catch any Drive-only submissions into Firestore
+    scheduleBackgroundDriveToFirestoreSync(merged);
+    return merged;
+  }
 
-  if (firestoreFailed && driveList.length === 0) {
+  // Fallback only when Firestore failed or is completely empty (e.g. cold migration)
+  const driveOutcome = await listDriveSubmissionsFromServer().catch(() => ({
+    ok: false,
+    submissions: [] as Array<Record<string, unknown>>,
+    driveCount: 0,
+    timedOutOrFailed: true,
+  }));
+  const driveList = driveOutcome.submissions || [];
+
+  if (firestoreFailed && driveList.length === 0 && memRecoveredDriveSubs.size === 0) {
     throw new Error('Không thể tải danh sách bài nộp từ Firestore hoặc Google Drive.');
   }
 
-  const merged = mergeSubmissionListsPreferBetter(firestoreList, driveList);
-  if (driveOk) {
+  const merged = applyRecoveredOverlay(mergeSubmissionListsPreferBetter(firestoreList, driveList));
+  if (merged.length > 0) {
     adminSubmissionsMemCache = { ts: now, data: merged };
+    if (!firestoreFailed && driveList.length > 0) {
+      scheduleBackgroundDriveToFirestoreSync(merged);
+    }
   }
   return merged;
 }
@@ -3604,8 +3892,9 @@ export async function listSubmissionsAdminFirestore(params: URLSearchParams) {
     adminSubmissionsMemCache && now - adminSubmissionsMemCache.ts < ADMIN_SUBMISSIONS_CACHE_TTL_MS;
 
   if (!hasWarmCache && (className || examId)) {
-    // Targeted Firestore query reduces read quota when filtering by class or exam
+    // Targeted Firestore-first query reduces read quota and avoids slow Drive scans
     let firestoreSlice: FirestoreSubmissionDoc[] = [];
+    let fsError = false;
     try {
       const filters = [];
       if (className) filters.push(where('className', '==', normalizeClassCode(className)));
@@ -3613,16 +3902,15 @@ export async function listSubmissionsAdminFirestore(params: URLSearchParams) {
       const snap = await getDocs(query(collection(db, 'submissions'), ...filters, limit(250)));
       firestoreSlice = snap.docs.map((s) => s.data() as FirestoreSubmissionDoc);
     } catch {
-      firestoreSlice = await fetchAllAdminSubmissions();
+      fsError = true;
     }
-    let driveList: Array<Record<string, unknown>> = [];
-    try {
-      const driveRes = await listDriveSubmissionsFromServer();
-      driveList = driveRes.submissions || [];
-    } catch {
-      driveList = [];
+    if (!fsError) {
+      sourceList = applyRecoveredOverlay(firestoreSlice).sort((a, b) =>
+        (b.submittedAt || '').localeCompare(a.submittedAt || '')
+      );
+    } else {
+      sourceList = await fetchAllAdminSubmissions();
     }
-    sourceList = mergeSubmissionListsPreferBetter(firestoreSlice, driveList);
   } else {
     sourceList = await fetchAllAdminSubmissions();
   }
@@ -3701,23 +3989,34 @@ export async function getSubmissionDetailAdminFirestore(
       })
     | null = null;
 
-  const [firestoreAttempt, driveAttempt] = await Promise.all([
-    getDoc(doc(db, 'submissions', submissionId))
-      .then((snap) => (snap.exists() ? (snap.data() as FirestoreSubmissionDoc) : null))
-      .catch((err) => {
-        if (!isQuotaOrNetworkFirestoreError(err)) {
-          handleFirestoreError(err, OperationType.GET, `submissions/${submissionId}`);
-        }
-        return null;
-      }),
-    fetchDriveSubmissionById(submissionId).catch(() => null),
-  ]);
+  // Fast primary read from Firestore (~150ms). Only fall back to Drive JSON if missing/incomplete.
+  const firestoreAttempt = await getDoc(doc(db, 'submissions', submissionId))
+    .then((snap) => (snap.exists() ? (snap.data() as FirestoreSubmissionDoc) : null))
+    .catch((err) => {
+      if (!isQuotaOrNetworkFirestoreError(err)) {
+        handleFirestoreError(err, OperationType.GET, `submissions/${submissionId}`);
+      }
+      return null;
+    });
 
-  if (driveAttempt) {
-    driveMirror = driveAttempt as unknown as FirestoreSubmissionDoc & {
-      packagedPdfUrl?: string | null;
-      pendingFirestoreSync?: boolean;
-    };
+  const fsHasImageUrls = Boolean(
+    firestoreAttempt &&
+      ((Array.isArray(firestoreAttempt.images) && firestoreAttempt.images.some((im) => im && im.url)) ||
+        (Array.isArray(firestoreAttempt.driveFiles) && firestoreAttempt.driveFiles.some((df) => df && (df.url || df.fileId))))
+  );
+  const needDriveJsonFallback =
+    !firestoreAttempt ||
+    Boolean((firestoreAttempt as { pendingFirestoreSync?: boolean }).pendingFirestoreSync) ||
+    (!fsHasImageUrls && (Number(firestoreAttempt.pendingImageCount) > 0 || Boolean(firestoreAttempt.driveFolderId)));
+
+  if (needDriveJsonFallback) {
+    const driveAttempt = await fetchDriveSubmissionById(submissionId).catch(() => null);
+    if (driveAttempt) {
+      driveMirror = driveAttempt as unknown as FirestoreSubmissionDoc & {
+        packagedPdfUrl?: string | null;
+        pendingFirestoreSync?: boolean;
+      };
+    }
   }
 
   if (firestoreAttempt && driveMirror?.pendingFirestoreSync) {
@@ -3761,11 +4060,14 @@ export async function getSubmissionDetailAdminFirestore(
           }));
   let hydratedImages: SubmissionImageMeta[] = [...chosenImages];
 
+  const cachedLocalExam = readLocalExamDetail(subDoc.examId);
   try {
     const [noteSnap, rubricSnap, examSnap, pendingImgSnap, histSnap] = await Promise.all([
       getDoc(doc(db, 'submissions', submissionId, 'private', 'teacher')).catch(() => null),
       getDoc(doc(db, 'examRubrics', subDoc.examId)).catch(() => null),
-      getDoc(doc(db, 'exams', subDoc.examId)).catch(() => null),
+      cachedLocalExam?.fullText
+        ? Promise.resolve(null)
+        : getDoc(doc(db, 'exams', subDoc.examId)).catch(() => null),
       getDocs(query(collection(db, 'submissions', submissionId, 'pendingImages'), limit(25))).catch(
         () => null
       ),
@@ -3780,11 +4082,10 @@ export async function getSubmissionDetailAdminFirestore(
     if (rubricSnap?.exists()) {
       rubricText = String((rubricSnap.data() as FirestoreRubricDoc).rubricText || '');
     }
-    if (examSnap?.exists()) {
+    if (cachedLocalExam?.fullText) {
+      examFullText = cachedLocalExam.fullText;
+    } else if (examSnap?.exists()) {
       examFullText = String((examSnap.data() as FirestoreExamDoc).fullText || '');
-    } else {
-      const cachedExam = readLocalExamDetail(subDoc.examId);
-      if (cachedExam?.fullText) examFullText = cachedExam.fullText;
     }
 
     const pendingImgs = pendingImgSnap
@@ -4145,10 +4446,7 @@ export async function confirmSubmissionAdminFirestore(
           firestoreFailed: true,
           pendingFirestoreSync: true,
         };
-        await Promise.all([
-          saveSubmissionMetaDirect(fallbackDrivePayload).catch(() => ({ ok: false })),
-          mirrorSubmissionToDriveServer(fallbackDrivePayload).catch(() => ({ ok: false })),
-        ]);
+        await backupSubmissionToDriveOnce(fallbackDrivePayload, { awaitDrive: true });
         invalidateAdminSubmissionsCache();
         let errForHandler: unknown = err;
         if (!existsInFirestore && createPayload) {
@@ -4286,11 +4584,9 @@ export async function confirmSubmissionAdminFirestore(
     firestoreFailed: !firestoreConfirmed,
     pendingFirestoreSync: !firestoreConfirmed,
   };
-  const [driveMetaRes, driveServerRes] = await Promise.all([
-    saveSubmissionMetaDirect(confirmedDrivePayload),
-    mirrorSubmissionToDriveServer(confirmedDrivePayload).catch(() => ({ ok: false })),
-  ]);
-  const driveBackupSaved = Boolean(driveMetaRes?.ok || driveServerRes?.ok);
+  const driveBackupSaved = await backupSubmissionToDriveOnce(confirmedDrivePayload, {
+    awaitDrive: !firestoreConfirmed,
+  });
 
   invalidateAdminSubmissionsCache();
   if (firestoreConfirmed) {
@@ -4493,10 +4789,7 @@ export async function saveAiGradingPendingReviewFirestore(
           firestoreFailed: true,
           pendingFirestoreSync: true,
         };
-        await Promise.all([
-          saveSubmissionMetaDirect(fallbackDrivePayload).catch(() => ({ ok: false })),
-          mirrorSubmissionToDriveServer(fallbackDrivePayload).catch(() => ({ ok: false })),
-        ]);
+        await backupSubmissionToDriveOnce(fallbackDrivePayload, { awaitDrive: true });
         invalidateAdminSubmissionsCache();
         let errForHandler: unknown = err;
         if (!existsInFirestore && createPayload) {
@@ -4582,11 +4875,9 @@ export async function saveAiGradingPendingReviewFirestore(
     firestoreFailed: !firestoreSaved,
     pendingFirestoreSync: !firestoreSaved,
   };
-  const [driveMetaRes, driveServerRes] = await Promise.all([
-    saveSubmissionMetaDirect(drivePayload),
-    mirrorSubmissionToDriveServer(drivePayload).catch(() => ({ ok: false })),
-  ]);
-  const driveBackupSaved = Boolean(driveMetaRes?.ok || driveServerRes?.ok);
+  const driveBackupSaved = await backupSubmissionToDriveOnce(drivePayload, {
+    awaitDrive: !firestoreSaved,
+  });
 
   invalidateAdminSubmissionsCache();
   return {
@@ -4740,8 +5031,7 @@ export async function batchConfirmHighConfidenceSubmissionsFirestore(
       updatedAt: nowIso,
       pendingFirestoreSync: false,
     };
-    void saveSubmissionMetaDirect(drivePayload);
-    void mirrorSubmissionToDriveServer(drivePayload);
+    void backupSubmissionToDriveOnce(drivePayload, { awaitDrive: false });
   }
 
   invalidateAdminSubmissionsCache();
@@ -5137,10 +5427,7 @@ export async function regradeSubmissionAdminFirestore(
       lastAiRetryAt: nowIso,
       updatedAt: nowIso,
     };
-    await Promise.all([
-      saveSubmissionMetaDirect(retryDrivePayload),
-      mirrorSubmissionToDriveServer(retryDrivePayload).catch(() => ({ ok: false })),
-    ]);
+    await backupSubmissionToDriveOnce(retryDrivePayload, { awaitDrive: !existsInFirestore });
 
     if (existsInFirestore) {
       try {
@@ -5180,10 +5467,7 @@ export async function regradeSubmissionAdminFirestore(
     lastAiRetryAt: nowIso,
     updatedAt: nowIso,
   };
-  await Promise.all([
-    saveSubmissionMetaDirect(gradedDrivePayload),
-    mirrorSubmissionToDriveServer(gradedDrivePayload).catch(() => ({ ok: false })),
-  ]);
+  await backupSubmissionToDriveOnce(gradedDrivePayload, { awaitDrive: !existsInFirestore });
 
   if (existsInFirestore) {
     try {
@@ -5389,7 +5673,7 @@ async function fetchSubmissionsForClassScope(
     adminSubmissionsMemCache &&
     Date.now() - adminSubmissionsMemCache.ts < ADMIN_SUBMISSIONS_CACHE_TTL_MS
   ) {
-    return adminSubmissionsMemCache.data.filter(
+    return applyRecoveredOverlay(adminSubmissionsMemCache.data).filter(
       (s) =>
         normalizeClassCode(s.className) === cleanClass &&
         (!examId || s.examId === examId)
@@ -5397,18 +5681,31 @@ async function fetchSubmissionsForClassScope(
   }
 
   let firestoreList: FirestoreSubmissionDoc[] = [];
+  let fsFailed = false;
   try {
     const constraints = [where('className', '==', cleanClass)];
     if (examId) constraints.push(where('examId', '==', examId));
     const snap = await getDocs(query(collection(db, 'submissions'), ...constraints, limit(250)));
     firestoreList = snap.docs.map((s) => s.data() as FirestoreSubmissionDoc);
   } catch {
+    fsFailed = true;
     firestoreList = [];
   }
 
+  if (!fsFailed) {
+    return applyRecoveredOverlay(firestoreList)
+      .filter(
+        (s) =>
+          normalizeClassCode(s.className) === cleanClass &&
+          (!examId || s.examId === examId)
+      )
+      .sort((a, b) => (b.submittedAt || '').localeCompare(a.submittedAt || ''));
+  }
+
+  // Fallback only if Firestore read failed
   let driveList: Array<Record<string, unknown>> = [];
   try {
-    const res = await listDriveSubmissionsFromServer();
+    const res = await listDriveSubmissionsFromServer({ cacheOnly: true });
     driveList = (res.submissions || []).filter((raw) => {
       const r = raw as { className?: string; examId?: string };
       return (
@@ -6683,7 +6980,7 @@ export async function getDualStorageSyncStatusFirestore(): Promise<DualStorageSy
   const cfg = loadLocalDriveConfig();
   const [drivePending, driveRes, catalogRes, firestorePing, driveHealth] = await Promise.all([
     listPendingFirestoreSyncDirect(cfg.webhookUrl, cfg.backupWebhookUrl).catch(() => []),
-    listDriveSubmissionsFromServer().catch(() => ({ ok: false, submissions: [] })),
+    listDriveSubmissionsFromServer({ cacheOnly: true }).catch(() => ({ ok: false, submissions: [] })),
     fetchPublicCatalogSnapshotFromServer().catch(() => ({ available: false, catalog: null })),
     getDoc(doc(db, 'settings', 'public'))
       .then(() => true)
