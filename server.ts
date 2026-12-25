@@ -2803,7 +2803,7 @@ const PUBLIC_CATALOG_TTL_MS = 60_000;
 let memPublicCatalog: CachedPublicCatalogEntry | null = null;
 let memTeacherMirror: { updatedMs: number; mirror: Record<string, unknown> } | null = null;
 const memDriveSubmissions = new Map<string, { updatedMs: number; data: Record<string, unknown> }>();
-const DRIVE_LIST_CACHE_TTL_MS = 35_000;
+const DRIVE_LIST_CACHE_TTL_MS = 120_000;
 let lastDriveListFetchMs = 0;
 let lastDriveListCount = 0;
 let driveListInFlight: Promise<{
@@ -3190,7 +3190,10 @@ app.get('/api/storage/drive-submissions', async (req, res) => {
   let driveOk = true;
   let timedOutOrFailed = false;
 
-  if (webhookUrl && (force || !lastDriveListFetchMs || now - lastDriveListFetchMs > DRIVE_LIST_CACHE_TTL_MS)) {
+  const isCacheExpired = !lastDriveListFetchMs || now - lastDriveListFetchMs > DRIVE_LIST_CACHE_TTL_MS;
+  const hasWarmCache = memDriveSubmissions.size > 0 && lastDriveListFetchMs > 0;
+
+  if (webhookUrl && (force || isCacheExpired)) {
     if (!driveListInFlight) {
       driveListInFlight = (async () => {
         const result = await driveListJsonSafe(webhookUrl, '_submissions', 500);
@@ -3214,10 +3217,15 @@ app.get('/api/storage/drive-submissions', async (req, res) => {
         driveListInFlight = null;
       });
     }
-    const syncRes = await driveListInFlight;
-    driveCount = syncRes.driveCount;
-    driveOk = syncRes.ok;
-    timedOutOrFailed = syncRes.timedOutOrFailed;
+    if (force || !hasWarmCache) {
+      const syncRes = await driveListInFlight;
+      driveCount = syncRes.driveCount;
+      driveOk = syncRes.ok;
+      timedOutOrFailed = syncRes.timedOutOrFailed;
+    } else {
+      // Warm cache available: return immediately while background refresh runs
+      void driveListInFlight;
+    }
   }
 
   const byId = new Map<string, Record<string, unknown>>();

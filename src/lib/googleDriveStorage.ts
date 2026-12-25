@@ -1245,6 +1245,101 @@ export async function fetchDriveSubmissionById(
   }
 }
 
+let clientDriveListCache: {
+  ts: number;
+  submissions: Array<Record<string, unknown>>;
+  driveCount: number;
+} | null = null;
+let clientDriveListInFlight: Promise<{
+  ok: boolean;
+  submissions: Array<Record<string, unknown>>;
+  driveCount: number;
+  timedOutOrFailed?: boolean;
+}> | null = null;
+const CLIENT_DRIVE_LIST_CACHE_TTL_MS = 90_000;
+
+function getClientSubStatusRank(status: unknown): number {
+  const s = String(status || '');
+  if (s === 'confirmed_published' || s === 'confirmed') return 3;
+  if (s === 'ai_graded_pending_review' || s === 'awaiting_confirmation' || s === 'needs_teacher_review') {
+    return 2;
+  }
+  return 1;
+}
+
+function dedupeDriveSubmissionRecords(
+  rawItems: Array<Record<string, unknown>>
+): Array<Record<string, unknown>> {
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const entry of rawItems) {
+    const maybeData =
+      entry && typeof entry.data === 'object' && entry.data !== null
+        ? (entry.data as Record<string, unknown>)
+        : entry;
+    const rawId = typeof maybeData?.id === 'string' ? maybeData.id : '';
+    const id = rawId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+    if (!id) continue;
+    const next: Record<string, unknown> = { ...maybeData, id };
+    const prev = byId.get(id);
+    if (!prev) {
+      byId.set(id, next);
+      continue;
+    }
+    const prevRank = getClientSubStatusRank(prev.status);
+    const nextRank = getClientSubStatusRank(next.status);
+    if (nextRank > prevRank) {
+      byId.set(id, next);
+    } else if (nextRank === prevRank) {
+      const prevTs = String(prev.updatedAt || prev.submittedAt || '');
+      const nextTs = String(next.updatedAt || next.submittedAt || '');
+      if (nextTs >= prevTs) byId.set(id, next);
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) =>
+    String(b.submittedAt || b.createdAt || '').localeCompare(
+      String(a.submittedAt || a.createdAt || '')
+    )
+  );
+}
+
+async function fetchDriveSubmissionsDirectBrowser(webhookUrl: string): Promise<{
+  ok: boolean;
+  submissions: Array<Record<string, unknown>>;
+  driveCount: number;
+  timedOutOrFailed: boolean;
+}> {
+  try {
+    const qs = new URLSearchParams({
+      action: 'listJson',
+      folder: '_submissions',
+      limit: '500',
+    });
+    const resp = await fetch(`${webhookUrl}?${qs.toString()}`, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(110_000),
+    });
+    if (!resp.ok) {
+      return { ok: false, submissions: [], driveCount: 0, timedOutOrFailed: true };
+    }
+    const json = (await resp.json().catch(() => null)) as {
+      ok?: boolean;
+      items?: Array<Record<string, unknown>>;
+    } | null;
+    if (!json || json.ok === false || !Array.isArray(json.items)) {
+      return { ok: false, submissions: [], driveCount: 0, timedOutOrFailed: true };
+    }
+    const deduped = dedupeDriveSubmissionRecords(json.items);
+    return {
+      ok: true,
+      submissions: deduped,
+      driveCount: json.items.length,
+      timedOutOrFailed: false,
+    };
+  } catch {
+    return { ok: false, submissions: [], driveCount: 0, timedOutOrFailed: true };
+  }
+}
+
 export async function listDriveSubmissionsFromServer(
   options?: { force?: boolean }
 ): Promise<{
@@ -1253,38 +1348,100 @@ export async function listDriveSubmissionsFromServer(
   driveCount: number;
   timedOutOrFailed?: boolean;
 }> {
-  try {
-    const cfg = loadLocalDriveConfig();
-    const params = new URLSearchParams();
-    if (isValidGoogleDriveWebhookUrl(cfg.webhookUrl)) {
-      params.set('webhook', cfg.webhookUrl);
-    }
-    if (options?.force) {
-      params.set('force', '1');
-    }
-    const qs = params.toString() ? `?${params.toString()}` : '';
-    const res = await fetch(`/api/storage/drive-submissions${qs}`, {
-      signal: AbortSignal.timeout(58000),
-    });
-    if (!res.ok) {
-      return { ok: false, submissions: [], driveCount: 0, timedOutOrFailed: true };
-    }
-    const data = (await res.json()) as {
-      ok?: boolean;
-      submissions?: Array<Record<string, unknown>>;
-      driveCount?: number;
-      timedOutOrFailed?: boolean;
-    };
-    const isOk = data.ok !== false && !data.timedOutOrFailed;
+  const force = Boolean(options?.force);
+  const now = Date.now();
+  if (!force && clientDriveListCache && now - clientDriveListCache.ts < CLIENT_DRIVE_LIST_CACHE_TTL_MS) {
     return {
-      ok: isOk,
-      submissions: Array.isArray(data.submissions) ? data.submissions : [],
-      driveCount: Number(data.driveCount) || 0,
-      timedOutOrFailed: Boolean(data.timedOutOrFailed),
+      ok: true,
+      submissions: clientDriveListCache.submissions,
+      driveCount: clientDriveListCache.driveCount,
+      timedOutOrFailed: false,
     };
-  } catch {
-    return { ok: false, submissions: [], driveCount: 0, timedOutOrFailed: true };
   }
+
+  if (clientDriveListInFlight) {
+    return await clientDriveListInFlight;
+  }
+
+  clientDriveListInFlight = (async () => {
+    const cfg = loadLocalDriveConfig();
+    const webhookUrl = isValidGoogleDriveWebhookUrl(cfg.webhookUrl) ? cfg.webhookUrl : '';
+    let serverSubmissions: Array<Record<string, unknown>> = [];
+    let serverDriveCount = 0;
+
+    try {
+      const params = new URLSearchParams();
+      if (webhookUrl) {
+        params.set('webhook', webhookUrl);
+      }
+      if (force) {
+        params.set('force', '1');
+      }
+      const qs = params.toString() ? `?${params.toString()}` : '';
+      const res = await fetch(`/api/storage/drive-submissions${qs}`, {
+        signal: AbortSignal.timeout(58_000),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          ok?: boolean;
+          submissions?: Array<Record<string, unknown>>;
+          driveCount?: number;
+          timedOutOrFailed?: boolean;
+        };
+        serverSubmissions = Array.isArray(data.submissions) ? data.submissions : [];
+        serverDriveCount = Number(data.driveCount) || serverSubmissions.length;
+        const isOk = data.ok !== false && !data.timedOutOrFailed;
+        if (isOk) {
+          clientDriveListCache = {
+            ts: Date.now(),
+            submissions: serverSubmissions,
+            driveCount: serverDriveCount,
+          };
+          return {
+            ok: true,
+            submissions: serverSubmissions,
+            driveCount: serverDriveCount,
+            timedOutOrFailed: false,
+          };
+        }
+      }
+    } catch {
+      // Server proxy timed out or hit Vercel 60s limit — fall back to direct browser call below
+    }
+
+    // Fallback: call Google Apps Script directly from browser (CORS *, no 60s Vercel limit)
+    if (webhookUrl) {
+      const direct = await fetchDriveSubmissionsDirectBrowser(webhookUrl);
+      if (direct.ok) {
+        clientDriveListCache = {
+          ts: Date.now(),
+          submissions: direct.submissions,
+          driveCount: direct.driveCount,
+        };
+        return direct;
+      }
+    }
+
+    if (clientDriveListCache) {
+      return {
+        ok: false,
+        submissions: clientDriveListCache.submissions,
+        driveCount: clientDriveListCache.driveCount,
+        timedOutOrFailed: true,
+      };
+    }
+
+    return {
+      ok: false,
+      submissions: serverSubmissions,
+      driveCount: serverDriveCount,
+      timedOutOrFailed: true,
+    };
+  })().finally(() => {
+    clientDriveListInFlight = null;
+  });
+
+  return await clientDriveListInFlight;
 }
 
 export async function deleteDriveSubmissionFromServer(

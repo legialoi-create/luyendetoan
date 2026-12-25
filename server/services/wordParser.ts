@@ -395,11 +395,12 @@ Hãy đọc toàn bộ tài liệu và XÁC ĐỊNH CHÍNH XÁC PHẠM VI DÒNG 
 QUY TẮC NGHIÊM NGẶT:
 1. Bỏ qua phần lý thuyết / đề cương ôn tập chung ở đầu tài liệu (nếu có); chỉ tách các ĐỀ THỰC TẾ.
 2. Không tự bịa thêm đề hoặc đáp án không có trong tài liệu.
-3. Đề và Đáp án / Hướng dẫn chấm có thể nằm xen kẽ (Đề 1 -> Đáp án/Hướng dẫn chấm 1 -> Đề 2 -> Đáp án 2...) HOẶC nằm tách riêng (tất cả Đề 1..N trước, sau đó mới tới phần Đáp án / Hướng dẫn chấm cho Đề 1..N), hoặc chỉ có 1 đề kèm 1 đáp án. Hãy ghép ĐÚNG Đáp án / Hướng dẫn chấm với ĐÚNG số đề tương ứng!
-4. examStartLine..examEndLine phải bao trọn NGUYÊN VĂN đề thi (tiêu đề đề, Phần I Trắc nghiệm / Cơ bản, dữ kiện bài toán, công thức LaTeX $...$ / $$...$$, tất cả câu hỏi, thang điểm, Phần II Tự luận) và KHÔNG lẫn phần Hướng dẫn chấm / Đáp án vào đề thi.
-5. rubricStartLine..rubricEndLine phải bao trọn NGUYÊN VĂN Hướng dẫn chấm / Đáp án / Biểu điểm / Lời giải chuẩn của đề đó (kể cả các dòng bảng biểu có dấu | và công thức toán LaTeX). Nếu một đề KHÔNG có hướng dẫn chấm trong tệp, đặt rubricStartLine = 0 và rubricEndLine = 0.
-6. Nếu tiêu đề hoặc lời giới thiệu tài liệu ghi số lượng đề (ví dụ "Bộ 8 đề ôn luyện...") hãy ghi vào declaredExamCountInTitle (nếu không ghi thì đặt 0). Nếu số lượng ghi ở tiêu đề khác với số đề thực tế, ghi rõ cảnh báo vào mảng warnings.
-7. Đánh số examNumber theo đúng thứ tự thực tế trong tài liệu (1, 2, 3...).
+3. TÁCH RIÊNG TỪNG ĐỀ: Nhận diện mọi ranh giới bắt đầu đề mới trong tài liệu: "Đề 1", "Đề số 02", "Đề ôn luyện", "Đề luyện thi", "Đề tự luyện", "Đề kiểm tra", "Đề khảo sát", "Đề A/B", "Mã đề 101/102", HOẶC khi bài thi lặp lại từ đầu ("PHẦN I / Trắc nghiệm" hoặc "Câu 1 / Bài 1" sau một đề hoàn chỉnh). TUYỆT ĐỐI KHÔNG gộp nhiều đề vào 1 mục!
+4. Đề và Đáp án / Hướng dẫn chấm có thể nằm xen kẽ (Đề 1 -> Đáp án/Hướng dẫn chấm 1 -> Đề 2 -> Đáp án 2...) HOẶC nằm tách riêng (tất cả Đề 1..N trước, sau đó mới tới phần Đáp án / Hướng dẫn chấm cho Đề 1..N), hoặc chỉ có 1 đề kèm 1 đáp án. Hãy ghép ĐÚNG Đáp án / Hướng dẫn chấm với ĐÚNG số đề tương ứng!
+5. examStartLine..examEndLine phải bao trọn NGUYÊN VĂN đề thi (tiêu đề đề, Phần I Trắc nghiệm / Cơ bản, dữ kiện bài toán, công thức LaTeX $...$ / $$...$$, tất cả câu hỏi, thang điểm, Phần II Tự luận) và KHÔNG lẫn phần Hướng dẫn chấm / Đáp án vào đề thi.
+6. rubricStartLine..rubricEndLine phải bao trọn NGUYÊN VĂN Hướng dẫn chấm / Đáp án / Biểu điểm / Lời giải chuẩn của đề đó (kể cả các dòng bảng biểu có dấu | và công thức toán LaTeX). Nếu một đề KHÔNG có hướng dẫn chấm trong tệp, đặt rubricStartLine = 0 và rubricEndLine = 0.
+7. Nếu tiêu đề hoặc lời giới thiệu tài liệu ghi số lượng đề (ví dụ "Bộ 8 đề ôn luyện...") hãy ghi vào declaredExamCountInTitle (nếu không ghi thì đặt 0). Nếu số lượng ghi ở tiêu đề khác với số đề thực tế, ghi rõ cảnh báo vào mảng warnings.
+8. Đánh số examNumber theo đúng thứ tự thực tế trong tài liệu (1, 2, 3...).
 
 === NỘI DUNG TỆP WORD ĐÃ ĐÁNH SỐ DÒNG (TỔNG ${lines.length} DÒNG) ===
 ${numberedDoc}`;
@@ -616,15 +617,122 @@ function parseExamsWithRegexFallback(
   };
 }
 
+function looksLikeMergedMultiExam(examText: string): boolean {
+  const lines = (examText || '').split('\n');
+  const partOneCount = lines.filter((line) =>
+    /^[\s#*•\-–—>]*(?:PHẦN\s*(?:I|1)\b|I\s*[.:]\s*(?:TRẮC\s*NGHIỆM|CÂU\s*HỎI)|A\s*[.:]\s*TRẮC\s*NGHIỆM)/i.test(
+      line.trim()
+    )
+  ).length;
+  if (partOneCount >= 2) return true;
+  const subSplit = splitExamsFromLinesDeterministic(lines, 7, 'merged-check.docx');
+  return subSplit.exams.length >= 2;
+}
+
+function splitMergedExamEntriesIfNeeded(
+  res: WordParseResult,
+  sourceFilename: string
+): WordParseResult {
+  const nextExams: ParsedExamEntry[] = [];
+  let didSplitAny = false;
+  let nextSeqNum = 1;
+  const usedNums = new Set<number>();
+
+  for (const ex of res.exams) {
+    if (!looksLikeMergedMultiExam(ex.fullText)) {
+      let num = ex.examNumber;
+      if (usedNums.has(num)) {
+        num = nextSeqNum;
+        while (usedNums.has(num)) num += 1;
+      }
+      usedNums.add(num);
+      nextSeqNum = Math.max(nextSeqNum, num + 1);
+      nextExams.push({
+        ...ex,
+        examNumber: num,
+        id: `de-${String(num).padStart(2, '0')}`,
+      });
+      continue;
+    }
+
+    const sub = splitExamsFromLinesDeterministic(
+      ex.fullText.split('\n'),
+      7,
+      sourceFilename
+    );
+    if (sub.exams.length >= 2) {
+      didSplitAny = true;
+      // Also split combined rubric if possible
+      const rubricSub = ex.rubricText
+        ? splitExamsFromLinesDeterministic(ex.rubricText.split('\n'), 7, 'rubric.docx')
+        : null;
+      sub.exams.forEach((se, idx) => {
+        let num = se.examNumber;
+        if (usedNums.has(num)) {
+          num = nextSeqNum;
+          while (usedNums.has(num)) num += 1;
+        }
+        usedNums.add(num);
+        nextSeqNum = Math.max(nextSeqNum, num + 1);
+        const matchedRubric =
+          se.rubricText ||
+          rubricSub?.exams.find((re) => re.examNumber === se.examNumber)?.fullText ||
+          (sub.exams.length === rubricSub?.exams.length
+            ? rubricSub.exams[idx]?.fullText || ''
+            : '');
+        nextExams.push({
+          examNumber: num,
+          id: `de-${String(num).padStart(2, '0')}`,
+          title: se.title,
+          fullText: se.fullText,
+          readingPassage: se.readingPassage,
+          questions: se.questions,
+          rubricText: matchedRubric,
+          hasRubric: matchedRubric.length >= 30,
+          isValid: se.isValid,
+          warnings: se.warnings,
+        });
+      });
+    } else {
+      let num = ex.examNumber;
+      if (usedNums.has(num)) {
+        num = nextSeqNum;
+        while (usedNums.has(num)) num += 1;
+      }
+      usedNums.add(num);
+      nextSeqNum = Math.max(nextSeqNum, num + 1);
+      nextExams.push({
+        ...ex,
+        examNumber: num,
+        id: `de-${String(num).padStart(2, '0')}`,
+      });
+    }
+  }
+
+  if (!didSplitAny) return res;
+  nextExams.sort((a, b) => a.examNumber - b.examNumber);
+  return {
+    ...res,
+    exams: nextExams,
+    aiSummary: `${res.aiSummary} Đã tự động tách thêm các đề nằm chung trong tệp thành ${nextExams.length} đề riêng biệt.`.trim(),
+  };
+}
+
 function isParsedResultDetailedEnough(
   res: WordParseResult | null,
-  rawHintLength: number
+  rawHintLength: number,
+  expectedMinExams?: number | null
 ): boolean {
   if (!res || res.exams.length === 0) return false;
+  if (expectedMinExams && expectedMinExams > res.exams.length) return false;
+  if (res.declaredExamCountInTitle && res.declaredExamCountInTitle > res.exams.length) {
+    return false;
+  }
   for (const ex of res.exams) {
     if ((ex.fullText || '').trim().length < 250) return false;
     if (/\[HÌNH ẢNH MINH HỌA #\d+\]/.test(ex.fullText || '')) return false;
     if (/\[HÌNH ẢNH MINH HỌA #\d+\]/.test(ex.rubricText || '')) return false;
+    if (looksLikeMergedMultiExam(ex.fullText || '')) return false;
   }
   if (rawHintLength > 1200 && res.exams.every((e) => !e.hasRubric)) {
     return false;
@@ -749,6 +857,12 @@ NHIỆM VỤ:
 Hãy QUAN SÁT KỸ TỪNG TRANG của tệp ${hasPdf ? 'PDF ảnh đính kèm' : 'hình ảnh đính kèm'}${validExtraImages.length > 0 ? ' (kèm các ảnh minh họa/công thức gốc trích xuất từ tệp Word)' : ''} và trích xuất ĐẦY ĐỦ, NGUYÊN VĂN mọi đề thi Toán + Hướng dẫn chấm / Đáp án, ĐỒNG THỜI CHUẨN HÓA TOÀN BỘ CÔNG THỨC TOÁN sang LaTeX chuẩn.
 
 QUY TẮC BẮT BUỘC:
+0. TÁCH RIÊNG ĐẦY ĐỦ TẤT CẢ CÁC ĐỀ TRONG TỆP (QUAN TRỌNG NHẤT):
+   - Một tệp có thể chứa NHIỀU đề (2, 3, 5, 10 đề...). BẮT BUỘC tách MỖI ĐỀ thành 01 phần tử RIÊNG trong mảng \`exams\`!
+   - TUYỆT ĐỐI KHÔNG gộp 2 hay nhiều đề vào cùng một \`fullText\`.
+   - Nhận diện ranh giới đề mới qua: "ĐỀ 1", "ĐỀ SỐ 02", "Đề ôn luyện", "Đề luyện thi", "Đề tự luyện", "Đề kiểm tra", "Đề khảo sát", "Đề A/B", "Mã đề 101/102", HOẶC bất kỳ chỗ nào bắt đầu lại "PHẦN I / Trắc nghiệm" hoặc "Câu 1 / Bài 1" sau một đề trước đó.
+   - Đề và Đáp án có thể xen kẽ (Đề 1 -> ĐA 1 -> Đề 2 -> ĐA 2) HOẶC tách riêng (tất cả Đề 1..N rồi mới đến ĐA 1..N). Hãy ghép ĐÚNG \`rubricText\` cho từng đề tương ứng.
+   - Đánh số \`examNumber\` tuần tự đúng theo từng đề (1, 2, 3...).
 1. Chuẩn hóa công thức toán sang LaTeX:
    - Công thức trong dòng đặt trong cặp \`$...$\` (ví dụ: \`$x^2 - 4x + 3 = 0$\`, \`$\\frac{x+1}{x-2}$\`, \`$\\sqrt{x+1}$\`, \`$\\widehat{ABC} = 60^\\circ$\`, \`$\\triangle ABC \\sim \\triangle DEF$\`, \`$AB \\perp CD$\`, \`$x \\ge 0$\`, \`$x \\ne 2$\`).
    - Hệ phương trình hoặc công thức độc lập xuống dòng đặt trong \`$$...$$\` (ví dụ: \`$$\\begin{cases} 2x + y = 5 \\\\ x - y = 1 \\end{cases}$$\`).
@@ -947,6 +1061,14 @@ export async function parseExamsFromDocx(
     if (shapeCount > 0) visualNoteParts.push(`${shapeCount} hình vẽ/hộp chữ`);
     const visualNote = ` Đã đọc sâu bằng bản ảnh PDF (${visualNoteParts.join(', ') || 'bảo toàn bố cục'}) để xuất trọn vẹn 1 bản LaTeX chi tiết.`;
 
+    const declaredCountHint = detectDeclaredExamCount(structuredText);
+    const detCountHint = splitExamsFromLinesDeterministic(
+      structuredText.split('\n'),
+      7,
+      'hint.docx'
+    ).exams.length;
+    const expectedMinExams = Math.max(declaredCountHint || 0, detCountHint > 1 ? detCountHint : 0) || null;
+
     let visualRes = await parseExamsWithGeminiVisualPdf({
       pdfBuffer: options?.visualPdfBuffer,
       sourceKind: 'docx',
@@ -955,7 +1077,7 @@ export async function parseExamsFromDocx(
       thinkingLevel: 'medium',
     });
 
-    if (!isParsedResultDetailedEnough(visualRes, structuredText.length)) {
+    if (!isParsedResultDetailedEnough(visualRes, structuredText.length, expectedMinExams)) {
       const retryRes = await parseExamsWithGeminiVisualPdf({
         pdfBuffer: options?.visualPdfBuffer,
         sourceKind: 'docx',
@@ -964,11 +1086,14 @@ export async function parseExamsFromDocx(
         thinkingLevel: 'high',
       });
       if (retryRes && retryRes.exams.length > 0) {
-        visualRes = retryRes;
+        if (!visualRes || retryRes.exams.length >= visualRes.exams.length) {
+          visualRes = retryRes;
+        }
       }
     }
 
     if (visualRes && visualRes.exams.length > 0) {
+      visualRes = splitMergedExamEntriesIfNeeded(visualRes, 'de-toan.docx');
       visualRes.warnings = [...baseWarnings, ...visualRes.warnings];
       visualRes.aiSummary = `${visualRes.aiSummary}${visualNote}`.trim();
       visualRes.extractionMode = 'xml_plus_visual_pdf';
@@ -997,9 +1122,24 @@ export async function parseExamsFromDocx(
       : '';
 
   // Step 1: Run AI-powered verbatim splitting; surface quota/cooldown error instead of silently masking it
-  const aiResult = await analyzeDocxWithGemini(lines, declaredCount);
+  let aiResult = await analyzeDocxWithGemini(lines, declaredCount);
   if (aiResult && aiResult.exams.length > 0) {
-    if (!isParsedResultDetailedEnough(aiResult, structuredText.length) && hasVisualInput) {
+    aiResult = splitMergedExamEntriesIfNeeded(aiResult, 'de-toan.docx');
+    const detFallbackCheck = splitExamsFromLinesDeterministic(lines, 7, 'de-toan.docx');
+    if (detFallbackCheck.exams.length > aiResult.exams.length) {
+      const fallbackRes = parseExamsWithRegexFallback(
+        lines,
+        declaredCount !== null ? [declaredCount] : [],
+        [
+          ...baseWarnings,
+          `Phát hiện tệp có ${detFallbackCheck.exams.length} đề nhưng AI chỉ tách ${aiResult.exams.length} đề — đã ưu tiên kết quả tách đủ ${detFallbackCheck.exams.length} đề.`,
+        ]
+      );
+      fallbackRes.aiSummary = `${fallbackRes.aiSummary}${ommlNote}`.trim();
+      fallbackRes.extractionMode = 'xml';
+      return fallbackRes;
+    }
+    if (!isParsedResultDetailedEnough(aiResult, structuredText.length, declaredCount) && hasVisualInput) {
       const deepRes = await parseExamsWithGeminiVisualPdf({
         pdfBuffer: options?.visualPdfBuffer,
         sourceKind: 'docx',
@@ -1008,10 +1148,11 @@ export async function parseExamsFromDocx(
         thinkingLevel: 'high',
       });
       if (deepRes && deepRes.exams.length > 0) {
-        deepRes.warnings = [...baseWarnings, ...deepRes.warnings];
-        deepRes.aiSummary = `${deepRes.aiSummary} Đã tự động nâng cấp đọc sâu bằng bản ảnh PDF (LaTeX đầy đủ).`.trim();
-        deepRes.extractionMode = 'xml_plus_visual_pdf';
-        return deepRes;
+        const cleanedDeep = splitMergedExamEntriesIfNeeded(deepRes, 'de-toan.docx');
+        cleanedDeep.warnings = [...baseWarnings, ...cleanedDeep.warnings];
+        cleanedDeep.aiSummary = `${cleanedDeep.aiSummary} Đã tự động nâng cấp đọc sâu bằng bản ảnh PDF (LaTeX đầy đủ).`.trim();
+        cleanedDeep.extractionMode = 'xml_plus_visual_pdf';
+        return cleanedDeep;
       }
     }
     aiResult.warnings = [...baseWarnings, ...aiResult.warnings];
@@ -1080,11 +1221,12 @@ export async function parseExamsFromPdf(
   });
 
   if (isParsedResultDetailedEnough(pass1, 0) && pass1) {
-    pass1.extractionMode = 'visual_pdf';
-    return pass1;
+    const cleaned = splitMergedExamEntriesIfNeeded(pass1, 'de-toan.pdf');
+    cleaned.extractionMode = 'visual_pdf';
+    return cleaned;
   }
 
-  // Pass 2: high thinking escalation on rendered Image-PDF for scanned/complex documents
+  // Pass 2: high thinking escalation on rendered Image-PDF for scanned/complex/multi-exam documents
   const pass2 = await parseExamsWithGeminiVisualPdf({
     pdfBuffer: visualPdf,
     sourceKind: 'pdf',
@@ -1092,14 +1234,18 @@ export async function parseExamsFromPdf(
   });
 
   if (pass2 && pass2.exams.length > 0) {
-    pass2.extractionMode = 'visual_pdf';
-    pass2.aiSummary = `${pass2.aiSummary} Đã chạy vòng đọc sâu KIE (thinking cao) trên bản ảnh PDF.`.trim();
-    return pass2;
+    const best =
+      pass1 && pass1.exams.length > pass2.exams.length ? pass1 : pass2;
+    const cleaned = splitMergedExamEntriesIfNeeded(best, 'de-toan.pdf');
+    cleaned.extractionMode = 'visual_pdf';
+    cleaned.aiSummary = `${cleaned.aiSummary} Đã chạy vòng đọc sâu KIE (thinking cao) để tách đủ đề.`.trim();
+    return cleaned;
   }
 
   if (pass1 && pass1.exams.length > 0) {
-    pass1.extractionMode = 'visual_pdf';
-    return pass1;
+    const cleaned = splitMergedExamEntriesIfNeeded(pass1, 'de-toan.pdf');
+    cleaned.extractionMode = 'visual_pdf';
+    return cleaned;
   }
 
   return {

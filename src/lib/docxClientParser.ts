@@ -159,11 +159,32 @@ export function splitExamsFromLinesDeterministic(
   const fullJoined = lines.join('\n');
   const declared = detectDeclaredExamCount(fullJoined);
 
+  const cleanHeaderLine = (raw: string) =>
+    raw
+      .replace(/^[\s#*•\-–—>]+/, '')
+      .replace(/[\s*_]+$/, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  // Matches: "ĐỀ SỐ 01", "ĐỀ 1: ...", "ĐỀ 2 - Toán 9", "ĐỀ ÔN LUYỆN 03 (90 phút)", "ĐỀ KHẢO SÁT SỐ 4", etc.
   const examHeaderRegex =
-    /^\s*(?:ĐỀ(?:\s+(?:ÔN\s*LUYỆN|ÔN\s*TẬP|KIỂM\s*TRA|THAM\s*KHẢO|MINH\s*HỌA|LUYỆN\s*TẬP|CUỐI\s*K[ÌI]|GIỮA\s*K[ÌI]|THI))?(?:\s+SỐ)?)\s*0?(\d{1,2})(?:\s*[:.\-–—]|\s*$)/i;
+    /^(?:ĐỀ(?:\s+(?:ÔN\s*LUYỆN|ÔN\s*TẬP|ÔN\s*THI|LUYỆN\s*THI|TỰ\s*LUYỆN|KIỂM\s*TRA|KHẢO\s*SÁT|THAM\s*KHẢO|MINH\s*HỌA|LUYỆN\s*TẬP|CUỐI\s*K[ÌI]|GIỮA\s*K[ÌI]|HỌC\s*K[ÌI]|CHÍNH\s*THỨC|MẪU|THI|TOÁN(?:\s*[6-9])?))*\s*(?:SỐ\s*)?0?(\d{1,2}))(?=\s*(?:[:.\-–—(/]|\b(?:TOÁN|THỜI\s*GIAN|NĂM\s*HỌC|LỚP|KHỐI|MÃ|PHẦN|MÔN|K[ÌI]|HK|GK|CK)\b|$))/i;
+
+  // Matches compound titles ending with "Đề 2", e.g. "KIỂM TRA GIỮA HỌC KÌ I – ĐỀ 02"
+  const trailingExamNumRegex =
+    /(?:^|[\s\-–—:,(])ĐỀ(?:\s+(?:SỐ|ÔN\s*LUYỆN|LUYỆN\s*THI|TỰ\s*LUYỆN|THAM\s*KHẢO|MINH\s*HỌA))?\s*0?(\d{1,2})\b/i;
+
+  // Matches letter-coded or exam-code headers: "ĐỀ A", "ĐỀ B", "MÃ ĐỀ 101", "MÃ ĐỀ 01"
+  const examCodeHeaderRegex =
+    /^(?:MÃ\s*ĐỀ\s*0?(\d{1,4})|ĐỀ\s+(?:SỐ\s*)?([A-H]))(?=\s*(?:[:.\-–—(/]|$))/i;
 
   const rubricHeaderRegex =
-    /^\s*(?:(?:PHẦN\s*[A-Z0-9]+\s*[:.\-–—]\s*)?(?:HƯỚNG\s*DẪN\s*CHẤM|ĐÁP\s*ÁN(?:\s*(?:VÀ|[-–—&])\s*(?:HƯỚNG\s*DẪN\s*CHẤM|BIỂU\s*ĐIỂM))?|BIỂU\s*ĐIỂM(?:\s*CHẤM)?))(?:\s+(?:ĐỀ(?:\s+(?:ÔN\s*LUYỆN|ÔN\s*TẬP|SỐ))?\s*0?(\d{1,2})))?/i;
+    /^(?:(?:PHẦN\s*[A-Z0-9]+\s*[:.\-–—]\s*)?(?:HƯỚNG\s*DẪN\s*(?:CHẤM|GIẢI)|ĐÁP\s*ÁN(?:\s*(?:VÀ|&|[-–—/])\s*(?:HƯỚNG\s*DẪN\s*(?:CHẤM|GIẢI)|BIỂU\s*ĐIỂM|LỜI\s*GIẢI))?|BIỂU\s*ĐIỂM(?:\s*CHẤM)?|LỜI\s*GIẢI\s*(?:CHI\s*TIẾT|THAM\s*KHẢO|CHUẨN)?))(?:\s+(?:CỦA\s+)?(?:ĐỀ(?:\s+(?:ÔN\s*LUYỆN|ÔN\s*TẬP|LUYỆN\s*THI|SỐ))?\s*0?(\d{1,2})))?/i;
+
+  const isPartOneHeader = (cleaned: string): boolean =>
+    /^(?:PHẦN\s*(?:I|1)\b|I\s*[.:]\s*(?:TRẮC\s*NGHIỆM|CÂU\s*HỎI|LÝ\s*THUYẾT)|A\s*[.:]\s*TRẮC\s*NGHIỆM)/i.test(
+      cleaned
+    );
 
   interface Marker {
     lineIndex: number;
@@ -174,10 +195,19 @@ export function splitExamsFromLinesDeterministic(
 
   const markers: Marker[] = [];
   let inGlobalRubricZone = false;
+  let lastSeenCodeOrder = 0;
+  const codeToExamNum = new Map<string, number>();
 
   for (let i = 0; i < lines.length; i++) {
-    const trimmed = lines[i].trim();
-    if (!trimmed || trimmed.length > 140) continue;
+    const rawTrimmed = lines[i].trim();
+    if (!rawTrimmed || rawTrimmed.length > 180) continue;
+    const trimmed = cleanHeaderLine(rawTrimmed);
+    if (!trimmed) continue;
+
+    // Skip lines that look like questions referencing "đề 1" or regular prose sentences
+    if (/^(?:Câu|Bài|Ý|Ví\s*dụ|Ghi\s*chú|Lưu\s*ý|Ta\s*có|Theo|Từ|Suy\s*ra|Vậy)\b/i.test(trimmed)) {
+      continue;
+    }
 
     const rMatch = rubricHeaderRegex.exec(trimmed);
     if (rMatch) {
@@ -192,23 +222,111 @@ export function splitExamsFromLinesDeterministic(
       continue;
     }
 
+    let matchedExamNum: number | null = null;
     const eMatch = examHeaderRegex.exec(trimmed);
     if (eMatch) {
-      const num = parseInt(eMatch[1], 10);
-      if (num >= 1 && num <= 30) {
-        const prevMarker = markers[markers.length - 1];
-        const alreadySawExamNum = markers.some((mk) => mk.kind === 'exam' && mk.examNumber === num);
-        if (
-          inGlobalRubricZone ||
-          (prevMarker && prevMarker.kind === 'rubric_section' && alreadySawExamNum) ||
-          alreadySawExamNum
-        ) {
-          inGlobalRubricZone = true;
-          markers.push({ lineIndex: i, kind: 'rubric_exam', examNumber: num, lineText: trimmed });
-        } else {
-          markers.push({ lineIndex: i, kind: 'exam', examNumber: num, lineText: trimmed });
+      const n = parseInt(eMatch[1], 10);
+      if (n >= 1 && n <= 50) matchedExamNum = n;
+    } else if (/^KIỂM\s*TRA|^BÀI\s*KIỂM\s*TRA|^KHẢO\s*SÁT|^ÔN\s*TẬP|^TUYỂN\s*TẬP/i.test(trimmed)) {
+      const tMatch = trailingExamNumRegex.exec(trimmed);
+      if (tMatch) {
+        const n = parseInt(tMatch[1], 10);
+        if (n >= 1 && n <= 50) matchedExamNum = n;
+      }
+    } else {
+      const cMatch = examCodeHeaderRegex.exec(trimmed);
+      if (cMatch) {
+        const key = (cMatch[1] ? `CODE_${cMatch[1]}` : `LET_${cMatch[2]}`).toUpperCase();
+        if (!codeToExamNum.has(key)) {
+          lastSeenCodeOrder += 1;
+          codeToExamNum.set(key, lastSeenCodeOrder);
+        }
+        matchedExamNum = codeToExamNum.get(key) ?? null;
+      }
+    }
+
+    if (matchedExamNum !== null) {
+      // Guard against false positives like "Đề 10 điểm" or "Đề 90 phút"
+      if (
+        /^ĐỀ\s+\d+\s*(?:ĐIỂM|PHÚT|CÂU|TRANG|BÀI)\b/i.test(trimmed) ||
+        /^ĐỀ\s+(?:BÀI|CƯƠNG|XUẤT|NGHỊ|TÀI)\b/i.test(trimmed)
+      ) {
+        continue;
+      }
+      const prevMarker = markers[markers.length - 1];
+      const alreadySawExamNum = markers.some(
+        (mk) => mk.kind === 'exam' && mk.examNumber === matchedExamNum
+      );
+      if (
+        inGlobalRubricZone ||
+        (prevMarker && prevMarker.kind === 'rubric_section' && alreadySawExamNum) ||
+        alreadySawExamNum
+      ) {
+        inGlobalRubricZone = true;
+        markers.push({
+          lineIndex: i,
+          kind: 'rubric_exam',
+          examNumber: matchedExamNum,
+          lineText: trimmed,
+        });
+      } else {
+        markers.push({
+          lineIndex: i,
+          kind: 'exam',
+          examNumber: matchedExamNum,
+          lineText: trimmed,
+        });
+      }
+    }
+  }
+
+  // Secondary detection: if fewer than 2 explicit "ĐỀ SỐ N" headers exist,
+  // check for repeated "PHẦN I" headers (each signaling the start of a new exam!)
+  const explicitExamMarkers = markers.filter((mk) => mk.kind === 'exam');
+  if (explicitExamMarkers.length < 2) {
+    const firstGlobalRubricIdx = markers.findIndex((mk) => mk.kind === 'rubric_section' || mk.kind === 'rubric_exam');
+    const scanEnd = firstGlobalRubricIdx >= 0 ? markers[firstGlobalRubricIdx].lineIndex : lines.length;
+    const partOneLines: number[] = [];
+    for (let i = 0; i < scanEnd; i++) {
+      const cleaned = cleanHeaderLine(lines[i].trim());
+      if (!cleaned || cleaned.length > 140) continue;
+      if (isPartOneHeader(cleaned)) {
+        // Require meaningful gap from previous PHẦN I so table-of-contents isn't split
+        if (partOneLines.length === 0 || i - partOneLines[partOneLines.length - 1] >= 12) {
+          partOneLines.push(i);
         }
       }
+    }
+    if (partOneLines.length >= 2) {
+      const syntheticMarkers: Marker[] = [];
+      partOneLines.forEach((pIdx, idx) => {
+        // Walk up up to 4 non-empty lines to include the exam title line if present
+        let startIdx = pIdx;
+        let titleLine = '';
+        for (let k = pIdx - 1; k >= Math.max(0, pIdx - 4); k--) {
+          const prevClean = cleanHeaderLine(lines[k].trim());
+          if (!prevClean) continue;
+          if (/^Câu\s*\d|^Bài\s*\d|^[A-D]\s*[.)]/i.test(prevClean)) break;
+          if (idx > 0 && k <= partOneLines[idx - 1]) break;
+          startIdx = k;
+          titleLine = prevClean;
+          if (/ĐỀ|KIỂM\s*TRA|KHẢO\s*SÁT|MÃ\s*ĐỀ|TOÁN/i.test(prevClean)) break;
+        }
+        syntheticMarkers.push({
+          lineIndex: startIdx,
+          kind: 'exam',
+          examNumber: idx + 1,
+          lineText: titleLine || `Đề ôn luyện số ${String(idx + 1).padStart(2, '0')}`,
+        });
+      });
+      // Preserve any rubric markers that appear after the last synthetic exam start
+      const preservedRubrics = markers.filter(
+        (mk) =>
+          (mk.kind === 'rubric_section' || mk.kind === 'rubric_exam') &&
+          mk.lineIndex > syntheticMarkers[syntheticMarkers.length - 1].lineIndex
+      );
+      markers.length = 0;
+      markers.push(...syntheticMarkers, ...preservedRubrics);
     }
   }
 
@@ -229,7 +347,7 @@ export function splitExamsFromLinesDeterministic(
 
     if (/PHẦN\s*I|Câu\s*1\b|Bài\s*1\b/i.test(examText)) {
       const rawFileTitle = sourceFilename
-        .replace(/\.docx$/i, '')
+        .replace(/\.(?:docx|pdf)$/i, '')
         .replace(/_/g, ' ')
         .replace(/\s{2,}/g, ' ')
         .trim();
@@ -241,7 +359,7 @@ export function splitExamsFromLinesDeterministic(
         `Đề luyện thi Toán ${gradeLevel} – Đề số 01`;
 
       const numMatch = titleCandidate.match(/(?:Đề\s*(?:số\s*)?)0?(\d{1,2})\b/i);
-      const examNum = numMatch ? Math.max(1, Math.min(30, parseInt(numMatch[1], 10))) : 1;
+      const examNum = numMatch ? Math.max(1, Math.min(50, parseInt(numMatch[1], 10))) : 1;
       examTexts.set(examNum, { title: titleCandidate, text: examText });
       if (rubricText) {
         rubricTexts.set(examNum, rubricText);
