@@ -47,11 +47,8 @@ import {
   purgeExamPendingImagesAdminFirestore,
   saveDriveStorageConfigFirestore,
   subscribeBackgroundDriveSync,
-  subscribeBackgroundDriveSyncState,
   syncDualStorageNowFirestore,
   syncLocalSqliteSeedToFirestore,
-  triggerBackgroundDriveCatchupNowFirestore,
-  type BackgroundDriveSyncState,
   type DualStorageSyncStatus,
   type ExamImageStorageSummary,
   type LocalSeedCheckResult,
@@ -236,13 +233,6 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
   const [addingClass, setAddingClass] = useState(false);
   const [addClassErr, setAddClassErr] = useState<string | null>(null);
   const [portalNotice, setPortalNotice] = useState<string | null>(null);
-  const [bgDriveSync, setBgDriveSync] = useState<BackgroundDriveSyncState>({
-    running: false,
-    recoveredCount: 0,
-    driveOnlyCount: 0,
-    lastError: null,
-    lastCompletedAt: null,
-  });
 
   // Confirm delete class modal state
   const [classToDelete, setClassToDelete] = useState<ClassInfo | null>(null);
@@ -401,23 +391,11 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
   }, [refreshCore, loadExamImageStats, loadDriveConfig, loadDualSyncStatus]);
 
   useEffect(() => {
-    const unsubRecovered = subscribeBackgroundDriveSync((recoveredCount) => {
+    return subscribeBackgroundDriveSync(() => {
       if (unmountedRef.current) return;
       void refreshCore();
       void loadSubmissions();
-      if (recoveredCount > 0) {
-        setPortalNotice(
-          `Đã tự động bổ sung ${recoveredCount} bài nộp từ Google Drive sang Firestore — lần sau vào danh sách sẽ tải nhanh ngay.`
-        );
-      }
     });
-    const unsubState = subscribeBackgroundDriveSyncState((state) => {
-      if (!unmountedRef.current) setBgDriveSync(state);
-    });
-    return () => {
-      unsubRecovered();
-      unsubState();
-    };
   }, [refreshCore, loadSubmissions]);
 
   useEffect(() => {
@@ -962,31 +940,6 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
             className="p-1 rounded-lg hover:bg-emerald-100 text-emerald-800 cursor-pointer"
           >
             <X className="w-4 h-4" />
-          </button>
-        </div>
-      )}
-
-      {bgDriveSync.running && (
-        <div className="px-4 py-3 rounded-xl bg-blue-50 border border-blue-200 flex items-center justify-between gap-3 text-sm text-blue-900">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <RefreshCw className="w-4 h-4 animate-spin text-blue-700 shrink-0" />
-            <span>
-              Đang tự động rà soát ngầm bài nộp mới trên Google Drive và bổ sung sang Firestore (không ảnh hưởng thao tác, lần đầu mất khoảng 1 phút)...
-            </span>
-          </div>
-        </div>
-      )}
-
-      {!bgDriveSync.running && bgDriveSync.lastError && (
-        <div className="px-4 py-3 rounded-xl bg-amber-50 border border-amber-200 flex flex-wrap items-center justify-between gap-3 text-sm text-amber-950">
-          <span>{bgDriveSync.lastError}</span>
-          <button
-            type="button"
-            onClick={() => triggerBackgroundDriveCatchupNowFirestore()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-xs font-semibold cursor-pointer"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Rà soát lại
           </button>
         </div>
       )}

@@ -1624,6 +1624,14 @@ const EXAM_VISUAL_CLIENT_CACHE_TTL_MS = 300_000;
 let examVisualListClientCache: { ts: number; items: ExamVisualMeta[] } | null = null;
 const examVisualByIdClientCache = new Map<string, { ts: number; meta: ExamVisualMeta | null }>();
 
+export function getCachedExamVisualMeta(examId: string): ExamVisualMeta | null {
+  return examVisualByIdClientCache.get(examId)?.meta ?? null;
+}
+
+export function getCachedExamVisualMetas(): ExamVisualMeta[] {
+  return examVisualListClientCache?.items ?? [];
+}
+
 export async function saveExamVisualMetaOnServer(
   idToken: string | null,
   meta: ExamVisualMeta

@@ -77,6 +77,8 @@ import {
   fetchDriveSubmissionById,
   fetchExamVisualMetaFromServer,
   fetchPublicCatalogSnapshotFromServer,
+  getCachedExamVisualMeta,
+  getCachedExamVisualMetas,
   getCatalogSnapshotDirect,
   isLegacyGoogleDriveWebhookUrl,
   isValidGoogleDriveWebhookUrl,
@@ -98,6 +100,7 @@ import {
   uploadImageToGoogleDrive,
   uploadStudentBatchesDirect,
 } from './googleDriveStorage.ts';
+import { enqueueDriveBackup } from './driveBackupQueue.ts';
 
 export { inferGradeLevelFromClassName, normalizeClassCode };
 
@@ -1019,6 +1022,7 @@ export async function publishPublicCatalogSnapshotFirestore(): Promise<{
   syncedToDrive: boolean;
   catalogVersion: number;
 }> {
+  invalidateAdminCatalogCaches();
   try {
     const [settings, existingMetaSnap, classSnap, examSnap, studentSnap] = await Promise.all([
       getSettingsDoc(),
@@ -1325,26 +1329,64 @@ export async function getPublicStatusFirestore(): Promise<PublicStatusPayload> {
   }
 }
 
+const STUDENTS_BY_CLASS_MEM_TTL_MS = 60_000;
+const studentsByClassMemCache = new Map<string, { ts: number; students: StudentRecord[] }>();
+
+function mapRosterStudents(
+  cleanClass: string,
+  list: Array<{ id: number; orderIndex: number; fullName: string }>
+): StudentRecord[] {
+  return list.map((s) => ({
+    id: s.id,
+    className: cleanClass,
+    orderIndex: s.orderIndex,
+    fullName: s.fullName,
+  }));
+}
+
 export async function getPublicStudentsByClassFirestore(
   className: string
 ): Promise<{ students: StudentRecord[] }> {
   const cleanClass = normalizeClassCode(className);
-  const localRoster = readLocalStudentsByClass(cleanClass);
+  const now = Date.now();
+  const memHit = studentsByClassMemCache.get(cleanClass);
+  if (memHit && now - memHit.ts < STUDENTS_BY_CLASS_MEM_TTL_MS) {
+    return { students: memHit.students };
+  }
 
-  // FIRESTORE FIRST: check catalogVersion via settings/meta (often already cached in RAM for 30s)
+  const localRoster = readLocalStudentsByClass(cleanClass);
+  // Instant return from localStorage cache when available; refresh from Firebase silently in background
+  if (localRoster && localRoster.students.length > 0) {
+    const mapped = mapRosterStudents(cleanClass, localRoster.students);
+    studentsByClassMemCache.set(cleanClass, { ts: now, students: mapped });
+    void fetchSettingsMetaFirestoreFirst()
+      .then(async (meta) => {
+        if (!meta || localRoster.catalogVersion === meta.catalogVersion) return;
+        const rosterSnap = await getDoc(doc(db, 'studentsByClass', cleanClass));
+        if (!rosterSnap.exists()) return;
+        const data = rosterSnap.data() as StudentsByClassDoc;
+        const normalized: StudentsByClassDoc = {
+          className: cleanClass,
+          gradeLevel: normalizeGradeLevel(data.gradeLevel, inferGradeLevelFromClassName(cleanClass)),
+          catalogVersion: Number(data.catalogVersion) || meta.catalogVersion || 1,
+          students: Array.isArray(data.students) ? data.students : [],
+          updatedAt: timestampToIso(data.updatedAt),
+        };
+        saveLocalStudentsByClass(normalized);
+        studentsByClassMemCache.set(cleanClass, {
+          ts: Date.now(),
+          students: mapRosterStudents(cleanClass, normalized.students),
+        });
+      })
+      .catch(() => {
+        // Non-fatal background refresh
+      });
+    return { students: mapped };
+  }
+
+  // FIRESTORE FIRST when no local cache yet
   try {
     const meta = await fetchSettingsMetaFirestoreFirst().catch(() => null);
-    if (localRoster && meta && localRoster.catalogVersion === meta.catalogVersion && localRoster.students.length > 0) {
-      return {
-        students: localRoster.students.map((s) => ({
-          id: s.id,
-          className: cleanClass,
-          orderIndex: s.orderIndex,
-          fullName: s.fullName,
-        })),
-      };
-    }
-
     const rosterSnap = await getDoc(doc(db, 'studentsByClass', cleanClass));
     if (rosterSnap.exists()) {
       const data = rosterSnap.data() as StudentsByClassDoc;
@@ -1356,14 +1398,9 @@ export async function getPublicStudentsByClassFirestore(
         updatedAt: timestampToIso(data.updatedAt),
       };
       saveLocalStudentsByClass(normalized);
-      return {
-        students: normalized.students.map((s) => ({
-          id: s.id,
-          className: cleanClass,
-          orderIndex: s.orderIndex,
-          fullName: s.fullName,
-        })),
-      };
+      const mapped = mapRosterStudents(cleanClass, normalized.students);
+      studentsByClassMemCache.set(cleanClass, { ts: Date.now(), students: mapped });
+      return { students: mapped };
     }
 
     // Fallback to querying /students collection when studentsByClass hasn't been generated yet
@@ -1842,41 +1879,11 @@ export async function submitStudentExamFirestore(
     updatedAt: nowIso,
   };
 
-  // 4. Save student submission metadata to Google Drive FIRST, then mirror to server memory
-  // sequentially with skipDrivePut to avoid creating duplicate ${subId}.json files in Drive.
-  onProgress?.({ step: 4, label: 'Đang lưu bài làm và ảnh sang Google Drive...' });
-  const metaForDrive: Record<string, unknown> = {
-    ...docPayload,
-    submissionId,
-    storageTarget: 'gdrive_only',
-    firestoreFailed: false,
-    pendingFirestoreSync: false,
-  };
-
-  const directMetaRes = driveEnabled
-    ? await saveSubmissionMetaDirect(
-        metaForDrive,
-        effectiveDriveWebhook,
-        localDriveCfg.backupWebhookUrl
-      )
-    : { ok: false };
-
-  const serverMirrorRes = await mirrorSubmissionToDriveServer(metaForDrive, {
-    skipDrivePut: Boolean(directMetaRes.ok),
-  }).catch(() => ({ ok: false }));
-
-  const driveMetaSaved = Boolean(directMetaRes.ok || serverMirrorRes.ok);
-
-  if (!driveMetaSaved) {
-    throw new OfflineZipRecommendedError(
-      outboxSaved
-        ? 'Không thể kết nối Google Drive lúc nộp bài. Ảnh đã lưu an toàn vào hàng đợi trình duyệt — em hãy tải ngay Gói nộp bài khẩn cấp (.zip) để gửi cô/thầy phòng hờ!'
-        : 'Không thể kết nối Google Drive để lưu bài nộp. Em hãy tải Gói nộp bài khẩn cấp (.zip) để nộp trực tiếp cho giáo viên.'
-    );
-  }
-
-  // 5. Best-effort compact metadata record in Firestore (NO base64 blobs — ~2-3 KB) so the
-  // teacher list and student lookup stay instant even when Google Drive is slow or cold.
+  // 4. FIREBASE-FIRST: Save compact text/metadata to Firestore FIRST (instant, NO base64 images).
+  // Handwritten images & PDFs are already stored on Google Drive above.
+  onProgress?.({ step: 4, label: 'Đang lưu phiếu nộp bài vào hệ thống...' });
+  let firestoreSaved = false;
+  let firestoreFailed = false;
   try {
     const cleanFsPayload = buildFirestoreSubmissionCreatePayload(
       {
@@ -1895,6 +1902,7 @@ export async function submitStudentExamFirestore(
     );
     const lookupId = buildSubmissionLookupId(className, safeStudentNumericId, examId);
     await setDoc(doc(db, 'submissions', submissionId), cleanFsPayload);
+    firestoreSaved = true;
     try {
       await setDoc(doc(db, 'submissionLookup', lookupId), {
         id: lookupId,
@@ -1909,19 +1917,55 @@ export async function submitStudentExamFirestore(
       console.warn('Best-effort Firestore submissionLookup skipped:', lookupErr);
     }
   } catch (fsErr) {
-    // Non-fatal: submission is already safely saved on Google Drive.
-    console.warn('Best-effort Firestore submission index skipped:', fsErr);
+    firestoreFailed = true;
+    console.warn('Firestore primary submit failed; falling back to direct Google Drive save:', fsErr);
+  }
+
+  // 5. Queue non-blocking background backup to Google Drive (if Firestore succeeded),
+  // OR await direct Drive backup (if Firestore failed) so zero student submissions are ever lost.
+  const metaForDrive: Record<string, unknown> = {
+    ...docPayload,
+    submissionId,
+    storageTarget: firestoreSaved ? 'firestore_primary_drive_backup' : 'gdrive_only',
+    firestoreFailed,
+    pendingFirestoreSync: !firestoreSaved,
+  };
+
+  if (firestoreSaved) {
+    enqueueDriveBackup(metaForDrive);
+  } else {
+    const directMetaRes = driveEnabled
+      ? await saveSubmissionMetaDirect(
+          metaForDrive,
+          effectiveDriveWebhook,
+          localDriveCfg.backupWebhookUrl
+        )
+      : { ok: false };
+
+    const serverMirrorRes = await mirrorSubmissionToDriveServer(metaForDrive, {
+      skipDrivePut: Boolean(directMetaRes.ok),
+    }).catch(() => ({ ok: false }));
+
+    const driveMetaSaved = Boolean(directMetaRes.ok || serverMirrorRes.ok);
+    if (!driveMetaSaved) {
+      enqueueDriveBackup(metaForDrive);
+      throw new OfflineZipRecommendedError(
+        outboxSaved
+          ? 'Không thể kết nối Firebase hoặc Google Drive lúc nộp bài. Ảnh đã lưu an toàn vào hàng đợi trình duyệt — em hãy tải ngay Gói nộp bài khẩn cấp (.zip) để gửi cô/thầy phòng hờ!'
+          : 'Không thể kết nối Firebase hoặc Google Drive để lưu bài nộp. Em hãy tải Gói nộp bài khẩn cấp (.zip) để nộp trực tiếp cho giáo viên.'
+      );
+    }
   }
 
   invalidateAdminSubmissionsCache();
-  onProgress?.({ step: 5, label: 'Hoàn tất nộp bài lên Google Drive!' });
+  onProgress?.({ step: 5, label: 'Hoàn tất nộp bài!' });
 
   return {
     submissionId,
     accessToken: submissionId,
     storageProvider,
     pendingMediaSync: status === 'pending_media_sync',
-    firestoreFailed: false,
+    firestoreFailed,
     driveFolderId,
   };
 }
@@ -2105,29 +2149,52 @@ export async function getPublicSubmissionFirestore(
 // 2. TEACHER / ADMIN OPERATIONS (Requires Firebase Google Auth)
 // ============================================================================
 
+const ADMIN_CATALOG_MEM_TTL_MS = 60_000;
+let adminClassesMemCache: { ts: number; data: ClassInfo[] } | null = null;
+let adminExamsMemCache: { ts: number; data: TeacherExam[] } | null = null;
+
+function invalidateAdminCatalogCaches(): void {
+  adminClassesMemCache = null;
+  adminExamsMemCache = null;
+  studentsByClassMemCache.clear();
+}
+
 async function fetchAllAdminClasses(): Promise<ClassInfo[]> {
+  const now = Date.now();
+  if (adminClassesMemCache && now - adminClassesMemCache.ts < ADMIN_CATALOG_MEM_TTL_MS) {
+    return adminClassesMemCache.data;
+  }
   try {
     const snap = await getDocs(query(collection(db, 'classes'), limit(150)));
-    return snap.docs
+    const classes = snap.docs
       .map((s) => mapClassDoc(s.data() as FirestoreClassDoc))
       .sort((a, b) => a.gradeLevel - b.gradeLevel || a.sortOrder - b.sortOrder || a.name.localeCompare(b.name));
+    adminClassesMemCache = { ts: now, data: classes };
+    return classes;
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, 'classes');
   }
 }
 
 async function fetchAllAdminExams(): Promise<TeacherExam[]> {
+  const now = Date.now();
+  if (adminExamsMemCache && now - adminExamsMemCache.ts < ADMIN_CATALOG_MEM_TTL_MS) {
+    return adminExamsMemCache.data;
+  }
   let examDocs: FirestoreExamDoc[] = [];
   let rubricMap = new Map<string, FirestoreRubricDoc>();
   const visualMetaMap = new Map<string, ExamVisualMeta>();
   const localVisualMap = new Map<string, { pageCount: number }>();
 
+  // Read cached Drive PDF metadata immediately (0ms) and warm in background without blocking UI
+  for (const vm of getCachedExamVisualMetas()) {
+    if (vm?.examId) visualMetaMap.set(vm.examId, vm);
+  }
+
   try {
-    const idToken = await getCurrentTeacherIdToken();
-    const [examSnap, rubricSnap, serverVisuals, localVisuals] = await Promise.all([
+    const [examSnap, rubricSnap, localVisuals] = await Promise.all([
       getDocs(query(collection(db, 'exams'), limit(200))),
       getDocs(query(collection(db, 'examRubrics'), limit(200))),
-      listExamVisualMetasFromServer(idToken).catch(() => [] as ExamVisualMeta[]),
       listExamVisualPdfs().catch(() => []),
     ]);
     examDocs = examSnap.docs.map((s) => s.data() as FirestoreExamDoc);
@@ -2135,19 +2202,20 @@ async function fetchAllAdminExams(): Promise<TeacherExam[]> {
       const data = r.data() as FirestoreRubricDoc;
       rubricMap.set(data.examId || r.id, data);
     }
-    for (const vm of serverVisuals) {
-      if (vm?.examId) visualMetaMap.set(vm.examId, vm);
-    }
     for (const lv of localVisuals) {
       if (lv?.examId) localVisualMap.set(lv.examId, { pageCount: lv.pageCount });
     }
+    // Non-blocking background refresh of Drive exam visual metadata
+    void getCurrentTeacherIdToken()
+      .then((idToken) => (idToken ? listExamVisualMetasFromServer(idToken) : []))
+      .catch(() => []);
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, 'exams');
   }
 
   const webhookUrl = loadLocalDriveConfig().webhookUrl;
 
-  return examDocs
+  const exams = examDocs
     .sort((a, b) => a.gradeLevel - b.gradeLevel || a.examNumber - b.examNumber)
     .map((e) => {
       const rub = rubricMap.get(e.id);
@@ -2171,6 +2239,8 @@ async function fetchAllAdminExams(): Promise<TeacherExam[]> {
         extractionMode: vm?.extractionMode,
       };
     });
+  adminExamsMemCache = { ts: now, data: exams };
+  return exams;
 }
 
 export interface BackgroundDriveSyncState {
@@ -2237,8 +2307,16 @@ export function triggerBackgroundDriveCatchupNowFirestore(): void {
   scheduleBackgroundDriveToFirestoreSync(base, { force: true });
 }
 
+const BG_DRIVE_SYNC_DONE_KEY = 'ltt_bg_drive_catchup_done_ts_v1';
+const SUBMISSION_DETAIL_MEM_TTL_MS = 30_000;
+const submissionDetailMemCache = new Map<
+  string,
+  { ts: number; result: { submission: SubmissionDetail; history: GradeHistoryEntry[] } }
+>();
+
 export function invalidateAdminSubmissionsCache(): void {
   adminSubmissionsMemCache = null;
+  submissionDetailMemCache.clear();
 }
 
 function getSubmissionLifecycleRank(status: unknown): number {
@@ -2252,7 +2330,13 @@ function backupSubmissionToDriveOnce(
   payload: Record<string, unknown>,
   options: { awaitDrive: boolean }
 ): Promise<boolean> {
-  // Always keep server memory cache immediately up to date without writing a duplicate JSON file
+  // Firebase-First default: enqueue into persistent auto-retrying background Drive backup queue
+  if (!options.awaitDrive) {
+    enqueueDriveBackup(payload);
+    return Promise.resolve(true);
+  }
+
+  // Fallback path when Firestore failed: await immediate Drive backup AND enqueue on failure
   const cacheUpdate = mirrorSubmissionToDriveServer(payload, { skipDrivePut: true }).catch(() => ({
     ok: false,
   }));
@@ -2268,18 +2352,15 @@ function backupSubmissionToDriveOnce(
     }
     try {
       const proxyRes = await mirrorSubmissionToDriveServer(payload, { skipDrivePut: false });
-      return Boolean(proxyRes?.ok);
+      if (proxyRes?.ok) return true;
     } catch {
-      return false;
+      // Enqueue for persistent retry below
     }
+    enqueueDriveBackup(payload);
+    return false;
   };
 
-  if (options.awaitDrive) {
-    return Promise.all([cacheUpdate, runDriveBackup()]).then(([, ok]) => ok);
-  }
-  void cacheUpdate;
-  void runDriveBackup();
-  return Promise.resolve(true);
+  return Promise.all([cacheUpdate, runDriveBackup()]).then(([, ok]) => ok);
 }
 
 function mergeSubmissionListsPreferBetter(
@@ -2329,8 +2410,20 @@ function scheduleBackgroundDriveToFirestoreSync(
 ): void {
   const now = Date.now();
   const force = Boolean(options?.force);
-  if (bgDriveSyncInFlight || (!force && now - bgDriveSyncLastRunMs < BG_DRIVE_SYNC_INTERVAL_MS)) {
-    return;
+  if (bgDriveSyncInFlight) return;
+  if (!force) {
+    if (now - bgDriveSyncLastRunMs < BG_DRIVE_SYNC_INTERVAL_MS) return;
+    // Skip automatic background Drive scan for 15 minutes after a clean catch-up so reloads stay pure Firebase-First
+    if (typeof window !== 'undefined') {
+      try {
+        const lastDone = Number(window.localStorage.getItem(BG_DRIVE_SYNC_DONE_KEY) || '0');
+        if (lastDone > 0 && now - lastDone < 15 * 60_000) {
+          return;
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
   }
   bgDriveSyncLastRunMs = now;
   emitBgDriveSyncState({ running: true, lastError: null });
@@ -2469,14 +2562,22 @@ function scheduleBackgroundDriveToFirestoreSync(
         }
       }
 
+      const hasErrors = Boolean(firstPushError && recoveredCount < mergedUpdated.length);
+      if (!hasErrors && typeof window !== 'undefined') {
+        try {
+          window.localStorage.setItem(BG_DRIVE_SYNC_DONE_KEY, String(Date.now()));
+        } catch {
+          // ignore
+        }
+      }
+
       emitBgDriveSyncState({
         running: false,
         recoveredCount,
         driveOnlyCount,
-        lastError:
-          firstPushError && recoveredCount < mergedUpdated.length
-            ? `Đã hiển thị tạm ${mergedUpdated.length} bài từ Google Drive (${recoveredCount} bài đã lưu sang Firestore).`
-            : null,
+        lastError: hasErrors
+          ? `Đã hiển thị tạm ${mergedUpdated.length} bài từ Google Drive (${recoveredCount} bài đã lưu sang Firestore).`
+          : null,
         lastCompletedAt: Date.now(),
       });
     } catch (err) {
@@ -3980,6 +4081,10 @@ export async function listSubmissionsAdminFirestore(params: URLSearchParams) {
 export async function getSubmissionDetailAdminFirestore(
   submissionId: string
 ): Promise<{ submission: SubmissionDetail; history: GradeHistoryEntry[] }> {
+  const cachedDetail = submissionDetailMemCache.get(submissionId);
+  if (cachedDetail && Date.now() - cachedDetail.ts < SUBMISSION_DETAIL_MEM_TTL_MS) {
+    return cachedDetail.result;
+  }
   const driveCfg = loadLocalDriveConfig();
   let subDoc: FirestoreSubmissionDoc | null = null;
   let driveMirror:
@@ -4163,24 +4268,24 @@ export async function getSubmissionDetailAdminFirestore(
 
   let examVisualPdfUrl: string | null = null;
   let examVisualPdfPageCount: number | null = null;
-  try {
-    const idToken = await getCurrentTeacherIdToken();
-    if (idToken && subDoc.examId) {
-      const vm = await fetchExamVisualMetaFromServer(idToken, subDoc.examId);
-      if (vm) {
-        examVisualPdfPageCount = vm.pageCount || null;
-        if (vm.pdfUrl) {
-          examVisualPdfUrl = extractGoogleDriveFileId(vm.pdfUrl)
-            ? toProxiedDriveFileUrl(vm.pdfUrl, driveCfg.webhookUrl)
-            : vm.pdfUrl;
-        }
+  if (subDoc.examId) {
+    const cachedVm = getCachedExamVisualMeta(subDoc.examId);
+    if (cachedVm) {
+      examVisualPdfPageCount = cachedVm.pageCount || null;
+      if (cachedVm.pdfUrl) {
+        examVisualPdfUrl = extractGoogleDriveFileId(cachedVm.pdfUrl)
+          ? toProxiedDriveFileUrl(cachedVm.pdfUrl, driveCfg.webhookUrl)
+          : cachedVm.pdfUrl;
       }
+    } else {
+      // Warm visual PDF cache in background without slowing down opening the submission
+      void getCurrentTeacherIdToken()
+        .then((idToken) => (idToken ? fetchExamVisualMetaFromServer(idToken, subDoc!.examId) : null))
+        .catch(() => null);
     }
-  } catch {
-    // Non-fatal lookup for teacher visual PDF reference
   }
 
-  return {
+  const result = {
     submission: mapSubmissionDetail(subDoc, {
       teacherPrivateNote,
       rubricText,
@@ -4193,6 +4298,8 @@ export async function getSubmissionDetailAdminFirestore(
     }),
     history,
   };
+  submissionDetailMemCache.set(submissionId, { ts: Date.now(), result });
+  return result;
 }
 
 export async function confirmSubmissionAdminFirestore(
